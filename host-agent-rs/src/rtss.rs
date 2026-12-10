@@ -8,8 +8,10 @@ use windows_sys::Win32::System::Memory::{
     MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 const MAX_FPS_SAMPLES: usize = 120;
+const RTSS_SIG: u32 = 0x5254_5353; // 'RTSS' multi-char DWORD (little-endian bytes "SSTR")
 
 // Static UTF-16 "RTSSSharedMemoryV2\0" — zero heap allocation per poll
 const RTSS_NAME_UTF16: [u16; 19] = [
@@ -72,7 +74,7 @@ impl RtssReader {
                 return false;
             }
         }
-        // Back off 1s between retries when RTSS is not running (avoids 10Hz OpenFileMappingW syscalls)
+        // Back off 1s between retries when RTSS is not running
         self.next_open_attempt = Some(Instant::now() + Duration::from_secs(1));
 
         let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, RTSS_NAME_UTF16.as_ptr()) };
@@ -111,8 +113,8 @@ impl RtssReader {
             return (0.0, 0.0);
         }
 
-        let sig_ok = unsafe { std::slice::from_raw_parts(self.view, 4) == b"RTSS" };
-        if !sig_ok {
+        let sig = unsafe { read_u32(self.view) };
+        if sig != RTSS_SIG {
             self.disconnect();
             self.next_open_attempt = Some(Instant::now() + Duration::from_secs(1));
             self.window.clear();
@@ -129,7 +131,10 @@ impl RtssReader {
             let arr_offset = read_u32(base.add(12)) as usize;
             let arr_size = read_u32(base.add(16)) as usize;
 
-            if entry_size < 280 || arr_size == 0 || arr_size > 256 {
+            // RTSS_SHARED_MEMORY_APP_ENTRY:
+            //   0: dwProcessID (4), 4: szName (260), 264: dwFlags (4),
+            //   268: dwTime0 (4), 272: dwTime1 (4), 276: dwFrames (4), 280: dwFrameTime (4)
+            if entry_size < 284 || arr_size == 0 || arr_size > 256 {
                 return (0.0, 0.0);
             }
             let Some(total_end) = arr_size
@@ -142,8 +147,16 @@ impl RtssReader {
                 return (0.0, 0.0);
             }
 
+            let fg_hwnd = GetForegroundWindow();
+            let mut fg_pid: u32 = 0;
+            if !fg_hwnd.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, &mut fg_pid);
+            }
+
             let now_tick = GetTickCount();
             let mut best_fps: f32 = 0.0;
+            let mut best_inst_fps: f32 = 0.0;
+            let mut best_priority: u8 = 0; // 2 = foreground match, 1 = active 3D game
             let mut best_age: u32 = u32::MAX;
             let mut best_pid: u32 = 0;
 
@@ -153,10 +166,10 @@ impl RtssReader {
                 if pid == 0 {
                     continue;
                 }
-                let t0 = read_u32(entry.add(264));
-                let t1 = read_u32(entry.add(268));
-                let frames = read_u32(entry.add(272));
-                let frame_time_us = read_u32(entry.add(276));
+                let t0 = read_u32(entry.add(268));
+                let t1 = read_u32(entry.add(272));
+                let frames = read_u32(entry.add(276));
+                let frame_time_us = read_u32(entry.add(280));
 
                 let age = now_tick.wrapping_sub(t1);
                 if t1 == 0 || age > 2500 {
@@ -164,17 +177,38 @@ impl RtssReader {
                 }
 
                 let dt_ms = t1.wrapping_sub(t0);
-                let fps = if frame_time_us >= 500 {
-                    1_000_000.0 / (frame_time_us as f32)
-                } else if dt_ms > 0 && dt_ms < 60_000 && frames > 0 {
+                let avg_fps = if dt_ms > 0 && dt_ms < 60_000 && frames > 0 {
                     (frames as f32) * 1000.0 / (dt_ms as f32)
                 } else {
                     0.0
                 };
+                let inst_fps = if frame_time_us >= 300 {
+                    1_000_000.0 / (frame_time_us as f32)
+                } else {
+                    avg_fps
+                };
+                let fps = if avg_fps >= 1.0 { avg_fps } else { inst_fps };
+                if !(1.0..=2000.0).contains(&fps) {
+                    continue;
+                }
 
-                if (0.5..=2000.0).contains(&fps) && age <= best_age {
+                // Ignore low-FPS background desktop Electron/Flutter apps (e.g. 1~4 FPS tray apps)
+                // unless they are actively rendering as a real 3D workload.
+                let is_fg = fg_pid != 0 && pid == fg_pid;
+                let looks_like_game = fps >= 12.0 && frames >= 6;
+                if !is_fg && !looks_like_game {
+                    continue;
+                }
+                if is_fg && fps < 6.0 && frames < 4 {
+                    continue;
+                }
+
+                let prio: u8 = if is_fg { 2 } else { 1 };
+                if prio > best_priority || (prio == best_priority && age <= best_age) {
+                    best_priority = prio;
                     best_age = age;
                     best_fps = fps;
+                    best_inst_fps = inst_fps.clamp(1.0, 2000.0);
                     best_pid = pid;
                 }
             }
@@ -187,12 +221,12 @@ impl RtssReader {
                 if self.window.len() >= MAX_FPS_SAMPLES {
                     self.window.pop_front();
                 }
-                self.window.push_back(best_fps);
+                self.window.push_back(best_inst_fps);
 
                 let mut sorted: Vec<f32> = self.window.iter().copied().collect();
                 sorted.sort_by(|a, b| a.total_cmp(b));
                 let idx = ((sorted.len() as f32) * 0.01).floor() as usize;
-                let low_1p = sorted[idx.min(sorted.len() - 1)];
+                let low_1p = sorted[idx.min(sorted.len() - 1)].min(best_fps);
                 (best_fps, low_1p)
             } else {
                 self.window.clear();
