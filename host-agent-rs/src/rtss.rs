@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
 use std::ptr;
-use windows_sys::Win32::Foundation::CloseHandle;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Memory::{
     MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery, FILE_MAP_READ,
     MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
@@ -10,9 +11,28 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount;
 
 const MAX_FPS_SAMPLES: usize = 120;
 
+// Static UTF-16 "RTSSSharedMemoryV2\0" — zero heap allocation per poll
+const RTSS_NAME_UTF16: [u16; 19] = [
+    b'R' as u16, b'T' as u16, b'S' as u16, b'S' as u16, b'S' as u16, b'h' as u16, b'a' as u16,
+    b'r' as u16, b'e' as u16, b'd' as u16, b'M' as u16, b'e' as u16, b'm' as u16, b'o' as u16,
+    b'r' as u16, b'y' as u16, b'V' as u16, b'2' as u16, 0,
+];
+
 pub struct RtssReader {
     window: VecDeque<f32>,
     last_pid: u32,
+    handle: HANDLE,
+    view: *const u8,
+    region_size: usize,
+    next_open_attempt: Option<Instant>,
+}
+
+unsafe impl Send for RtssReader {}
+
+impl Drop for RtssReader {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
 }
 
 impl RtssReader {
@@ -20,56 +40,91 @@ impl RtssReader {
         Self {
             window: VecDeque::with_capacity(MAX_FPS_SAMPLES),
             last_pid: 0,
+            handle: ptr::null_mut(),
+            view: ptr::null(),
+            region_size: 0,
+            next_open_attempt: None,
         }
     }
 
-    /// Reads current foreground 3D app FPS & 1% Low directly from `RTSSSharedMemoryV2`.
-    /// Designed to be called at 5~10Hz (takes ~5 microseconds) for accurate 1% Low percentiles.
-    pub fn poll(&mut self) -> (f32, f32) {
-        let name: Vec<u16> = "RTSSSharedMemoryV2\0".encode_utf16().collect();
-        let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
+    fn disconnect(&mut self) {
+        unsafe {
+            if !self.view.is_null() {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.view as *mut _,
+                });
+                self.view = ptr::null();
+            }
+            if !self.handle.is_null() {
+                CloseHandle(self.handle);
+                self.handle = ptr::null_mut();
+            }
+        }
+        self.region_size = 0;
+    }
+
+    fn ensure_connected(&mut self) -> bool {
+        if !self.view.is_null() && self.region_size >= 20 {
+            return true;
+        }
+        if let Some(next_at) = self.next_open_attempt {
+            if Instant::now() < next_at {
+                return false;
+            }
+        }
+        // Back off 1s between retries when RTSS is not running (avoids 10Hz OpenFileMappingW syscalls)
+        self.next_open_attempt = Some(Instant::now() + Duration::from_secs(1));
+
+        let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, RTSS_NAME_UTF16.as_ptr()) };
         if handle.is_null() {
+            return false;
+        }
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
+        if view.Value.is_null() {
+            unsafe { CloseHandle(handle) };
+            return false;
+        }
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let q = unsafe { VirtualQuery(view.Value, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let region_size = if q > 0 { mbi.RegionSize } else { 0 };
+        if region_size < 20 {
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.Value });
+                CloseHandle(handle);
+            }
+            return false;
+        }
+
+        self.handle = handle;
+        self.view = view.Value as *const u8;
+        self.region_size = region_size;
+        self.next_open_attempt = None;
+        true
+    }
+
+    /// Reads current foreground 3D app FPS & 1% Low directly from a persistent `RTSSSharedMemoryV2` mapping.
+    /// Zero kernel syscalls per 10Hz tick while connected; 1Hz backoff when RTSS is closed.
+    pub fn poll(&mut self) -> (f32, f32) {
+        if !self.ensure_connected() {
             self.window.clear();
             self.last_pid = 0;
             return (0.0, 0.0);
         }
 
-        let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
-        if view.Value.is_null() {
-            unsafe { CloseHandle(handle) };
+        let sig_ok = unsafe { std::slice::from_raw_parts(self.view, 4) == b"RTSS" };
+        if !sig_ok {
+            self.disconnect();
+            self.next_open_attempt = Some(Instant::now() + Duration::from_secs(1));
+            self.window.clear();
+            self.last_pid = 0;
             return (0.0, 0.0);
         }
 
-        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        let q = unsafe {
-            VirtualQuery(
-                view.Value,
-                &mut mbi,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        let region_size = if q > 0 { mbi.RegionSize } else { 0 };
-
-        let result = if region_size >= 20 {
-            self.parse_view(view.Value as *const u8, region_size)
-        } else {
-            (0.0, 0.0)
-        };
-
-        unsafe {
-            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.Value });
-            CloseHandle(handle);
-        }
-
-        result
+        self.parse_view(self.view, self.region_size)
     }
 
     fn parse_view(&mut self, base: *const u8, region_size: usize) -> (f32, f32) {
         unsafe {
-            let sig = std::slice::from_raw_parts(base, 4);
-            if sig != b"RTSS" {
-                return (0.0, 0.0);
-            }
             let entry_size = read_u32(base.add(8)) as usize;
             let arr_offset = read_u32(base.add(12)) as usize;
             let arr_size = read_u32(base.add(16)) as usize;

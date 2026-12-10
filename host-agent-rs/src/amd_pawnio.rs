@@ -351,16 +351,22 @@ impl AmdPawnIoReader {
             }
             let mperf = self.read_msr(MSR_MPERF_RO);
             let aperf = self.read_msr(MSR_APERF_RO);
-            let hw_pstate = self.read_msr(MSR_HARDWARE_PSTATE_STATUS);
 
-            let hw_mhz = hw_pstate
-                .map(|v| decode_pstate_mhz(self.family, v))
-                .unwrap_or(self.p0_mhz);
-
-            if hw_mhz > 400.0 && hw_mhz < 7500.0 {
-                fallback_sum += hw_mhz;
-                fallback_cnt += 1;
-            }
+            // Skip MSR_HARDWARE_PSTATE_STATUS once APERF/MPERF + P0 are active (-33% Ring-0 IOCTLs/s).
+            let need_fallback = mperf.is_none() || aperf.is_none() || self.p0_mhz <= 500.0;
+            let hw_mhz = if need_fallback {
+                let m = self
+                    .read_msr(MSR_HARDWARE_PSTATE_STATUS)
+                    .map(|v| decode_pstate_mhz(self.family, v))
+                    .unwrap_or(self.p0_mhz);
+                if m > 400.0 && m < 7500.0 {
+                    fallback_sum += m;
+                    fallback_cnt += 1;
+                }
+                m
+            } else {
+                self.p0_mhz
+            };
 
             if let (Some(mp), Some(ap)) = (mperf, aperf) {
                 let core = &mut self.cores[i];

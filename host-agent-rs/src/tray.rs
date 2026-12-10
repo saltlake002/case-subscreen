@@ -33,6 +33,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_TRAY_QUIT: u32 = WM_APP + 2;
+const WM_DEVICECHANGE: u32 = 0x0219;
+const DBT_DEVNODES_CHANGED: usize = 0x0007;
+const DBT_DEVICEARRIVAL: usize = 0x8000;
 const TRAY_UID: u32 = 1;
 const TIMER_TOOLTIP_ID: usize = 1001;
 
@@ -85,6 +88,7 @@ pub enum ControlCmd {
     SetBrightness(u8),
     SetDemo(bool),
     RescanUsb,
+    UsbDeviceChanged,
     PauseUsb(u64),
     OpenStudio,
     Quit,
@@ -571,6 +575,12 @@ unsafe extern "system" fn wnd_proc(
                 _ => {}
             }
             0
+        }
+        WM_DEVICECHANGE => {
+            if wparam == DBT_DEVICEARRIVAL || wparam == DBT_DEVNODES_CHANGED {
+                send_cmd(ControlCmd::UsbDeviceChanged);
+            }
+            1
         }
         WM_TRAY_QUIT => {
             DestroyWindow(hwnd);

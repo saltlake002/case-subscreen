@@ -667,7 +667,6 @@ struct TaskbarRuntime {
     phys_w: usize,
     phys_h: usize,
     last_sample_count: u64,
-    pulse_tick: u32,
     last_render_key: Option<RenderKey>,
     dragging: bool,
     in_menu: bool,
@@ -747,12 +746,15 @@ fn is_fullscreen_or_taskbar_hidden(my_hwnd: HWND) -> bool {
                 if GetWindowRect(fg, &mut fr).is_ok() {
                     let covers = fr.left <= 0 && fr.top <= 0 && fr.right >= scr_w && fr.bottom >= scr_h;
                     if covers {
-                        // Exclude Windows desktop shell windows (Progman / WorkerW)
-                        let mut cls = [0u16; 64];
+                        // Exclude Windows desktop shell windows (Progman / WorkerW / Shell_TrayWnd) without heap alloc
+                        const PROGMAN: [u16; 7] = [b'P' as u16, b'r' as u16, b'o' as u16, b'g' as u16, b'm' as u16, b'a' as u16, b'n' as u16];
+                        const WORKERW: [u16; 7] = [b'W' as u16, b'o' as u16, b'r' as u16, b'k' as u16, b'e' as u16, b'r' as u16, b'W' as u16];
+                        const SHELL_TRAY: [u16; 13] = [b'S' as u16, b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'_' as u16, b'T' as u16, b'r' as u16, b'a' as u16, b'y' as u16, b'W' as u16, b'n' as u16, b'd' as u16];
+                        let mut cls = [0u16; 32];
                         let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(fg, &mut cls);
                         let n = (len.max(0) as usize).min(cls.len());
-                        let name = String::from_utf16_lossy(&cls[..n]);
-                        if name != "Progman" && name != "WorkerW" && name != "Shell_TrayWnd" {
+                        let s = &cls[..n];
+                        if s != PROGMAN && s != WORKERW && s != SHELL_TRAY {
                             return true;
                         }
                     }
@@ -888,7 +890,8 @@ impl TaskbarRuntime {
         }
 
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let pulse_on = (self.pulse_tick / 2) % 2 == 0;
+        // Sync heartbeat LED pulse to 1 Hz telemetry sample cadence (eliminates redundant sub-second redraws)
+        let pulse_on = (st.sample_count % 2) == 0;
         let key = RenderKey {
             sample_count: st.sample_count,
             pulse_on,
@@ -975,7 +978,6 @@ impl TaskbarRuntime {
         if self.stop_flag.load(Ordering::Relaxed) || self.in_menu {
             return TbWinAction::default();
         }
-        self.pulse_tick = self.pulse_tick.wrapping_add(1);
 
         if !self.visible {
             return TbWinAction::default();
@@ -1424,7 +1426,6 @@ fn run_taskbar_thread(
         phys_w: 0,
         phys_h: 0,
         last_sample_count: 0,
-        pulse_tick: 0,
         last_render_key: None,
         dragging: false,
         in_menu: false,
@@ -1455,7 +1456,7 @@ fn run_taskbar_thread(
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
-        let _ = SetTimer(hwnd, TIMER_TASKBAR_ID, 350, None);
+        let _ = SetTimer(hwnd, TIMER_TASKBAR_ID, 500, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {

@@ -413,6 +413,12 @@ fn main() {
                         last_probe = None;
                         worker_state.lock().unwrap_or_else(|e| e.into_inner()).connected_port = None;
                     }
+                    ControlCmd::UsbDeviceChanged => {
+                        // Instant USB hotplug probe when Windows broadcasts WM_DEVICECHANGE
+                        if serial.is_none() {
+                            last_probe = None;
+                        }
+                    }
                     ControlCmd::PauseUsb(secs) => {
                         usb_paused_until = Some(Instant::now() + Duration::from_secs(secs));
                         serial = None;
@@ -436,11 +442,11 @@ fn main() {
                 .map(|until| Instant::now() < until)
                 .unwrap_or(false);
 
-            // Reconnect if needed (every 2 seconds)
+            // Event-driven hotplug via WM_DEVICECHANGE + gentle 10s fallback probe
             if !usb_paused
                 && serial.is_none()
                 && last_probe
-                    .map(|t| t.elapsed() >= Duration::from_secs(2))
+                    .map(|t| t.elapsed() >= Duration::from_secs(10))
                     .unwrap_or(true)
             {
                 last_probe = Some(Instant::now());

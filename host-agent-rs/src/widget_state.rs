@@ -341,9 +341,12 @@ impl SmoothTelemetry {
         }
     }
 
-    pub fn tick(&mut self, raw: &Metrics, has_data: bool, dt_sec: f32) {
+    /// Advances exponential damping toward `raw`.
+    /// Returns `true` if any displayed value or history bar actually changed (needs repaint),
+    /// allowing the WARP renderer to sleep at 0% CPU once settled between 1 Hz telemetry ticks.
+    pub fn tick(&mut self, raw: &Metrics, has_data: bool, dt_sec: f32) -> bool {
         if !has_data {
-            return;
+            return false;
         }
         if !self.seeded {
             self.smooth = *raw;
@@ -354,46 +357,69 @@ impl SmoothTelemetry {
             for v in &mut self.hist_gpu {
                 *v = raw.gpu_usage.clamp(0.0, 100.0);
             }
-            return;
+            return true;
         }
 
         let dt = dt_sec.clamp(0.005, 0.25);
-        let alpha = 1.0 - (-dt / 0.16).exp();
-        let lerp = |c: f32, t: f32| {
-            if (t - c).abs() < 0.05 {
-                t
-            } else {
-                c + (t - c) * alpha
+        let alpha = 1.0 - (-dt / 0.14).exp();
+        let mut changed = false;
+        let step = |c: &mut f32, t: f32, eps: f32| -> bool {
+            let diff = (t - *c).abs();
+            if diff == 0.0 {
+                return false;
             }
+            if diff < eps {
+                *c = t;
+            } else {
+                *c += (t - *c) * alpha;
+            }
+            true
         };
 
-        self.smooth.cpu_usage = lerp(self.smooth.cpu_usage, raw.cpu_usage);
-        self.smooth.cpu_temp = lerp(self.smooth.cpu_temp, raw.cpu_temp);
-        self.smooth.cpu_clock_mhz = lerp(self.smooth.cpu_clock_mhz, raw.cpu_clock_mhz);
-        self.smooth.cpu_power_w = lerp(self.smooth.cpu_power_w, raw.cpu_power_w);
-        self.smooth.gpu_usage = lerp(self.smooth.gpu_usage, raw.gpu_usage);
-        self.smooth.gpu_temp = lerp(self.smooth.gpu_temp, raw.gpu_temp);
-        self.smooth.gpu_clock_mhz = lerp(self.smooth.gpu_clock_mhz, raw.gpu_clock_mhz);
-        self.smooth.gpu_power_w = lerp(self.smooth.gpu_power_w, raw.gpu_power_w);
-        self.smooth.vram_used_gb = lerp(self.smooth.vram_used_gb, raw.vram_used_gb);
-        self.smooth.vram_total_gb = raw.vram_total_gb;
-        self.smooth.ram_used_gb = lerp(self.smooth.ram_used_gb, raw.ram_used_gb);
-        self.smooth.ram_total_gb = raw.ram_total_gb;
+        // Per-metric snap thresholds matched to actual on-screen display resolution so damping
+        // settles cleanly in ~0.3s and WARP sleeps between 1 Hz telemetry ticks.
+        changed |= step(&mut self.smooth.cpu_usage, raw.cpu_usage, 0.4);
+        changed |= step(&mut self.smooth.cpu_temp, raw.cpu_temp, 0.2);
+        changed |= step(&mut self.smooth.cpu_clock_mhz, raw.cpu_clock_mhz, 8.0);
+        changed |= step(&mut self.smooth.cpu_power_w, raw.cpu_power_w, 0.3);
+        changed |= step(&mut self.smooth.gpu_usage, raw.gpu_usage, 0.4);
+        changed |= step(&mut self.smooth.gpu_temp, raw.gpu_temp, 0.2);
+        changed |= step(&mut self.smooth.gpu_clock_mhz, raw.gpu_clock_mhz, 8.0);
+        changed |= step(&mut self.smooth.gpu_power_w, raw.gpu_power_w, 0.3);
+        changed |= step(&mut self.smooth.vram_used_gb, raw.vram_used_gb, 0.05);
+        if (self.smooth.vram_total_gb - raw.vram_total_gb).abs() > 0.01 {
+            self.smooth.vram_total_gb = raw.vram_total_gb;
+            changed = true;
+        }
+        changed |= step(&mut self.smooth.ram_used_gb, raw.ram_used_gb, 0.05);
+        if (self.smooth.ram_total_gb - raw.ram_total_gb).abs() > 0.01 {
+            self.smooth.ram_total_gb = raw.ram_total_gb;
+            changed = true;
+        }
 
-        self.smooth.fps = if raw.fps <= 0.5 {
-            0.0
+        if raw.fps <= 0.5 {
+            if self.smooth.fps != 0.0 {
+                self.smooth.fps = 0.0;
+                changed = true;
+            }
         } else if self.smooth.fps <= 0.5 {
-            raw.fps
+            self.smooth.fps = raw.fps;
+            changed = true;
         } else {
-            lerp(self.smooth.fps, raw.fps)
-        };
-        self.smooth.fps_1p_low = if raw.fps_1p_low <= 0.5 {
-            0.0
+            changed |= step(&mut self.smooth.fps, raw.fps, 0.4);
+        }
+
+        if raw.fps_1p_low <= 0.5 {
+            if self.smooth.fps_1p_low != 0.0 {
+                self.smooth.fps_1p_low = 0.0;
+                changed = true;
+            }
         } else if self.smooth.fps_1p_low <= 0.5 {
-            raw.fps_1p_low
+            self.smooth.fps_1p_low = raw.fps_1p_low;
+            changed = true;
         } else {
-            lerp(self.smooth.fps_1p_low, raw.fps_1p_low)
-        };
+            changed |= step(&mut self.smooth.fps_1p_low, raw.fps_1p_low, 0.4);
+        }
 
         self.hist_accum_sec += dt;
         if self.hist_accum_sec >= 1.0 {
@@ -402,7 +428,10 @@ impl SmoothTelemetry {
             self.hist_cpu.push_back(raw.cpu_usage.clamp(0.0, 100.0));
             self.hist_gpu.pop_front();
             self.hist_gpu.push_back(raw.gpu_usage.clamp(0.0, 100.0));
+            changed = true;
         }
+
+        changed
     }
 
     pub fn copy_history(&self) -> ([f32; HISTORY_LEN], [f32; HISTORY_LEN]) {

@@ -18,7 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
+    GetWindowRect, IsWindow, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
     SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongW,
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HTCAPTION,
     HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
@@ -61,70 +61,177 @@ const WCMD_OPEN_STUDIO: usize = 3032;
 #[derive(Clone)]
 pub struct WidgetHandle {
     hwnd_raw: Arc<AtomicIsize>,
+    spawning: Arc<AtomicBool>,
+    state: Arc<Mutex<SharedState>>,
+    tx: mpsc::Sender<ControlCmd>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+fn sync_prefs_to_shared(state: &Arc<Mutex<SharedState>>, prefs: &WidgetPrefs, visible: bool) {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    st.widget_visible = visible;
+    st.widget_topmost = prefs.topmost;
+    st.widget_click_through = prefs.click_through;
+    st.widget_page = prefs.page;
+    st.widget_active_face = prefs.active_face;
+    st.widget_brightness = prefs.brightness;
+    st.widget_opacity = prefs.opacity;
+    st.accent_rgb = prefs.accent_rgb;
+    st.cpu_alert_c = prefs.cpu_alert_c;
+    st.gpu_alert_c = prefs.gpu_alert_c;
 }
 
 impl WidgetHandle {
+    /// True on-demand widget lifecycle: seeds SharedState from `widget.ini` with ZERO Direct2D/WARP
+    /// DLLs loaded until the user actually shows the vertical floating subscreen (`--open-screen`
+    /// or `toggle_visible()`). Closing/hiding destroys the Direct2D thread completely.
     pub fn spawn(
         state: Arc<Mutex<SharedState>>,
         tx: mpsc::Sender<ControlCmd>,
         stop_flag: Arc<AtomicBool>,
         start_visible: bool,
     ) -> Self {
-        let hwnd_raw = Arc::new(AtomicIsize::new(0));
-        let hwnd_slot = Arc::clone(&hwnd_raw);
+        let prefs = WidgetPrefs::load();
+        sync_prefs_to_shared(&state, &prefs, start_visible);
 
-        thread::spawn(move || {
-            run_widget_thread(hwnd_slot, state, tx, stop_flag, start_visible);
-        });
-
-        Self { hwnd_raw }
+        let handle = Self {
+            hwnd_raw: Arc::new(AtomicIsize::new(0)),
+            spawning: Arc::new(AtomicBool::new(false)),
+            state,
+            tx,
+            stop_flag,
+        };
+        if start_visible {
+            handle.open_thread();
+        }
+        handle
     }
 
-    fn post(&self, msg: u32, wparam: usize, lparam: isize) {
+    fn open_thread(&self) {
+        if self
+            .spawning
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let hwnd_slot = Arc::clone(&self.hwnd_raw);
+        let spawning_slot = Arc::clone(&self.spawning);
+        let state = Arc::clone(&self.state);
+        let tx = self.tx.clone();
+        let stop_flag = Arc::clone(&self.stop_flag);
+        thread::spawn(move || {
+            run_widget_thread(hwnd_slot, spawning_slot, state, tx, stop_flag);
+        });
+    }
+
+    fn active_hwnd(&self) -> Option<HWND> {
         let raw = self.hwnd_raw.load(Ordering::Acquire);
         if raw != 0 {
             let hwnd = HWND(raw as *mut _);
             unsafe {
+                if IsWindow(hwnd).as_bool() {
+                    return Some(hwnd);
+                }
+            }
+            self.hwnd_raw.store(0, Ordering::Release);
+        }
+        None
+    }
+
+    fn post_if_open(&self, msg: u32, wparam: usize, lparam: isize) -> bool {
+        if let Some(hwnd) = self.active_hwnd() {
+            unsafe {
                 let _ = PostMessageW(hwnd, msg, WPARAM(wparam), LPARAM(lparam));
             }
+            true
+        } else {
+            false
         }
     }
 
     pub fn toggle_visible(&self) {
-        self.post(WM_W_TOGGLE, 0, 0);
+        if self.active_hwnd().is_some() {
+            let _ = self.post_if_open(WM_W_QUIT, 0, 0);
+        } else {
+            self.open_thread();
+        }
     }
 
     pub fn set_page(&self, page: u8) {
-        self.post(WM_W_SET_PAGE, page.min(4) as usize, 0);
+        let p = page.min(4);
+        if !self.post_if_open(WM_W_SET_PAGE, p as usize, 0) {
+            let mut prefs = WidgetPrefs::load();
+            prefs.page = p;
+            if p < 4 {
+                prefs.active_face = p;
+                prefs.save();
+            }
+            sync_prefs_to_shared(&self.state, &prefs, false);
+        }
     }
 
     pub fn set_brightness(&self, pct: u8) {
-        self.post(WM_W_SET_BL, pct.clamp(15, 100) as usize, 0);
+        let b = pct.clamp(15, 100);
+        if !self.post_if_open(WM_W_SET_BL, b as usize, 0) {
+            let mut prefs = WidgetPrefs::load();
+            prefs.brightness = b;
+            prefs.save();
+            sync_prefs_to_shared(&self.state, &prefs, false);
+        }
     }
 
     pub fn toggle_topmost(&self) {
-        self.post(WM_W_TOGGLE_TOP, 0, 0);
+        if !self.post_if_open(WM_W_TOGGLE_TOP, 0, 0) {
+            let mut prefs = WidgetPrefs::load();
+            prefs.topmost = !prefs.topmost;
+            prefs.save();
+            sync_prefs_to_shared(&self.state, &prefs, false);
+        }
     }
 
     pub fn set_click_through(&self, on: bool) {
-        self.post(WM_W_SET_CLICKTHROUGH, if on { 1 } else { 0 }, 0);
+        if !self.post_if_open(WM_W_SET_CLICKTHROUGH, if on { 1 } else { 0 }, 0) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.widget_click_through = on;
+        }
     }
 
     pub fn set_opacity(&self, pct: u8) {
-        self.post(WM_W_SET_OPACITY, pct.clamp(55, 100) as usize, 0);
+        let opa = pct.clamp(55, 100);
+        if !self.post_if_open(WM_W_SET_OPACITY, opa as usize, 0) {
+            let mut prefs = WidgetPrefs::load();
+            prefs.opacity = opa;
+            prefs.save();
+            sync_prefs_to_shared(&self.state, &prefs, false);
+        }
     }
 
     pub fn set_accent(&self, rgb: u32) {
-        self.post(WM_W_SET_ACCENT, (rgb & 0x00FF_FFFF) as usize, 0);
+        let col = rgb & 0x00FF_FFFF;
+        if !self.post_if_open(WM_W_SET_ACCENT, col as usize, 0) {
+            let mut prefs = WidgetPrefs::load();
+            prefs.accent_rgb = col;
+            prefs.save();
+            sync_prefs_to_shared(&self.state, &prefs, false);
+        }
     }
 
     pub fn set_alerts(&self, cpu_c: u8, gpu_c: u8) {
-        let packed = ((cpu_c.clamp(60, 100) as usize) << 8) | (gpu_c.clamp(60, 100) as usize);
-        self.post(WM_W_SET_ALERTS, packed, 0);
+        let c = cpu_c.clamp(60, 100);
+        let g = gpu_c.clamp(60, 100);
+        let packed = ((c as usize) << 8) | (g as usize);
+        if !self.post_if_open(WM_W_SET_ALERTS, packed, 0) {
+            let mut prefs = WidgetPrefs::load();
+            prefs.cpu_alert_c = c;
+            prefs.gpu_alert_c = g;
+            prefs.save();
+            sync_prefs_to_shared(&self.state, &prefs, false);
+        }
     }
 
     pub fn quit(&self) {
-        self.post(WM_W_QUIT, 0, 0);
+        let _ = self.post_if_open(WM_W_QUIT, 0, 0);
     }
 }
 
@@ -134,6 +241,7 @@ impl WidgetHandle {
 struct WinAction {
     move_rect: Option<(i32, i32, i32, i32)>,
     show: Option<bool>,
+    close: bool,
     topmost: Option<bool>,
     click_through: Option<bool>,
     opacity: Option<u8>,
@@ -142,6 +250,10 @@ struct WinAction {
 }
 
 unsafe fn apply_win_action(hwnd: HWND, act: WinAction) {
+    if act.close {
+        let _ = DestroyWindow(hwnd);
+        return;
+    }
     if let Some(cap) = act.capture {
         if cap {
             let _ = SetCapture(hwnd);
@@ -154,8 +266,8 @@ unsafe fn apply_win_action(hwnd: HWND, act: WinAction) {
     }
     if let Some(vis) = act.show {
         let _ = ShowWindow(hwnd, if vis { SW_SHOW } else { SW_HIDE });
-        // Only tick at 20Hz while the desktop widget is visible; idle at 1Hz when hidden.
-        SetTimer(hwnd, TIMER_RENDER_ID, if vis { 50 } else { 1000 }, None);
+        // Only tick at 15Hz while the desktop widget is visible; idle at 1Hz when hidden.
+        SetTimer(hwnd, TIMER_RENDER_ID, if vis { 66 } else { 1000 }, None);
     }
     if let Some(top) = act.topmost {
         let z = if top { HWND_TOPMOST } else { HWND_NOTOPMOST };
@@ -191,6 +303,7 @@ unsafe fn apply_win_action(hwnd: HWND, act: WinAction) {
 
 struct WidgetRuntime {
     hwnd: HWND,
+    hwnd_slot: Arc<AtomicIsize>,
     state: Arc<Mutex<SharedState>>,
     tx: mpsc::Sender<ControlCmd>,
     prefs: WidgetPrefs,
@@ -198,6 +311,7 @@ struct WidgetRuntime {
     renderer: MonolithRenderer,
     smooth: SmoothTelemetry,
     last_tick: Instant,
+    last_sample_count: u64,
     dragging_slider: bool,
     in_menu: bool,
     dirty_save_since: Option<Instant>,
@@ -228,12 +342,21 @@ impl WidgetRuntime {
     }
 
     fn plan_visible(&mut self, vis: bool) -> WinAction {
-        self.visible = vis;
+        if !vis {
+            self.visible = false;
+            self.flush_dirty_save_if_ready(true);
+            self.sync_shared_flags();
+            return WinAction {
+                close: true,
+                ..Default::default()
+            };
+        }
+        self.visible = true;
         self.sync_shared_flags();
         WinAction {
-            show: Some(vis),
-            topmost: if vis { Some(self.prefs.topmost) } else { None },
-            invalidate: vis,
+            show: Some(true),
+            topmost: Some(self.prefs.topmost),
+            invalidate: true,
             ..Default::default()
         }
     }
@@ -386,12 +509,17 @@ impl WidgetRuntime {
         let dt = now.duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
 
-        let (raw, has_data) = {
+        let (raw, sample_count) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.metrics, st.sample_count > 0)
+            (st.metrics, st.sample_count)
         };
-        self.smooth.tick(&raw, has_data, dt);
-        self.visible && !self.in_menu
+        let has_data = sample_count > 0;
+        let sample_bumped = sample_count != self.last_sample_count;
+        if sample_bumped {
+            self.last_sample_count = sample_count;
+        }
+        let changed = self.smooth.tick(&raw, has_data, dt);
+        self.visible && !self.in_menu && (changed || sample_bumped)
     }
 
     /// Returns `(hit_interactive_control, action)`.
@@ -826,6 +954,9 @@ unsafe extern "system" fn widget_wnd_proc(
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(rt) = guard.as_mut() {
                         rt.flush_dirty_save_if_ready(true);
+                        rt.visible = false;
+                        rt.sync_shared_flags();
+                        rt.hwnd_slot.store(0, Ordering::Release);
                     }
                     *guard = None;
                 }
@@ -839,15 +970,16 @@ unsafe extern "system" fn widget_wnd_proc(
 
 fn run_widget_thread(
     hwnd_slot: Arc<AtomicIsize>,
+    spawning_slot: Arc<AtomicBool>,
     state: Arc<Mutex<SharedState>>,
     tx: mpsc::Sender<ControlCmd>,
     _stop_flag: Arc<AtomicBool>,
-    start_visible: bool,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
         let Ok(renderer) = MonolithRenderer::new() else {
+            spawning_slot.store(false, Ordering::Release);
             CoUninitialize();
             return;
         };
@@ -863,6 +995,10 @@ fn run_widget_thread(
         RegisterClassExW(&wc);
 
         let mut prefs = WidgetPrefs::load();
+        prefs.click_through = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .widget_click_through;
         let scr_w = GetSystemMetrics(SM_CXSCREEN);
         let scr_h = GetSystemMetrics(SM_CYSCREEN);
         let max_w_for_scr = (((scr_h - 32).max(400) as f64) * (LOGICAL_W as f64) / (LOGICAL_H as f64))
@@ -882,6 +1018,9 @@ fn run_widget_thread(
         if prefs.topmost {
             ex_style |= WS_EX_TOPMOST;
         }
+        if prefs.click_through {
+            ex_style |= WS_EX_TRANSPARENT;
+        }
 
         let Ok(hwnd) = CreateWindowExW(
             ex_style,
@@ -897,6 +1036,7 @@ fn run_widget_thread(
             None,
             None,
         ) else {
+            spawning_slot.store(false, Ordering::Release);
             CoUninitialize();
             return;
         };
@@ -914,13 +1054,15 @@ fn run_widget_thread(
 
         let runtime = WidgetRuntime {
             hwnd,
+            hwnd_slot: Arc::clone(&hwnd_slot),
             state,
             tx,
             prefs,
-            visible: start_visible,
+            visible: true,
             renderer,
             smooth: SmoothTelemetry::new(),
             last_tick: Instant::now(),
+            last_sample_count: 0,
             dragging_slider: false,
             in_menu: false,
             dirty_save_since: None,
@@ -936,14 +1078,15 @@ fn run_widget_thread(
             WinAction {
                 opacity: Some(init_opacity),
                 topmost: Some(init_topmost),
-                show: Some(start_visible),
-                invalidate: start_visible,
+                show: Some(true),
+                invalidate: true,
                 ..Default::default()
             },
         );
 
         hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
-        SetTimer(hwnd, TIMER_RENDER_ID, if start_visible { 50 } else { 1000 }, None);
+        spawning_slot.store(false, Ordering::Release);
+        SetTimer(hwnd, TIMER_RENDER_ID, 66, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
