@@ -5,7 +5,7 @@
 **CaseSubscreen** 是一套面向 PC 机箱内置长条竖屏（**ESP32-P4X + FL51277 10.11" `440×1920` RGB888 60Hz 触控屏**）与 Windows 11 桌面的极简硬件性能监控系统。
 
 电脑端采用 **100% 纯原生 Rust** 打造，**零浏览器内核 / 零 Electron / 零 WebView2 / 零额外监控软件（无需 HWiNFO / AIDA64）**，单文件 `.exe` 仅 **~672 KB**，集成了：
-- **底层硬件直采引擎**（AMD Zen 1~5 PawnIO + AMD ADL2 + NVIDIA NVML + RTSS 1% Low + Win32 SysInfo）
+- **底层硬件直采引擎**（AMD Zen 1~5 PawnIO + AMD ADL2 + NVIDIA NVML + 原生 ETW 逐帧 1% Low + Win32 SysInfo，**免装 RTSS**）
 - **Windows 11 任务栏像素监控条（Pixel Bar）**（逐像素透明融入任务栏、全屏自动隐藏）
 - **440:1920 原生无框桌面悬浮副屏**（与实体 ESP32-P4 副屏 1:1 同源 Monolith 5 页表盘）
 - **按需拉起、关窗即释放的 Monolith Studio 控制中心**（外观主题、串口诊断、一键原厂备份与刷机）
@@ -48,8 +48,8 @@
 ```mermaid
 flowchart LR
     subgraph PC["Windows Host — case-subscreen-agent.exe (~672 KB Pure Rust)"]
-        S["Sensors\nPawnIO Zen1-5 · ADL2 · NVML · RTSS · Win32"]
-        W["Telemetry Worker\n1 Hz Frame · 10 Hz RTSS 1% Low"]
+        S["Sensors\nPawnIO Zen1-5 · ADL2 · NVML · Native ETW · Win32"]
+        W["Telemetry Worker\n1 Hz Event-Driven · Native ETW Frame Stream"]
         TB["Taskbar Pixel Bar\nUpdateLayeredWindow Bitmap Engine"]
         DW["Desktop Floating Subscreen\n440:1920 WARP Direct2D"]
         ST["Monolith Studio (On-Demand)\nAppearance · Device · Firmware Lab"]

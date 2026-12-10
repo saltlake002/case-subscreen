@@ -1079,7 +1079,7 @@ impl StudioRenderer {
         self.text(rt, b, &self.fonts.mono_sm, &format!("{:.0} MHz · {:.1} W", m.gpu_clock_mhz, m.gpu_power_w), RectF::new(cols[1], 182.0, col_w, 16.0), COL_MUTED, Align::Left, true);
 
         // Col 2: MEM & FPS
-        self.text(rt, b, &self.fonts.mono_sm, "FRAME RATE (RTSS)", RectF::new(cols[2], 98.0, col_w, 16.0), COL_MUTED, Align::Left, true);
+        self.text(rt, b, &self.fonts.mono_sm, "FRAME RATE (ETW)", RectF::new(cols[2], 98.0, col_w, 16.0), COL_MUTED, Align::Left, true);
         let fps_txt = if m.fps > 0.5 { format!("{:.0}", m.fps) } else { "--".to_string() };
         self.text(rt, b, &self.fonts.metric_lg, &fps_txt, RectF::new(cols[2], 116.0, col_w, 40.0), if m.fps > 0.5 { accent } else { COL_DIM }, Align::Left, true);
         self.text(rt, b, &self.fonts.mono_sm, &format!("RAM   {:.1}/{:.0} GB", m.ram_used_gb, m.ram_total_gb), RectF::new(cols[2], 162.0, col_w, 16.0), COL_SILVER, Align::Left, true);

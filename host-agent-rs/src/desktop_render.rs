@@ -685,7 +685,7 @@ impl MonolithRenderer {
         // HERO
         if has_fps {
             self.draw_text(rt, brush, &self.fonts.f14, "FRAME RATE", mx, y0 + 32.0, 200.0, 22.0, COL_MUTED, Align::Left, false);
-            self.draw_text(rt, brush, &self.fonts.f14, "RTSS", mx, y0 + 32.0, iw, 22.0, COL_DIM, Align::Right, false);
+            self.draw_text(rt, brush, &self.fonts.f14, "ETW", mx, y0 + 32.0, iw, 22.0, COL_DIM, Align::Right, false);
             let v = format!("{}", m.fps.round() as i32);
             self.draw_text(rt, brush, &self.fonts.f144, &v, mx - 6.0, y0 + 48.0, 380.0, 165.0, COL_WHITE, Align::Left, false);
             self.draw_text(rt, brush, &self.fonts.f20_bold, "FPS", mx, y0 + 224.0, 120.0, 28.0, acc, Align::Left, false);
@@ -843,7 +843,7 @@ impl MonolithRenderer {
         // 01 FPS / PWR
         if has_fps {
             self.draw_text(rt, brush, &self.fonts.f16_semi, "01  FRAME RATE", mx, y0 + 28.0, 240.0, 24.0, COL_WHITE, Align::Left, false);
-            self.draw_pill(rt, brush, mx + iw, y0 + 24.0, 68.0, "RTSS", acc, acc);
+            self.draw_pill(rt, brush, mx + iw, y0 + 24.0, 68.0, "ETW", acc, acc);
             let v = format!("{}", m.fps.round() as i32);
             self.draw_text(rt, brush, &self.fonts.f96, &v, mx - 4.0, y0 + 58.0, 210.0, 120.0, COL_WHITE, Align::Left, false);
             let ux = mx + if m.fps >= 99.5 { 154.0 } else if m.fps >= 9.5 { 108.0 } else { 62.0 };
@@ -1097,7 +1097,7 @@ impl MonolithRenderer {
 
         // Hero
         if has_fps {
-            self.draw_text(rt, brush, &self.fonts.f13_mono, "FPS // RTSS", mx, y0 + 32.0, 180.0, 20.0, COL_MUTED, Align::Left, false);
+            self.draw_text(rt, brush, &self.fonts.f13_mono, "FPS // ETW", mx, y0 + 32.0, 180.0, 20.0, COL_MUTED, Align::Left, false);
             let low = if m.fps_1p_low > 1.0 {
                 format!("1% LOW  {}", m.fps_1p_low.round() as i32)
             } else {
@@ -1236,9 +1236,9 @@ impl MonolithRenderer {
             let ux = rx + if m.fps >= 99.5 { 154.0 } else if m.fps >= 9.5 { 108.0 } else { 62.0 };
             self.draw_text(rt, brush, &self.fonts.f20, "FPS", ux, y0 + 174.0, 60.0, 26.0, COL_MUTED, Align::Left, false);
             let meta = if m.fps_1p_low > 1.0 {
-                format!("1% LOW {}   RTSS ACTIVE", m.fps_1p_low.round() as i32)
+                format!("1% LOW {}   ETW ACTIVE", m.fps_1p_low.round() as i32)
             } else {
-                "1% LOW --   RTSS ACTIVE".to_string()
+                "1% LOW --   ETW ACTIVE".to_string()
             };
             self.draw_text(rt, brush, &self.fonts.f16, &meta, rx, y0 + 244.0, rw, 24.0, COL_SILVER, Align::Left, false);
             self.draw_thin_bar(rt, brush, rx, y0 + 282.0, rw, (m.fps / 240.0) * 100.0, acc);

@@ -8,7 +8,6 @@ mod desktop_widget;
 mod etw_fps;
 mod metrics;
 mod nvml;
-mod rtss;
 mod serial_link;
 mod studio_window;
 mod sys_info;
@@ -22,7 +21,6 @@ use desktop_widget::WidgetHandle;
 use etw_fps::EtwFpsMonitor;
 use metrics::{encode_brightness_cmd, encode_page_cmd, Metrics};
 use nvml::NvmlReader;
-use rtss::RtssReader;
 use serial_link::{probe_device_port, SerialPort};
 use std::env;
 use std::ptr;
@@ -133,9 +131,6 @@ struct TelemetryEngine {
     amd_gpu: AmdAdlReader,
     nv_gpu: Option<NvmlReader>,
     etw: EtwFpsMonitor,
-    rtss: RtssReader,
-    last_fps: (f32, f32),
-    rtss_active_game: bool,
     start: Instant,
     pub cpu_source: String,
     pub gpu_source: String,
@@ -164,9 +159,9 @@ impl TelemetryEngine {
             "未检测到独立 GPU".to_string()
         };
         let fps_source = if etw.available {
-            "Native ETW (DXGI/D3D9) + RTSS Fallback".to_string()
+            "Native ETW (DXGI/D3D9)".to_string()
         } else {
-            "RTSS SharedMemory (Run as Admin for Native ETW)".to_string()
+            "Native ETW 不可用（需管理员权限）".to_string()
         };
 
         Self {
@@ -175,19 +170,11 @@ impl TelemetryEngine {
             amd_gpu,
             nv_gpu,
             etw,
-            rtss: RtssReader::new(),
-            last_fps: (0.0, 0.0),
-            rtss_active_game: false,
             start: Instant::now(),
             cpu_source,
             gpu_source,
             fps_source,
         }
-    }
-
-    fn poll_rtss(&mut self) {
-        self.last_fps = self.rtss.poll();
-        self.rtss_active_game = self.last_fps.0 > 0.5;
     }
 
     fn sample(&mut self, demo: bool) -> Metrics {
@@ -211,17 +198,10 @@ impl TelemetryEngine {
             nv.read(&mut m);
         }
 
-        // Primary: zero-injection native ETW (frame-by-frame accurate up to 1000+ FPS).
-        // Fallback: RTSS shared memory (covers non-admin runs or pure OpenGL apps).
-        let etw_fps = self.etw.sample_fps();
-        if etw_fps.0 > 0.5 {
-            self.last_fps = etw_fps;
-            self.rtss_active_game = false;
-        } else {
-            self.poll_rtss();
-        }
-        m.fps = self.last_fps.0;
-        m.fps_1p_low = self.last_fps.1;
+        // Zero-injection native ETW (frame-by-frame accurate up to 1000+ FPS)
+        let (fps, low_1p) = self.etw.sample_fps();
+        m.fps = fps;
+        m.fps_1p_low = low_1p;
         m
     }
 }
@@ -511,12 +491,6 @@ fn main() {
                 }
             }
 
-            // High-frequency RTSS peek is ONLY needed when ETW is unavailable AND RTSS is actively tracking a game.
-            // When Native ETW is active, every frame is captured in kernel buffers at 1Hz worker wakeups.
-            if !engine.etw.available && engine.rtss_active_game {
-                engine.poll_rtss();
-            }
-
             // Periodic hardware sample + USB frame push
             if last_send
                 .map(|t| t.elapsed() >= sample_interval)
@@ -551,18 +525,13 @@ fn main() {
                 }
             }
 
-            // Event-driven adaptive sleep via recv_timeout:
+            // Pure event-driven sleep via recv_timeout:
             // - Instant (<1ms) wakeup on any tray/Studio/USB hotplug command
-            // - 1 Hz (1000ms) idle & Native ETW cadence (10x fewer wakeups for Ryzen deep C-states)
-            // - 10 Hz (100ms) ONLY during non-admin RTSS fallback gameplay
-            let next_sample_rem = last_send
+            // - 1 Hz (1000ms) cadence even during 500+ FPS gaming (ETW batches frames in kernel)
+            let wait_dur = last_send
                 .map(|t| sample_interval.saturating_sub(t.elapsed()))
-                .unwrap_or(Duration::ZERO);
-            let wait_dur = if !engine.etw.available && engine.rtss_active_game {
-                next_sample_rem.min(Duration::from_millis(100))
-            } else {
-                next_sample_rem.max(Duration::from_millis(5))
-            };
+                .unwrap_or(Duration::ZERO)
+                .max(Duration::from_millis(5));
             if let Ok(cmd) = rx.recv_timeout(wait_dur) {
                 match cmd {
                     ControlCmd::SetPage(p) => {

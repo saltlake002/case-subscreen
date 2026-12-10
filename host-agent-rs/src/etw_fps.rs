@@ -11,8 +11,8 @@
 //!   the hot callback), covering 3~4+ full seconds even at 500+ FPS.
 //! - Computes true frame-by-frame average FPS (1s window) and PresentMon/CapFrameX-grade 1% Low
 //!   (average of slowest 1% frame times over up to 2s / 2048 frames).
-//! - Requires Administrator privileges (which the agent already holds for PawnIO); degrades
-//!   gracefully to `available = false` when non-elevated so `RtssReader` acts as fallback.
+//! - Requires ETW trace permission (Administrator or Performance Log Users, which the agent
+//!   already holds for PawnIO); degrades safely to `available = false` if unavailable.
 
 use std::mem;
 use std::ptr;

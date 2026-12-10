@@ -51,7 +51,7 @@
 ### 3.1 纯原生传感器采集
 - **AMD Zen 1~5 CPU（`amd_pawnio.rs`）**：内嵌签名 `AMDFamily17.bin`，调用本机 `PawnIOLib.dll` 读取 SMN 温度寄存器 `0x00059800`（带 `Global\Access_PCI` 跨进程互斥锁与 `WAIT_ABANDONED` 容错）、RAPL 封装能量 MSR 与逐核 `APERF/MPERF` 真实动态睿频；睡眠唤醒 `dt > 10s` 自动重置能量基准防尖峰。
 - **GPU（`amd_adl.rs` / `nvml.rs`）**：优先直调 `atiadlxx.dll` (ADL2) `ADL2_New_QueryPMLogData_Get` 与显存接口，无 AMD 独显时自动回退至 `nvml.dll`。
-- **帧率（`rtss.rs`）**：10 Hz 轻量读取 `RTSSSharedMemoryV2`，并通过 `VirtualQuery` 校验映射区大小防止异常头越界读。
+- **帧率（`etw_fps.rs`）**：通过 Windows 原生实时 ETW 会话仅订阅轻量 `Microsoft-Windows-DXGI`（`Present_Start` 42/55）与 `Microsoft-Windows-D3D9`（`Present_Start` 1），按 `(PID, pSwapChain)` 精确去重并在 2048 帧定长环形缓冲中逐帧统计平均 FPS 与最慢 1% 帧均值（1% Low）；无需安装或注入 RTSS。
 
 ### 3.2 图形与 Win32 稳定性设计
 - **杜绝显卡 TDR**：浮窗（`desktop_render.rs`）与主控台（`studio_window.rs`）均强制使用 **`D2D1_RENDER_TARGET_TYPE_SOFTWARE`（Direct2D WARP）+ `D2D1_PRESENT_OPTIONS_IMMEDIATELY`**，完全不创建硬件 DXGI 交换链、0 显存占用、不阻塞 VSync，杜绝多层透明窗口与 AMD/NVIDIA 驱动死锁引发的 `LiveKernelEvent 141`。
