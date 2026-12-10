@@ -1,3 +1,6 @@
+use crate::d2d_loader::{
+    create_d2d_factory_single_threaded, create_dwrite_factory_shared, trim_process_working_set,
+};
 use crate::desktop_widget::WidgetHandle;
 use crate::serial_link::list_com_ports;
 use crate::sys_info::is_elevated;
@@ -21,16 +24,14 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_LIGHT,
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_LIGHT,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -300,10 +301,9 @@ struct StudioRenderer {
 impl StudioRenderer {
     fn new() -> Result<Self, String> {
         unsafe {
-            let d2d: ID2D1Factory =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-                    .map_err(|e| format!("D2D1CreateFactory: {:?}", e))?;
-            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+            let d2d: ID2D1Factory = create_d2d_factory_single_threaded()
+                .map_err(|e| format!("D2D1CreateFactory: {:?}", e))?;
+            let dw: IDWriteFactory = create_dwrite_factory_shared()
                 .map_err(|e| format!("DWriteCreateFactory: {:?}", e))?;
 
             let mk = |family: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT| -> Result<IDWriteTextFormat, String> {
@@ -1201,7 +1201,7 @@ impl StudioRenderer {
         let frame_txt = if st.last_frame.is_empty() {
             "Waiting for first telemetry sample..."
         } else {
-            st.last_frame.as_str()
+            st.last_frame.as_ref()
         };
         self.text(
             rt,
@@ -1577,7 +1577,9 @@ impl StudioRuntime {
             }
         }
         if self.selected_port.is_none() {
-            self.selected_port = linked.or_else(|| self.com_ports.first().map(|(p, _)| p.clone()));
+            self.selected_port = linked
+                .map(|p| p.to_string())
+                .or_else(|| self.com_ports.first().map(|(p, _)| p.clone()));
         }
     }
 
@@ -2320,4 +2322,5 @@ fn run_studio_thread(
         }
     });
     unsafe { CoUninitialize() };
+    trim_process_working_set();
 }

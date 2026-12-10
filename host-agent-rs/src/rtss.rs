@@ -23,6 +23,8 @@ const RTSS_NAME_UTF16: [u16; 19] = [
 pub struct RtssReader {
     window: VecDeque<f32>,
     last_pid: u32,
+    last_entry_idx: Option<usize>,
+    last_full_scan: Instant,
     handle: HANDLE,
     view: *const u8,
     region_size: usize,
@@ -42,6 +44,8 @@ impl RtssReader {
         Self {
             window: VecDeque::with_capacity(MAX_FPS_SAMPLES),
             last_pid: 0,
+            last_entry_idx: None,
+            last_full_scan: Instant::now() - Duration::from_secs(5),
             handle: ptr::null_mut(),
             view: ptr::null(),
             region_size: 0,
@@ -159,12 +163,13 @@ impl RtssReader {
             let mut best_priority: u8 = 0; // 2 = foreground match, 1 = active 3D game
             let mut best_age: u32 = u32::MAX;
             let mut best_pid: u32 = 0;
+            let mut best_slot: Option<usize> = None;
 
-            for i in 0..arr_size {
+            let inspect_slot = |i: usize| -> Option<(u8, u32, f32, f32, u32)> {
                 let entry = base.add(arr_offset + i * entry_size);
                 let pid = read_u32(entry);
                 if pid == 0 {
-                    continue;
+                    return None;
                 }
                 let t0 = read_u32(entry.add(268));
                 let t1 = read_u32(entry.add(272));
@@ -173,7 +178,7 @@ impl RtssReader {
 
                 let age = now_tick.wrapping_sub(t1);
                 if t1 == 0 || age > 2500 {
-                    continue;
+                    return None;
                 }
 
                 let dt_ms = t1.wrapping_sub(t0);
@@ -189,7 +194,7 @@ impl RtssReader {
                 };
                 let fps = if avg_fps >= 1.0 { avg_fps } else { inst_fps };
                 if !(1.0..=2000.0).contains(&fps) {
-                    continue;
+                    return None;
                 }
 
                 // Ignore low-FPS background desktop Electron/Flutter apps (e.g. 1~4 FPS tray apps)
@@ -197,21 +202,51 @@ impl RtssReader {
                 let is_fg = fg_pid != 0 && pid == fg_pid;
                 let looks_like_game = fps >= 12.0 && frames >= 6;
                 if !is_fg && !looks_like_game {
-                    continue;
+                    return None;
                 }
                 if is_fg && fps < 6.0 && frames < 4 {
-                    continue;
+                    return None;
                 }
 
                 let prio: u8 = if is_fg { 2 } else { 1 };
-                if prio > best_priority || (prio == best_priority && age <= best_age) {
-                    best_priority = prio;
-                    best_age = age;
-                    best_fps = fps;
-                    best_inst_fps = inst_fps.clamp(1.0, 2000.0);
-                    best_pid = pid;
+                Some((prio, age, fps, inst_fps.clamp(1.0, 2000.0), pid))
+            };
+
+            // Fast path: peek the cached active game slot first to avoid scanning 256 x 12.4KB (~3.1 MB)
+            // shared memory on every tick (prevents L3/V-Cache pollution during gaming).
+            let mut fast_hit = false;
+            if let Some(cached_i) = self.last_entry_idx {
+                if cached_i < arr_size && self.last_full_scan.elapsed() < Duration::from_secs(1) {
+                    if let Some((prio, age, fps, inst_fps, pid)) = inspect_slot(cached_i) {
+                        if pid == self.last_pid && (prio == 2 || fg_pid == 0 || fg_pid == pid) {
+                            best_priority = prio;
+                            best_age = age;
+                            best_fps = fps;
+                            best_inst_fps = inst_fps;
+                            best_pid = pid;
+                            best_slot = Some(cached_i);
+                            fast_hit = true;
+                        }
+                    }
                 }
             }
+
+            if !fast_hit {
+                self.last_full_scan = Instant::now();
+                for i in 0..arr_size {
+                    if let Some((prio, age, fps, inst_fps, pid)) = inspect_slot(i) {
+                        if prio > best_priority || (prio == best_priority && age <= best_age) {
+                            best_priority = prio;
+                            best_age = age;
+                            best_fps = fps;
+                            best_inst_fps = inst_fps;
+                            best_pid = pid;
+                            best_slot = Some(i);
+                        }
+                    }
+                }
+            }
+            self.last_entry_idx = best_slot;
 
             if best_fps > 0.5 {
                 if best_pid != self.last_pid {
@@ -223,14 +258,21 @@ impl RtssReader {
                 }
                 self.window.push_back(best_inst_fps);
 
-                let mut sorted: Vec<f32> = self.window.iter().copied().collect();
-                sorted.sort_by(|a, b| a.total_cmp(b));
-                let idx = ((sorted.len() as f32) * 0.01).floor() as usize;
-                let low_1p = sorted[idx.min(sorted.len() - 1)].min(best_fps);
+                // Zero-allocation stack sort for 1% Low
+                let mut sorted = [0.0f32; MAX_FPS_SAMPLES];
+                let n = self.window.len().min(MAX_FPS_SAMPLES);
+                for (dst, &src) in sorted.iter_mut().zip(self.window.iter()) {
+                    *dst = src;
+                }
+                let slice = &mut sorted[..n];
+                slice.sort_unstable_by(|a, b| a.total_cmp(b));
+                let idx = ((n as f32) * 0.01).floor() as usize;
+                let low_1p = slice[idx.min(n - 1)].min(best_fps);
                 (best_fps, low_1p)
             } else {
                 self.window.clear();
                 self.last_pid = 0;
+                self.last_entry_idx = None;
                 (0.0, 0.0)
             }
         }

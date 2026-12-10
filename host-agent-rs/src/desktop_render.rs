@@ -1,3 +1,4 @@
+use crate::d2d_loader::{create_d2d_factory_single_threaded, create_dwrite_factory_shared};
 use crate::widget_state::{
     RenderSnapshot, CONTENT_H, FOOTER_H, HEADER_H, LOGICAL_H, LOGICAL_W,
 };
@@ -10,19 +11,18 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_EXTRA_LIGHT, DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_WEIGHT_MEDIUM,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_EXTRA_LIGHT, DWRITE_FONT_WEIGHT_LIGHT,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
@@ -121,11 +121,10 @@ fn make_fmt(
 
 impl MonolithRenderer {
     pub fn new() -> windows::core::Result<Self> {
-        unsafe {
-            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let d2d: ID2D1Factory = create_d2d_factory_single_threaded()?;
+        let dw: IDWriteFactory = create_dwrite_factory_shared()?;
 
-            let fonts = Fonts {
+        let fonts = Fonts {
                 f144: make_fmt(&dw, w!("Segoe UI"), DWRITE_FONT_WEIGHT_EXTRA_LIGHT, 138.0)?,
                 f96: make_fmt(&dw, w!("Segoe UI"), DWRITE_FONT_WEIGHT_EXTRA_LIGHT, 94.0)?,
                 f44: make_fmt(&dw, w!("Bahnschrift"), DWRITE_FONT_WEIGHT_LIGHT, 42.0)?,
@@ -138,16 +137,15 @@ impl MonolithRenderer {
                 f13_mono: make_fmt(&dw, w!("Consolas"), DWRITE_FONT_WEIGHT_NORMAL, 13.0)?,
             };
 
-            Ok(Self {
-                d2d,
-                dw,
-                rt: None,
-                brush: None,
-                fonts,
-                pixel_w: 0,
-                pixel_h: 0,
-            })
-        }
+        Ok(Self {
+            d2d,
+            dw,
+            rt: None,
+            brush: None,
+            fonts,
+            pixel_w: 0,
+            pixel_h: 0,
+        })
     }
 
     pub fn ensure_target(&mut self, hwnd: HWND, w: u32, h: u32) -> windows::core::Result<()> {

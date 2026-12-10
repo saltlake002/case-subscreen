@@ -38,6 +38,7 @@ const WM_TB_TOGGLE: u32 = WM_APP + 60;
 const WM_TB_SET_STYLE: u32 = WM_APP + 62;
 const WM_TB_REFRESH: u32 = WM_APP + 65;
 const WM_TB_SET_HIDE_FS: u32 = WM_APP + 66;
+const WM_TB_SAMPLE: u32 = WM_APP + 67;
 const WM_TB_QUIT: u32 = WM_APP + 69;
 
 // Right-click menu IDs
@@ -97,6 +98,10 @@ impl TaskbarHandle {
 
     pub fn refresh(&self) {
         self.post(WM_TB_REFRESH, 0, 0);
+    }
+
+    pub fn notify_sample(&self) {
+        self.post(WM_TB_SAMPLE, 0, 0);
     }
 
     pub fn quit(&self) {
@@ -522,25 +527,90 @@ fn render_pixel_strip(
     canvas.dot_shadowed(8, 7, 4, beacon_col, if pulse_on { 255 } else { 145 }, glass);
     canvas.fill_rect(9, 14, 2, 19, 0x383840, if glass { 120 } else { 180 });
 
+/// Zero-allocation stack string formatter for the 1 Hz taskbar render loop.
+struct StackFmt {
+    buf: [u8; 24],
+    len: usize,
+}
+
+impl StackFmt {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0; 24],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let avail = self.buf.len() - self.len;
+        let n = bytes.len().min(avail);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+    }
+
+    #[inline]
+    fn push_u32(&mut self, mut v: u32) {
+        let mut tmp = [0u8; 10];
+        let mut n = 0usize;
+        if v == 0 {
+            tmp[0] = b'0';
+            n = 1;
+        } else {
+            while v > 0 && n < tmp.len() {
+                tmp[n] = b'0' + (v % 10) as u8;
+                v /= 10;
+                n += 1;
+            }
+        }
+        for i in (0..n).rev() {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = tmp[i];
+                self.len += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn fmt_int_suffix(val: f32, max_val: f32, suffix: &str) -> Self {
+        let mut f = Self::new();
+        f.push_u32(val.clamp(0.0, max_val).round() as u32);
+        f.push_str(suffix);
+        f
+    }
+
+    #[inline]
+    fn fmt_one_dec_suffix(val: f32, max_val: f32, suffix: &str) -> Self {
+        let mut f = Self::new();
+        let tenths = (val.clamp(0.0, max_val) * 10.0).round() as u32;
+        f.push_u32(tenths / 10);
+        f.push_str(".");
+        f.push_u32(tenths % 10);
+        f.push_str(suffix);
+        f
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) }
+    }
+}
+
     // ==================== MODULE 1: CPU (x: 18..174) ====================
     let cpu_hot = m.cpu_temp >= st.cpu_alert_c as f32;
     let cpu_temp_col = if cpu_hot { 0xE52521 } else { 0xF5F5F3 };
-    let cpu_temp_str = if m.cpu_temp > 1.0 {
-        format!("{:.0}°", m.cpu_temp.clamp(0.0, 125.0))
-    } else {
-        "--°".to_string()
-    };
-    let cpu_w_str = if m.cpu_power_w >= 0.5 {
-        format!("{:.0}W", m.cpu_power_w.clamp(0.0, 999.0))
-    } else {
-        "--W".to_string()
-    };
-    let cpu_u_str = format!("{:.0}%", m.cpu_usage.clamp(0.0, 100.0));
+    let cpu_temp_fmt = StackFmt::fmt_int_suffix(m.cpu_temp, 125.0, "°");
+    let cpu_temp_str = if m.cpu_temp > 1.0 { cpu_temp_fmt.as_str() } else { "--°" };
+    let cpu_w_fmt = StackFmt::fmt_int_suffix(m.cpu_power_w, 999.0, "W");
+    let cpu_w_str = if m.cpu_power_w >= 0.5 { cpu_w_fmt.as_str() } else { "--W" };
+    let cpu_u_fmt = StackFmt::fmt_int_suffix(m.cpu_usage, 100.0, "%");
 
     canvas.draw_micro(18, 5, "CPU", 2, accent, 255, glass);
-    canvas.draw_micro(76, 5, &cpu_u_str, 2, 0xE8E8E6, 255, glass);
-    canvas.draw_micro_right(174, 5, &cpu_w_str, 2, 0xA8A8A6, 235, glass);
-    canvas.draw_text_5x7(18, 19, &cpu_temp_str, 2, cpu_temp_col, 255, glass);
+    canvas.draw_micro(76, 5, cpu_u_fmt.as_str(), 2, 0xE8E8E6, 255, glass);
+    canvas.draw_micro_right(174, 5, cpu_w_str, 2, 0xA8A8A6, 235, glass);
+    canvas.draw_text_5x7(18, 19, cpu_temp_str, 2, cpu_temp_col, 255, glass);
     canvas.draw_dot_meter(76, 19, m.cpu_usage, accent, cpu_hot, glass);
 
     canvas.draw_pixel_divider(184, glass);
@@ -548,41 +618,35 @@ fn render_pixel_strip(
     // ==================== MODULE 2: GPU (x: 194..350) ====================
     let gpu_hot = m.gpu_temp >= st.gpu_alert_c as f32;
     let gpu_temp_col = if gpu_hot { 0xE52521 } else { 0xF5F5F3 };
-    let gpu_temp_str = if m.gpu_temp > 1.0 {
-        format!("{:.0}°", m.gpu_temp.clamp(0.0, 125.0))
-    } else {
-        "--°".to_string()
-    };
-    let gpu_w_str = if m.gpu_power_w >= 0.5 {
-        format!("{:.0}W", m.gpu_power_w.clamp(0.0, 999.0))
-    } else {
-        "--W".to_string()
-    };
-    let gpu_u_str = format!("{:.0}%", m.gpu_usage.clamp(0.0, 100.0));
+    let gpu_temp_fmt = StackFmt::fmt_int_suffix(m.gpu_temp, 125.0, "°");
+    let gpu_temp_str = if m.gpu_temp > 1.0 { gpu_temp_fmt.as_str() } else { "--°" };
+    let gpu_w_fmt = StackFmt::fmt_int_suffix(m.gpu_power_w, 999.0, "W");
+    let gpu_w_str = if m.gpu_power_w >= 0.5 { gpu_w_fmt.as_str() } else { "--W" };
+    let gpu_u_fmt = StackFmt::fmt_int_suffix(m.gpu_usage, 100.0, "%");
 
     canvas.draw_micro(194, 5, "GPU", 2, 0xD2D2D0, 255, glass);
-    canvas.draw_micro(252, 5, &gpu_u_str, 2, 0xE8E8E6, 255, glass);
-    canvas.draw_micro_right(350, 5, &gpu_w_str, 2, 0xA8A8A6, 235, glass);
-    canvas.draw_text_5x7(194, 19, &gpu_temp_str, 2, gpu_temp_col, 255, glass);
+    canvas.draw_micro(252, 5, gpu_u_fmt.as_str(), 2, 0xE8E8E6, 255, glass);
+    canvas.draw_micro_right(350, 5, gpu_w_str, 2, 0xA8A8A6, 235, glass);
+    canvas.draw_text_5x7(194, 19, gpu_temp_str, 2, gpu_temp_col, 255, glass);
     canvas.draw_dot_meter(252, 19, m.gpu_usage, accent, gpu_hot, glass);
 
     canvas.draw_pixel_divider(360, glass);
 
     // ==================== MODULE 3: FPS (in-game) or RAM/VRAM (x: 370..466) ====================
     if m.fps > 0.5 {
-        let fps_str = format!("{:.0}", m.fps.clamp(0.0, 999.0));
-        let low_str = format!("{:.0}", m.fps_1p_low.clamp(0.0, 999.0));
+        let fps_fmt = StackFmt::fmt_int_suffix(m.fps, 999.0, "");
+        let low_fmt = StackFmt::fmt_int_suffix(m.fps_1p_low, 999.0, "");
         canvas.draw_micro(370, 5, "FPS", 2, accent, 255, glass);
-        canvas.draw_micro_right(466, 5, &low_str, 2, 0x9C9C9A, 225, glass);
-        let fw = canvas.measure_5x7(&fps_str, 2);
-        canvas.draw_text_5x7(370 + ((96 - fw).max(0) / 2), 19, &fps_str, 2, 0xF5F5F3, 255, glass);
+        canvas.draw_micro_right(466, 5, low_fmt.as_str(), 2, 0x9C9C9A, 225, glass);
+        let fw = canvas.measure_5x7(fps_fmt.as_str(), 2);
+        canvas.draw_text_5x7(370 + ((96 - fw).max(0) / 2), 19, fps_fmt.as_str(), 2, 0xF5F5F3, 255, glass);
     } else {
-        let ram_str = format!("{:.1}G", m.ram_used_gb.clamp(0.0, 999.0));
-        let vrm_str = format!("{:.1}G", m.vram_used_gb.clamp(0.0, 999.0));
+        let ram_fmt = StackFmt::fmt_one_dec_suffix(m.ram_used_gb, 999.0, "G");
+        let vrm_fmt = StackFmt::fmt_one_dec_suffix(m.vram_used_gb, 999.0, "G");
         canvas.draw_micro(370, 7, "RAM", 2, 0xA8A8A6, 240, glass);
-        canvas.draw_micro_right(466, 7, &ram_str, 2, 0xF5F5F3, 255, glass);
+        canvas.draw_micro_right(466, 7, ram_fmt.as_str(), 2, 0xF5F5F3, 255, glass);
         canvas.draw_micro(370, 23, "VRM", 2, 0x8E8E92, 235, glass);
-        canvas.draw_micro_right(466, 23, &vrm_str, 2, 0xD8D8D6, 245, glass);
+        canvas.draw_micro_right(466, 23, vrm_fmt.as_str(), 2, 0xD8D8D6, 245, glass);
     }
 
     // ==================== MODULE 4: 28-COL PIXEL SPARKLINE (x: 486..596) ====================
@@ -1431,6 +1495,16 @@ unsafe extern "system" fn taskbar_wnd_proc(
             apply_tb_action(hwnd, act);
             LRESULT(0)
         }
+        WM_TB_SAMPLE => {
+            let act = TB_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| g.as_mut().map(|rt| rt.handle_tick()))
+                    .unwrap_or_default()
+            });
+            apply_tb_action(hwnd, act);
+            LRESULT(0)
+        }
         WM_TB_REFRESH => {
             let act = TB_RT.with(|cell| {
                 cell.try_borrow()
@@ -1566,7 +1640,7 @@ fn run_taskbar_thread(
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
-        let _ = SetTimer(hwnd, TIMER_TASKBAR_ID, 500, None);
+        let _ = SetTimer(hwnd, TIMER_TASKBAR_ID, 1000, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {

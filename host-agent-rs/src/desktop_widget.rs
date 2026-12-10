@@ -1,3 +1,4 @@
+use crate::d2d_loader::trim_process_working_set;
 use crate::desktop_render::MonolithRenderer;
 use crate::tray::{ControlCmd, SharedState};
 use crate::widget_state::{RenderSnapshot, SmoothTelemetry, WidgetPrefs, HEADER_H, LOGICAL_H, LOGICAL_W};
@@ -18,8 +19,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, IsWindow, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongW,
+    GetWindowRect, IsWindow, KillTimer, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongW,
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HTCAPTION,
     HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
@@ -40,6 +42,7 @@ const WM_W_SET_CLICKTHROUGH: u32 = WM_APP + 16;
 const WM_W_SET_OPACITY: u32 = WM_APP + 17;
 const WM_W_SET_ACCENT: u32 = WM_APP + 18;
 const WM_W_SET_ALERTS: u32 = WM_APP + 20;
+const WM_W_WAKE: u32 = WM_APP + 21;
 const WM_W_QUIT: u32 = WM_APP + 19;
 
 // Right-click menu IDs
@@ -230,6 +233,10 @@ impl WidgetHandle {
         }
     }
 
+    pub fn notify_sample(&self) {
+        let _ = self.post_if_open(WM_W_WAKE, 0, 0);
+    }
+
     pub fn quit(&self) {
         let _ = self.post_if_open(WM_W_QUIT, 0, 0);
     }
@@ -315,6 +322,7 @@ struct WidgetRuntime {
     dragging_slider: bool,
     in_menu: bool,
     dirty_save_since: Option<Instant>,
+    timer_active: bool,
 }
 
 thread_local! {
@@ -378,8 +386,28 @@ impl WidgetRuntime {
         }
     }
 
+    fn ensure_timer(&mut self) {
+        if !self.timer_active {
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_RENDER_ID, 66, None);
+            }
+            self.timer_active = true;
+            self.last_tick = Instant::now();
+        }
+    }
+
+    fn sleep_timer(&mut self) {
+        if self.timer_active {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_RENDER_ID);
+            }
+            self.timer_active = false;
+        }
+    }
+
     fn mark_dirty_save(&mut self) {
         self.dirty_save_since = Some(Instant::now());
+        self.ensure_timer();
     }
 
     fn flush_dirty_save_if_ready(&mut self, force: bool) {
@@ -519,6 +547,10 @@ impl WidgetRuntime {
             self.last_sample_count = sample_count;
         }
         let changed = self.smooth.tick(&raw, has_data, dt);
+        if !changed && self.dirty_save_since.is_none() {
+            // Completely settled: stop the 15Hz timer so the UI thread sleeps at 0Hz until WM_W_WAKE
+            self.sleep_timer();
+        }
         self.visible && !self.in_menu && (changed || sample_bumped)
     }
 
@@ -643,6 +675,22 @@ unsafe extern "system" fn widget_wnd_proc(
                 if need_inv {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_W_WAKE => {
+            let need_inv = WIDGET_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        let rt = g.as_mut()?;
+                        rt.ensure_timer();
+                        Some(rt.handle_tick())
+                    })
+                    .unwrap_or(false)
+            });
+            if need_inv {
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -1066,6 +1114,7 @@ fn run_widget_thread(
             dragging_slider: false,
             in_menu: false,
             dirty_save_since: None,
+            timer_active: true,
         };
         runtime.sync_shared_flags();
 
@@ -1102,4 +1151,5 @@ fn run_widget_thread(
         });
         CoUninitialize();
     }
+    trim_process_working_set();
 }

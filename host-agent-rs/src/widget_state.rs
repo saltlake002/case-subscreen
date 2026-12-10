@@ -2,7 +2,7 @@ use crate::metrics::Metrics;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 static INI_LOCK: Mutex<()> = Mutex::new(());
 
@@ -311,15 +311,15 @@ pub struct RenderSnapshot {
     pub accent_rgb: u32,
     pub cpu_alert_c: f32,
     pub gpu_alert_c: f32,
-    pub cpu_short: String,
-    pub cpu_full: String,
-    pub gpu_short: String,
-    pub gpu_full: String,
+    pub cpu_short: Arc<str>,
+    pub cpu_full: Arc<str>,
+    pub gpu_short: Arc<str>,
+    pub gpu_full: Arc<str>,
     pub demo_mode: bool,
     pub has_data: bool,
-    pub cpu_source: String,
-    pub gpu_source: String,
-    pub usb_port: Option<String>,
+    pub cpu_source: Arc<str>,
+    pub gpu_source: Arc<str>,
+    pub usb_port: Option<Arc<str>>,
     pub sample_count: u64,
 }
 

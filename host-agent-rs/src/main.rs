@@ -2,8 +2,10 @@
 
 mod amd_adl;
 mod amd_pawnio;
+mod d2d_loader;
 mod desktop_render;
 mod desktop_widget;
+mod etw_fps;
 mod metrics;
 mod nvml;
 mod rtss;
@@ -17,6 +19,7 @@ mod widget_state;
 use amd_adl::AmdAdlReader;
 use amd_pawnio::AmdPawnIoReader;
 use desktop_widget::WidgetHandle;
+use etw_fps::EtwFpsMonitor;
 use metrics::{encode_brightness_cmd, encode_page_cmd, Metrics};
 use nvml::NvmlReader;
 use rtss::RtssReader;
@@ -129,11 +132,14 @@ struct TelemetryEngine {
     amd_cpu: AmdPawnIoReader,
     amd_gpu: AmdAdlReader,
     nv_gpu: Option<NvmlReader>,
+    etw: EtwFpsMonitor,
     rtss: RtssReader,
     last_fps: (f32, f32),
+    rtss_active_game: bool,
     start: Instant,
     pub cpu_source: String,
     pub gpu_source: String,
+    pub fps_source: String,
 }
 
 impl TelemetryEngine {
@@ -147,6 +153,7 @@ impl TelemetryEngine {
         } else {
             None
         };
+        let etw = EtwFpsMonitor::new();
 
         let cpu_source = amd_cpu.status.clone();
         let gpu_source = if amd_gpu.available {
@@ -156,22 +163,31 @@ impl TelemetryEngine {
         } else {
             "未检测到独立 GPU".to_string()
         };
+        let fps_source = if etw.available {
+            "Native ETW (DXGI/D3D9) + RTSS Fallback".to_string()
+        } else {
+            "RTSS SharedMemory (Run as Admin for Native ETW)".to_string()
+        };
 
         Self {
             sys,
             amd_cpu,
             amd_gpu,
             nv_gpu,
+            etw,
             rtss: RtssReader::new(),
             last_fps: (0.0, 0.0),
+            rtss_active_game: false,
             start: Instant::now(),
             cpu_source,
             gpu_source,
+            fps_source,
         }
     }
 
     fn poll_rtss(&mut self) {
         self.last_fps = self.rtss.poll();
+        self.rtss_active_game = self.last_fps.0 > 0.5;
     }
 
     fn sample(&mut self, demo: bool) -> Metrics {
@@ -195,7 +211,15 @@ impl TelemetryEngine {
             nv.read(&mut m);
         }
 
-        self.poll_rtss();
+        // Primary: zero-injection native ETW (frame-by-frame accurate up to 1000+ FPS).
+        // Fallback: RTSS shared memory (covers non-admin runs or pure OpenGL apps).
+        let etw_fps = self.etw.sample_fps();
+        if etw_fps.0 > 0.5 {
+            self.last_fps = etw_fps;
+            self.rtss_active_game = false;
+        } else {
+            self.poll_rtss();
+        }
         m.fps = self.last_fps.0;
         m.fps_1p_low = self.last_fps.1;
         m
@@ -207,6 +231,7 @@ fn run_dry_run(cfg: &Config) {
     let mut engine = TelemetryEngine::new();
     println!("[CaseSubscreen-RS] CPU 源: {}", engine.cpu_source);
     println!("[CaseSubscreen-RS] GPU 源: {}", engine.gpu_source);
+    println!("[CaseSubscreen-RS] FPS 源: {}", engine.fps_source);
     println!("[CaseSubscreen-RS] 权限: {}", if sys_info::is_elevated() { "管理员" } else { "普通用户" });
 
     let interval = Duration::from_secs_f64(1.0 / cfg.hz);
@@ -373,15 +398,19 @@ fn main() {
         let (gpu_short, gpu_full) = format_gpu_nameplates(raw_gpu_name);
         {
             let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.cpu_source = engine.cpu_source.clone();
-            st.gpu_source = engine.gpu_source.clone();
-            st.cpu_short = cpu_short;
-            st.cpu_full = cpu_full;
-            st.gpu_short = gpu_short;
-            st.gpu_full = gpu_full;
+            st.cpu_source = Arc::from(engine.cpu_source.as_str());
+            st.gpu_source = Arc::from(engine.gpu_source.as_str());
+            st.fps_source = Arc::from(engine.fps_source.as_str());
+            st.cpu_short = Arc::from(cpu_short);
+            st.cpu_full = Arc::from(cpu_full);
+            st.gpu_short = Arc::from(gpu_short);
+            st.gpu_full = Arc::from(gpu_full);
         }
         if console_log {
-            println!("[启动] CPU: {} | GPU: {}", engine.cpu_source, engine.gpu_source);
+            println!(
+                "[启动] CPU: {} | GPU: {} | FPS: {}",
+                engine.cpu_source, engine.gpu_source, engine.fps_source
+            );
         }
 
         let mut serial: Option<SerialPort> = None;
@@ -429,6 +458,7 @@ fn main() {
                     }
                     ControlCmd::Quit => {
                         worker_stop.store(true, Ordering::SeqCst);
+                        engine.etw.stop();
                         worker_studio.quit();
                         worker_taskbar.quit();
                         worker_widget.quit();
@@ -454,7 +484,8 @@ fn main() {
                     if console_log {
                         println!("[USB] 已连接副屏：{}", sp.port_name);
                     }
-                    worker_state.lock().unwrap_or_else(|e| e.into_inner()).connected_port = Some(sp.port_name.clone());
+                    worker_state.lock().unwrap_or_else(|e| e.into_inner()).connected_port =
+                        Some(Arc::from(sp.port_name.as_str()));
                     serial = Some(sp);
                 }
             }
@@ -480,8 +511,11 @@ fn main() {
                 }
             }
 
-            // High-frequency lightweight RTSS shared-memory peek (10Hz) for crisp 1% Low
-            engine.poll_rtss();
+            // High-frequency RTSS peek is ONLY needed when ETW is unavailable AND RTSS is actively tracking a game.
+            // When Native ETW is active, every frame is captured in kernel buffers at 1Hz worker wakeups.
+            if !engine.etw.available && engine.rtss_active_game {
+                engine.poll_rtss();
+            }
 
             // Periodic hardware sample + USB frame push
             if last_send
@@ -495,8 +529,11 @@ fn main() {
                     let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
                     st.metrics = m;
                     st.sample_count = st.sample_count.wrapping_add(1);
-                    st.last_frame = frame.trim().to_string();
+                    st.last_frame = Arc::from(frame.trim());
                 }
+                // Event-driven wake for taskbar bar & desktop widget (zero sub-second polling lag)
+                worker_taskbar.notify_sample();
+                worker_widget.notify_sample();
 
                 if let Some(ref sp) = serial {
                     if sp.write_all(frame.as_bytes()).is_err() {
@@ -514,8 +551,64 @@ fn main() {
                 }
             }
 
-            thread::sleep(Duration::from_millis(100));
+            // Event-driven adaptive sleep via recv_timeout:
+            // - Instant (<1ms) wakeup on any tray/Studio/USB hotplug command
+            // - 1 Hz (1000ms) idle & Native ETW cadence (10x fewer wakeups for Ryzen deep C-states)
+            // - 10 Hz (100ms) ONLY during non-admin RTSS fallback gameplay
+            let next_sample_rem = last_send
+                .map(|t| sample_interval.saturating_sub(t.elapsed()))
+                .unwrap_or(Duration::ZERO);
+            let wait_dur = if !engine.etw.available && engine.rtss_active_game {
+                next_sample_rem.min(Duration::from_millis(100))
+            } else {
+                next_sample_rem.max(Duration::from_millis(5))
+            };
+            if let Ok(cmd) = rx.recv_timeout(wait_dur) {
+                match cmd {
+                    ControlCmd::SetPage(p) => {
+                        worker_widget.set_page(p);
+                        pending_cmds.push(encode_page_cmd(p));
+                    }
+                    ControlCmd::SetBrightness(b) => {
+                        worker_widget.set_brightness(b);
+                        pending_cmds.push(encode_brightness_cmd(b));
+                    }
+                    ControlCmd::SetDemo(d) => {
+                        demo_mode = d;
+                        worker_state.lock().unwrap_or_else(|e| e.into_inner()).demo_mode = d;
+                    }
+                    ControlCmd::RescanUsb => {
+                        usb_paused_until = None;
+                        serial = None;
+                        last_probe = None;
+                        worker_state.lock().unwrap_or_else(|e| e.into_inner()).connected_port = None;
+                    }
+                    ControlCmd::UsbDeviceChanged => {
+                        if serial.is_none() {
+                            last_probe = None;
+                        }
+                    }
+                    ControlCmd::PauseUsb(secs) => {
+                        usb_paused_until = Some(Instant::now() + Duration::from_secs(secs));
+                        serial = None;
+                        worker_state.lock().unwrap_or_else(|e| e.into_inner()).connected_port = None;
+                    }
+                    ControlCmd::OpenStudio => {
+                        worker_studio.open_or_focus();
+                    }
+                    ControlCmd::Quit => {
+                        worker_stop.store(true, Ordering::SeqCst);
+                        engine.etw.stop();
+                        worker_studio.quit();
+                        worker_taskbar.quit();
+                        worker_widget.quit();
+                        tray::request_tray_quit();
+                        return;
+                    }
+                }
+            }
         }
+        engine.etw.stop();
     });
 
     tray::run_tray_loop(

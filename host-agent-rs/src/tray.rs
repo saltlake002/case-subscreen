@@ -96,19 +96,20 @@ pub enum ControlCmd {
 
 #[derive(Clone)]
 pub struct SharedState {
-    pub connected_port: Option<String>,
-    pub cpu_source: String,
-    pub gpu_source: String,
-    pub cpu_short: String,
-    pub cpu_full: String,
-    pub gpu_short: String,
-    pub gpu_full: String,
+    pub connected_port: Option<Arc<str>>,
+    pub cpu_source: Arc<str>,
+    pub gpu_source: Arc<str>,
+    pub fps_source: Arc<str>,
+    pub cpu_short: Arc<str>,
+    pub cpu_full: Arc<str>,
+    pub gpu_short: Arc<str>,
+    pub gpu_full: Arc<str>,
     pub demo_mode: bool,
     pub metrics: Metrics,
     pub sample_count: u64,
     pub tx_packets: u64,
     pub tx_errors: u64,
-    pub last_frame: String,
+    pub last_frame: Arc<str>,
     pub widget_visible: bool,
     pub widget_topmost: bool,
     pub widget_click_through: bool,
@@ -129,18 +130,19 @@ impl Default for SharedState {
     fn default() -> Self {
         Self {
             connected_port: None,
-            cpu_source: String::new(),
-            gpu_source: String::new(),
-            cpu_short: "CPU".to_string(),
-            cpu_full: "CPU".to_string(),
-            gpu_short: "GPU".to_string(),
-            gpu_full: "GPU".to_string(),
+            cpu_source: Arc::from(""),
+            gpu_source: Arc::from(""),
+            fps_source: Arc::from("Initializing"),
+            cpu_short: Arc::from("CPU"),
+            cpu_full: Arc::from("CPU"),
+            gpu_short: Arc::from("GPU"),
+            gpu_full: Arc::from("GPU"),
             demo_mode: false,
             metrics: Metrics::default(),
             sample_count: 0,
             tx_packets: 0,
             tx_errors: 0,
-            last_frame: String::new(),
+            last_frame: Arc::from(""),
             widget_visible: false,
             widget_topmost: true,
             widget_click_through: false,
@@ -167,6 +169,7 @@ struct TrayContext {
     studio: StudioHandle,
     taskbar: TaskbarHandle,
     hicon: HICON,
+    last_tooltip: String,
 }
 
 unsafe impl Send for TrayContext {}
@@ -281,7 +284,7 @@ fn fill_tooltip(nid: &mut NOTIFYICONDATAW, text: &str) {
 fn format_tooltip(st: &SharedState) -> String {
     let m = st.metrics;
     let link = match &st.connected_port {
-        Some(p) => p.as_str(),
+        Some(p) => p.as_ref(),
         None => "待连接",
     };
     if m.fps > 0.5 {
@@ -509,16 +512,22 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             if wparam == TIMER_TOOLTIP_ID {
-                let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(ctx) = guard.as_ref() {
-                    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                    nid.hWnd = hwnd;
-                    nid.uID = TRAY_UID;
-                    nid.uFlags = NIF_TIP;
-                    fill_tooltip(&mut nid, &format_tooltip(&st));
-                    Shell_NotifyIconW(NIM_MODIFY, &nid);
+                let mut guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ctx) = guard.as_mut() {
+                    let tip = {
+                        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                        format_tooltip(&st)
+                    };
+                    if tip != ctx.last_tooltip {
+                        ctx.last_tooltip = tip;
+                        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                        nid.hWnd = hwnd;
+                        nid.uID = TRAY_UID;
+                        nid.uFlags = NIF_TIP;
+                        fill_tooltip(&mut nid, &ctx.last_tooltip);
+                        Shell_NotifyIconW(NIM_MODIFY, &nid);
+                    }
                 }
             }
             0
@@ -713,6 +722,7 @@ pub fn run_tray_loop(
                 studio,
                 taskbar,
                 hicon,
+                last_tooltip: String::new(),
             });
         }
         TRAY_HWND.store(hwnd as isize, Ordering::Release);
