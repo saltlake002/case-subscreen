@@ -1,0 +1,28 @@
+# Build artifacts
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+host-agent-rs/target/
+
+# Python virtual environments & caches
+host-agent/.venv/
+**/__pycache__/
+*.pyc
+
+# Factory flash backups (large 16MB/32MB binary dumps)
+backups/
+
+# Third-party vendor reference repo & proprietary CAD/PDF datasheets
+reference/
+docs/vendor-board/
+docs/vendor-display/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
+*.old.exe
+.vscode/
+.idea/

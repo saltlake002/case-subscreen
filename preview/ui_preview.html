@@ -1,0 +1,1119 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>CaseSubscreen — Monolith Suite v2.0 (440×1920 1:1 预览)</title>
+<style>
+  :root {
+    --bg: #040404;
+    --bg-braun: #090909;
+    --bg-pure: #000000;
+    --bg-hud: #030304;
+    --rule: #262626;
+    --rule-dim: #18181A;
+    --track: #1C1C1E;
+    --white: #F5F5F3;
+    --silver: #A0A09E;
+    --muted: #666666;
+    --dim: #444444;
+    --red: #E52521;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  body {
+    min-height: 100vh;
+    background: radial-gradient(circle at 30% 20%, #161618 0%, #09090B 65%, #040405 100%);
+    color: var(--white);
+    font-family: "Segoe UI", "Helvetica Neue", "Inter", -apple-system, sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 56px;
+    padding: 28px 36px;
+    overflow-x: hidden;
+  }
+
+  /* ================= 左侧真机 10.11" 条形屏容器 ================= */
+  .device-stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+  }
+  .bezel {
+    padding: 10px;
+    border-radius: 22px;
+    background: linear-gradient(155deg, #2D2D31 0%, #131316 45%, #08080A 100%);
+    box-shadow:
+      0 32px 80px rgba(0,0,0,0.8),
+      0 0 0 1px rgba(255,255,255,0.08),
+      inset 0 1px 0 rgba(255,255,255,0.16);
+  }
+  .viewport {
+    width: 198px;
+    height: 864px;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #000;
+    position: relative;
+  }
+  .screen-root {
+    width: 440px;
+    height: 1920px;
+    transform: scale(0.45);
+    transform-origin: top left;
+    background: var(--bg);
+    position: relative;
+    overflow: hidden;
+    transition: filter 0.12s linear;
+  }
+
+  /* 顶部共享 Monolith 状态栏 (440x76) */
+  .hdr {
+    position: absolute; top: 0; left: 0; width: 440px; height: 76px;
+    background: var(--bg);
+    border-bottom: 1px solid var(--rule);
+    padding: 0 28px;
+    display: flex; align-items: center; justify-content: space-between;
+    z-index: 20;
+  }
+  .hdr-left { display: flex; align-items: center; gap: 10px; }
+  .status-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--red); }
+  .status-txt { font-size: 14px; letter-spacing: 3px; color: var(--white); font-weight: 500; }
+  .hdr-title {
+    position: absolute; left: 50%; transform: translateX(-50%);
+    font-size: 16px; letter-spacing: 4px; color: var(--white); font-weight: 500;
+  }
+  .hdr-bl { font-size: 14px; letter-spacing: 2px; color: var(--muted); }
+
+  /* 中部 5 页可滑动容器 (440x1768) */
+  .tileview {
+    position: absolute; top: 76px; left: 0; width: 440px; height: 1768px;
+    overflow: hidden;
+  }
+  .tile-track {
+    display: flex;
+    width: 2200px;
+    height: 1768px;
+    transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .tile {
+    width: 440px;
+    height: 1768px;
+    flex-shrink: 0;
+    position: relative;
+    overflow: hidden;
+  }
+
+  /* 底部共享 5-Tab 触控栏 (440x76) */
+  .ftr {
+    position: absolute; bottom: 0; left: 0; width: 440px; height: 76px;
+    background: var(--bg);
+    border-top: 1px solid var(--rule);
+    display: grid; grid-template-columns: repeat(5, 1fr);
+    z-index: 20;
+  }
+  .ftr-tab {
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 8px; cursor: pointer; background: transparent; border: none;
+    color: var(--muted); font-size: 16px; letter-spacing: 3px; font-weight: 500;
+  }
+  .ftr-tab .bar { width: 32px; height: 3px; background: transparent; }
+  .ftr-tab.active { color: var(--white); }
+  .ftr-tab.active .bar { background: var(--red); }
+
+  /* ================= 通用工具类 ================= */
+  .hairline { position: absolute; height: 1px; background: var(--rule); }
+  .hairline.dim { background: var(--rule-dim); }
+  .rule-bar-wrap { position: absolute; height: 3px; }
+  .rule-bar-base { position: absolute; left: 0; top: 2px; width: 100%; height: 1px; background: var(--rule); }
+  .rule-bar-fill { position: absolute; left: 0; top: 0; height: 3px; background: var(--white); }
+  .rule-bar-fill.red { background: var(--red); }
+  .num-144 {
+    font-family: "Segoe UI Light", "Helvetica Neue", sans-serif;
+    font-size: 144px; font-weight: 200; line-height: 0.92; letter-spacing: -5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .num-96 {
+    font-family: "Segoe UI Light", "Helvetica Neue", sans-serif;
+    font-size: 96px; font-weight: 200; line-height: 0.94; letter-spacing: -3px;
+    font-variant-numeric: tabular-nums;
+  }
+  .num-44 {
+    font-family: "Bahnschrift", "DIN Alternate", sans-serif;
+    font-size: 44px; font-weight: 300; line-height: 1.0; letter-spacing: -1px;
+    font-variant-numeric: tabular-nums;
+  }
+  .red { color: var(--red) !important; }
+  .white { color: var(--white) !important; }
+  .silver { color: var(--silver) !important; }
+  .muted { color: var(--muted) !important; }
+  .dim { color: var(--dim) !important; }
+
+  /* ================= PAGE 0: SWISS ================= */
+  .tile-swiss { background: var(--bg); }
+
+  /* ================= PAGE 1: BRAUN ================= */
+  .tile-braun { background: var(--bg-braun); font-family: "Bahnschrift", "Consolas", monospace; }
+  .b-pill {
+    position: absolute; right: 28px; height: 28px; padding: 0 10px;
+    border: 1px solid var(--rule); display: flex; align-items: center;
+    font-size: 14px; letter-spacing: 2px; color: var(--silver);
+  }
+  .b-pill.red-pill { border-color: var(--red); color: var(--red); }
+
+  /* ================= PAGE 2: MATRIX ================= */
+  .tile-matrix { background: var(--bg-pure); font-family: "Consolas", "Bahnschrift", monospace; }
+
+  /* ================= PAGE 3: AVIONICS ================= */
+  .tile-hud { background: var(--bg-hud); font-family: "Bahnschrift", "Segoe UI", sans-serif; }
+
+  /* ================= PAGE 4: CONTROL ================= */
+  .tile-ctl { background: var(--bg); }
+  .ctl-slider {
+    -webkit-appearance: none; appearance: none;
+    position: absolute; left: 32px; top: 224px; width: 376px; height: 14px;
+    background: var(--track); outline: none; cursor: pointer;
+  }
+  .ctl-slider::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 18px; height: 40px; background: var(--red); cursor: pointer; border: none;
+  }
+  .ctl-preset {
+    position: absolute; top: 286px; width: 88px; height: 84px;
+    background: var(--bg); border: 1px solid var(--rule);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 6px; cursor: pointer;
+  }
+  .ctl-preset.active { border: 2px solid var(--red); }
+  .ctl-preset .pv { font-size: 20px; color: var(--silver); }
+  .ctl-preset.active .pv { color: var(--white); }
+  .ctl-preset .pn { font-size: 13px; letter-spacing: 2px; color: var(--dim); }
+
+  .ctl-face {
+    position: absolute; width: 182px; height: 114px;
+    background: var(--bg); border: 1px solid var(--rule);
+    padding: 16px; display: flex; flex-direction: column; justify-content: space-between;
+    text-align: left; cursor: pointer;
+  }
+  .ctl-face.active { border: 2px solid var(--red); }
+  .ctl-face .fi { font-size: 14px; letter-spacing: 3px; color: var(--muted); }
+  .ctl-face.active .fi { color: var(--red); }
+  .ctl-face .fn { font-size: 20px; letter-spacing: 3px; color: var(--silver); font-weight: 500; }
+  .ctl-face.active .fn { color: var(--white); }
+  .ctl-face .fs { font-size: 13px; letter-spacing: 2px; color: var(--dim); }
+
+  .ctl-sw {
+    position: absolute; right: 32px; top: 868px; width: 68px; height: 34px;
+    background: var(--track); cursor: pointer; border: none; padding: 3px;
+    display: flex; align-items: center; justify-content: flex-start;
+  }
+  .ctl-sw.on { background: var(--red); justify-content: flex-end; }
+  .ctl-sw span { width: 28px; height: 28px; background: var(--white); display: block; }
+
+  /* ================= 右侧桌面端控制面板 ================= */
+  .side-panel {
+    width: 360px;
+    display: flex; flex-direction: column; gap: 20px;
+  }
+  .sp-brand {
+    display: flex; align-items: center; gap: 12px;
+    border-bottom: 1px solid #222; padding-bottom: 16px;
+  }
+  .sp-dot { width: 11px; height: 11px; border-radius: 50%; background: var(--red); }
+  .sp-title { font-size: 18px; letter-spacing: 4px; font-weight: 500; }
+  .sp-sub { font-size: 12px; color: var(--muted); margin-top: 6px; letter-spacing: 1px; line-height: 1.6; }
+
+  .sp-group { display: flex; flex-direction: column; gap: 10px; }
+  .sp-cap { font-size: 11px; letter-spacing: 3px; color: var(--muted); text-transform: uppercase; }
+  .sp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .sp-btn {
+    padding: 10px 12px; background: #0C0C0E; border: 1px solid #242428;
+    color: var(--silver); font-size: 12px; letter-spacing: 1.5px; cursor: pointer;
+    text-align: left; transition: all 0.12s;
+  }
+  .sp-btn:hover { border-color: #555; color: var(--white); }
+  .sp-btn.active { border-color: var(--red); color: var(--white); background: #140909; }
+  .sp-btn.full { grid-column: 1 / -1; }
+  .sp-btn small { display: block; font-size: 10px; color: var(--muted); margin-top: 3px; letter-spacing: 1px; }
+
+  .sp-meta {
+    border-top: 1px solid #1E1E22; padding-top: 14px;
+    font-size: 12px; color: var(--muted); line-height: 1.8;
+  }
+  .sp-meta b { color: var(--silver); font-weight: 500; }
+</style>
+</head>
+<body>
+
+  <!-- 左侧：1:1 440x1920 竖屏仿真机 -->
+  <div class="device-stage">
+    <div class="bezel">
+      <div class="viewport" id="viewport">
+        <div class="screen-root" id="screenRoot">
+
+          <!-- 顶部共享栏 -->
+          <div class="hdr">
+            <div class="hdr-left">
+              <div class="status-dot" id="hdrDot"></div>
+              <div class="status-txt" id="hdrMode">LIVE</div>
+            </div>
+            <div class="hdr-title" id="hdrTitle">01 / SWISS</div>
+            <div class="hdr-bl" id="hdrBl">BL 45%</div>
+          </div>
+
+          <!-- 5 页横向 Tileview -->
+          <div class="tileview" id="tileview">
+            <div class="tile-track" id="tileTrack">
+
+              <!-- ==================== PAGE 0: 01 / SWISS ==================== -->
+              <div class="tile tile-swiss">
+                <div style="position:absolute;left:32px;top:32px;font-size:14px;letter-spacing:4px;color:var(--muted);" id="swHeroK">FRAME RATE</div>
+                <div style="position:absolute;right:32px;top:32px;font-size:14px;letter-spacing:3px;color:var(--dim);" id="swHeroSrc">RTSS</div>
+                <div class="num-144" style="position:absolute;left:28px;top:72px;" id="swHeroV">148</div>
+                <div style="position:absolute;left:32px;top:224px;font-size:20px;letter-spacing:5px;color:var(--red);font-weight:600;" id="swHeroU">FPS</div>
+                <div style="position:absolute;right:32px;top:224px;font-size:20px;letter-spacing:1px;color:var(--silver);" id="swHeroSub">1% LOW &nbsp;118</div>
+                <div class="rule-bar-wrap" style="left:32px;top:286px;width:376px;">
+                  <div class="rule-bar-base"></div>
+                  <div class="rule-bar-fill red" id="swHeroBar" style="width:62%;"></div>
+                </div>
+                <div style="position:absolute;left:32px;top:302px;font-size:14px;color:var(--dim);">0</div>
+                <div style="position:absolute;left:50%;transform:translateX(-50%);top:302px;font-size:14px;color:var(--dim);" id="swHeroMid">120</div>
+                <div style="position:absolute;right:32px;top:302px;font-size:14px;color:var(--dim);" id="swHeroMax">240</div>
+                <div class="hairline" style="left:32px;top:356px;width:376px;"></div>
+
+                <!-- 01 CPU -->
+                <div style="position:absolute;left:32px;top:388px;font-size:14px;letter-spacing:3px;color:var(--muted);">01</div>
+                <div style="position:absolute;left:66px;top:386px;font-size:16px;letter-spacing:4px;color:var(--white);">CPU</div>
+                <div style="position:absolute;right:32px;top:388px;font-size:14px;letter-spacing:2px;color:var(--dim);">9850X3D</div>
+
+                <div style="position:absolute;left:30px;top:446px;display:flex;align-items:flex-start;gap:6px;">
+                  <span class="num-96" id="swCpuT">58</span>
+                  <span style="font-size:24px;color:var(--muted);margin-top:8px;">°C</span>
+                </div>
+                <div style="position:absolute;right:32px;top:444px;text-align:right;font-size:20px;line-height:1.8;color:var(--silver);font-variant-numeric:tabular-nums;">
+                  <div style="color:var(--white);" id="swCpuLoad">LOAD &nbsp;44%</div>
+                  <div id="swCpuClk">CLK &nbsp;5.18G</div>
+                  <div id="swCpuPwr">PWR &nbsp;64W</div>
+                </div>
+                <div class="rule-bar-wrap" style="left:32px;top:588px;width:376px;">
+                  <div class="rule-bar-base"></div>
+                  <div class="rule-bar-fill" id="swCpuBar" style="width:44%;"></div>
+                </div>
+                <div style="position:absolute;left:32px;top:604px;font-size:14px;color:var(--dim);">0</div>
+                <div style="position:absolute;left:50%;transform:translateX(-50%);top:604px;font-size:14px;letter-spacing:2px;color:var(--muted);" id="swCpuBarMid">LOAD 44%</div>
+                <div style="position:absolute;right:32px;top:604px;font-size:14px;color:var(--dim);">100</div>
+                <canvas id="swCpuChart" width="376" height="152" style="position:absolute;left:32px;top:650px;"></canvas>
+                <div class="hairline" style="left:32px;top:834px;width:376px;"></div>
+
+                <!-- 02 GPU -->
+                <div style="position:absolute;left:32px;top:866px;font-size:14px;letter-spacing:3px;color:var(--muted);">02</div>
+                <div style="position:absolute;left:66px;top:864px;font-size:16px;letter-spacing:4px;color:var(--white);">GPU</div>
+                <div style="position:absolute;right:32px;top:866px;font-size:14px;letter-spacing:2px;color:var(--dim);">RX 7800 XT</div>
+
+                <div style="position:absolute;left:30px;top:924px;display:flex;align-items:flex-start;gap:6px;">
+                  <span class="num-96" id="swGpuT">66</span>
+                  <span style="font-size:24px;color:var(--muted);margin-top:8px;">°C</span>
+                </div>
+                <div style="position:absolute;right:32px;top:922px;text-align:right;font-size:20px;line-height:1.8;color:var(--silver);font-variant-numeric:tabular-nums;">
+                  <div style="color:var(--white);" id="swGpuLoad">LOAD &nbsp;80%</div>
+                  <div id="swGpuClk">CLK &nbsp;2610M</div>
+                  <div id="swGpuPwr">PWR &nbsp;215W</div>
+                </div>
+                <div class="rule-bar-wrap" style="left:32px;top:1066px;width:376px;">
+                  <div class="rule-bar-base"></div>
+                  <div class="rule-bar-fill red" id="swGpuBar" style="width:80%;"></div>
+                </div>
+                <div style="position:absolute;left:32px;top:1082px;font-size:14px;color:var(--dim);">0</div>
+                <div style="position:absolute;left:50%;transform:translateX(-50%);top:1082px;font-size:14px;letter-spacing:2px;color:var(--muted);" id="swGpuBarMid">LOAD 80%</div>
+                <div style="position:absolute;right:32px;top:1082px;font-size:14px;color:var(--dim);">100</div>
+                <canvas id="swGpuChart" width="376" height="152" style="position:absolute;left:32px;top:1128px;"></canvas>
+                <div class="hairline" style="left:32px;top:1312px;width:376px;"></div>
+
+                <!-- 03 Memory Twin -->
+                <div style="position:absolute;left:32px;top:1352px;font-size:14px;letter-spacing:4px;color:var(--muted);">RAM</div>
+                <div class="num-44" style="position:absolute;left:32px;top:1392px;" id="swRamP">51%</div>
+                <div style="position:absolute;left:32px;top:1460px;font-size:16px;color:var(--silver);" id="swRamS">16.4 / 32 GB</div>
+                <div class="rule-bar-wrap" style="left:32px;top:1502px;width:172px;">
+                  <div class="rule-bar-base"></div>
+                  <div class="rule-bar-fill" id="swRamBar" style="width:51%;"></div>
+                </div>
+
+                <div style="position:absolute;left:220px;top:1354px;width:1px;height:156px;background:var(--rule-dim);"></div>
+
+                <div style="position:absolute;left:236px;top:1352px;font-size:14px;letter-spacing:4px;color:var(--muted);">VRAM</div>
+                <div class="num-44" style="position:absolute;left:236px;top:1392px;" id="swVramP">66%</div>
+                <div style="position:absolute;left:236px;top:1460px;font-size:16px;color:var(--silver);" id="swVramS">10.6 / 16 GB</div>
+                <div class="rule-bar-wrap" style="left:236px;top:1502px;width:172px;">
+                  <div class="rule-bar-base"></div>
+                  <div class="rule-bar-fill" id="swVramBar" style="width:66%;"></div>
+                </div>
+
+                <div class="hairline" style="left:32px;top:1562px;width:376px;"></div>
+                <div style="position:absolute;left:32px;top:1608px;font-size:14px;letter-spacing:4px;color:var(--muted);">SYSTEM DRAW</div>
+                <div style="position:absolute;left:32px;top:1638px;font-size:14px;letter-spacing:2px;color:var(--dim);">CPU + GPU PACKAGE</div>
+                <div class="num-44" style="position:absolute;right:32px;top:1606px;" id="swTotalW">279W</div>
+              </div>
+
+              <!-- ==================== PAGE 1: 02 / BRAUN ==================== -->
+              <div class="tile tile-braun">
+                <div style="position:absolute;left:28px;top:28px;font-size:16px;letter-spacing:3px;" id="brHeroTit">01 &nbsp;FRAME RATE</div>
+                <div class="b-pill red-pill" style="top:24px;" id="brHeroPill">RTSS</div>
+
+                <div style="position:absolute;left:26px;top:76px;display:flex;align-items:baseline;gap:10px;">
+                  <span class="num-96" id="brHeroV">148</span>
+                  <span style="font-size:20px;letter-spacing:2px;color:var(--muted);" id="brHeroU">FPS</span>
+                </div>
+                <div style="position:absolute;right:28px;top:92px;text-align:right;font-size:16px;line-height:1.65;color:var(--silver);" id="brHeroSide">1% LOW<br/>118 FPS</div>
+                <canvas id="brHeroRuler" width="384" height="54" style="position:absolute;left:28px;top:198px;"></canvas>
+                <div style="position:absolute;left:28px;right:28px;top:260px;display:flex;justify-content:space-between;font-size:14px;color:var(--dim);" id="brHeroScale">
+                  <span>0</span><span>60</span><span>120</span><span>180</span><span>240</span>
+                </div>
+                <div class="hairline" style="left:28px;top:304px;width:384px;"></div>
+
+                <!-- 02 CPU -->
+                <div style="position:absolute;left:28px;top:334px;font-size:16px;letter-spacing:2px;">02 &nbsp;CPU / 9850X3D</div>
+                <div class="b-pill" style="top:330px;" id="brCpuPill">5.18 GHz / 64W</div>
+                <div style="position:absolute;left:26px;top:384px;display:flex;align-items:flex-start;gap:6px;">
+                  <span class="num-96" id="brCpuT">58</span>
+                  <span style="font-size:24px;color:var(--muted);margin-top:8px;">°C</span>
+                </div>
+                <div style="position:absolute;right:28px;top:400px;text-align:right;font-size:16px;line-height:1.65;color:var(--silver);" id="brCpuSide">LOAD &nbsp;44%<br/>TCTL &nbsp;OK</div>
+                <canvas id="brCpuRuler" width="384" height="54" style="position:absolute;left:28px;top:504px;"></canvas>
+                <div style="position:absolute;left:28px;right:28px;top:566px;display:flex;justify-content:space-between;font-size:14px;color:var(--dim);">
+                  <span>20°</span><span>40°</span><span>60°</span><span>80°</span><span class="red">100°</span>
+                </div>
+                <div class="hairline dim" style="left:28px;top:608px;width:384px;"></div>
+                <canvas id="brCpuChart" width="384" height="174" style="position:absolute;left:28px;top:616px;"></canvas>
+                <div class="hairline dim" style="left:28px;top:796px;width:384px;"></div>
+                <div class="hairline" style="left:28px;top:826px;width:384px;"></div>
+
+                <!-- 03 GPU -->
+                <div style="position:absolute;left:28px;top:856px;font-size:16px;letter-spacing:2px;">03 &nbsp;GPU / 7800 XT</div>
+                <div class="b-pill" style="top:852px;" id="brGpuPill">2610 MHz / 215W</div>
+                <div style="position:absolute;left:26px;top:906px;display:flex;align-items:flex-start;gap:6px;">
+                  <span class="num-96" id="brGpuT">66</span>
+                  <span style="font-size:24px;color:var(--muted);margin-top:8px;">°C</span>
+                </div>
+                <div style="position:absolute;right:28px;top:922px;text-align:right;font-size:16px;line-height:1.65;color:var(--silver);" id="brGpuSide">LOAD &nbsp;80%<br/>EDGE &nbsp;OK</div>
+                <canvas id="brGpuRuler" width="384" height="54" style="position:absolute;left:28px;top:1026px;"></canvas>
+                <div style="position:absolute;left:28px;right:28px;top:1088px;display:flex;justify-content:space-between;font-size:14px;color:var(--dim);">
+                  <span>20°</span><span>40°</span><span>60°</span><span>80°</span><span class="red">100°</span>
+                </div>
+                <div class="hairline dim" style="left:28px;top:1130px;width:384px;"></div>
+                <canvas id="brGpuChart" width="384" height="174" style="position:absolute;left:28px;top:1138px;"></canvas>
+                <div class="hairline dim" style="left:28px;top:1318px;width:384px;"></div>
+                <div class="hairline" style="left:28px;top:1348px;width:384px;"></div>
+
+                <!-- 04 MEMORY -->
+                <div style="position:absolute;left:28px;top:1380px;font-size:16px;letter-spacing:3px;">04 &nbsp;MEMORY</div>
+                <div style="position:absolute;right:28px;top:1382px;font-size:14px;color:var(--silver);" id="brMemHdr">RAM 16.4G / VRAM 10.6G</div>
+                <canvas id="brMemBar" width="384" height="74" style="position:absolute;left:28px;top:1424px;"></canvas>
+                <div style="position:absolute;left:28px;top:1514px;font-size:14px;color:var(--muted);" id="brRamSub">RAM &nbsp;51% &nbsp;16.4 / 32 GB</div>
+                <div style="position:absolute;left:28px;top:1544px;font-size:14px;color:var(--muted);" id="brVramSub">VRAM &nbsp;66% &nbsp;10.6 / 16 GB</div>
+                <div class="hairline" style="left:28px;top:1592px;width:384px;"></div>
+                <div style="position:absolute;left:28px;top:1630px;font-size:14px;letter-spacing:3px;color:var(--muted);">TOTAL POWER</div>
+                <div style="position:absolute;left:28px;top:1658px;font-size:14px;letter-spacing:2px;color:var(--dim);">CS-440 MK.II</div>
+                <div class="num-44" style="position:absolute;right:28px;top:1624px;" id="brTotalW">279W</div>
+              </div>
+
+              <!-- ==================== PAGE 2: 03 / MATRIX ==================== -->
+              <div class="tile tile-matrix">
+                <div style="position:absolute;left:28px;top:32px;font-size:14px;letter-spacing:3px;color:var(--muted);" id="mxHeroL">FPS // RTSS</div>
+                <div style="position:absolute;right:28px;top:32px;font-size:14px;letter-spacing:2px;color:var(--red);" id="mxHeroR">1% LOW &nbsp;118</div>
+                <canvas id="mxHeroTxt" width="384" height="74" style="position:absolute;left:28px;top:76px;"></canvas>
+                <canvas id="mxHeroBar" width="384" height="34" style="position:absolute;left:28px;top:182px;"></canvas>
+                <div class="hairline" style="left:28px;top:256px;width:384px;"></div>
+
+                <div style="position:absolute;left:28px;top:290px;font-size:14px;letter-spacing:3px;color:var(--muted);">CPU // 9850X3D</div>
+                <div style="position:absolute;right:28px;top:290px;font-size:14px;letter-spacing:2px;color:var(--silver);" id="mxCpuR">5.18 GHZ &nbsp;64W</div>
+                <canvas id="mxCpuTxt" width="248" height="68" style="position:absolute;left:28px;top:336px;"></canvas>
+                <div style="position:absolute;right:28px;top:342px;text-align:right;font-size:16px;line-height:1.75;color:var(--silver);" id="mxCpuStat">LOAD &nbsp;44%<br/>TCTL &nbsp;OK</div>
+                <canvas id="mxCpuHist" width="384" height="206" style="position:absolute;left:28px;top:444px;"></canvas>
+                <div style="position:absolute;left:28px;top:672px;font-size:14px;letter-spacing:2px;color:var(--dim);">LOAD EQUALIZER // 32-SAMPLE MATRIX</div>
+                <div class="hairline" style="left:28px;top:720px;width:384px;"></div>
+
+                <div style="position:absolute;left:28px;top:754px;font-size:14px;letter-spacing:3px;color:var(--muted);">GPU // RX 7800 XT</div>
+                <div style="position:absolute;right:28px;top:754px;font-size:14px;letter-spacing:2px;color:var(--silver);" id="mxGpuR">2610 MHZ &nbsp;215W</div>
+                <canvas id="mxGpuTxt" width="248" height="68" style="position:absolute;left:28px;top:800px;"></canvas>
+                <div style="position:absolute;right:28px;top:806px;text-align:right;font-size:16px;line-height:1.75;color:var(--silver);" id="mxGpuStat">LOAD &nbsp;80%<br/>VRAM &nbsp;10.6G</div>
+                <canvas id="mxGpuHist" width="384" height="206" style="position:absolute;left:28px;top:908px;"></canvas>
+                <div style="position:absolute;left:28px;top:1136px;font-size:14px;letter-spacing:2px;color:var(--dim);">GPU ENGINE // 32-SAMPLE MATRIX</div>
+                <div class="hairline" style="left:28px;top:1184px;width:384px;"></div>
+
+                <div style="position:absolute;left:28px;top:1226px;font-size:14px;letter-spacing:2px;color:var(--muted);" id="mxRamL">RAM // 16.4 / 32 GB</div>
+                <div style="position:absolute;right:28px;top:1224px;font-size:16px;letter-spacing:2px;" id="mxRamR">51%</div>
+                <canvas id="mxRamBar" width="384" height="34" style="position:absolute;left:28px;top:1268px;"></canvas>
+
+                <div style="position:absolute;left:28px;top:1368px;font-size:14px;letter-spacing:2px;color:var(--muted);" id="mxVramL">VRAM // 10.6 / 16 GB</div>
+                <div style="position:absolute;right:28px;top:1366px;font-size:16px;letter-spacing:2px;" id="mxVramR">66%</div>
+                <canvas id="mxVramBar" width="384" height="34" style="position:absolute;left:28px;top:1410px;"></canvas>
+
+                <div class="hairline" style="left:28px;top:1520px;width:384px;"></div>
+                <div style="position:absolute;left:28px;top:1580px;font-size:14px;letter-spacing:3px;color:var(--muted);">TOTAL POWER // PACKAGE</div>
+                <div style="position:absolute;left:28px;top:1612px;font-size:14px;letter-spacing:2px;color:var(--dim);">NOTHING MATRIX EDITION</div>
+                <div class="num-44" style="position:absolute;right:28px;top:1576px;" id="mxTotalW">279W</div>
+              </div>
+
+              <!-- ==================== PAGE 3: 04 / AVIONICS HUD ==================== -->
+              <div class="tile tile-hud">
+                <canvas id="hudSpine" width="112" height="1768" style="position:absolute;left:0;top:0;"></canvas>
+
+                <!-- Node 01 -->
+                <div style="position:absolute;left:112px;top:82px;font-size:14px;letter-spacing:3px;"><span class="red">01</span> &nbsp;<span class="muted" id="hdN1Tag">FRAME RATE</span></div>
+                <div style="position:absolute;left:110px;top:118px;display:flex;align-items:baseline;gap:10px;">
+                  <span class="num-96" id="hdN1V">148</span>
+                  <span style="font-size:20px;letter-spacing:2px;color:var(--muted);" id="hdN1U">FPS</span>
+                </div>
+                <div style="position:absolute;left:112px;top:244px;font-size:16px;color:var(--silver);" id="hdN1Meta">1% LOW 118 &nbsp;&nbsp; RTSS ACTIVE</div>
+                <div class="rule-bar-wrap" style="left:112px;top:282px;width:302px;">
+                  <div class="rule-bar-base" style="top:0;height:2px;background:var(--track);"></div>
+                  <div class="rule-bar-fill red" id="hdN1Bar" style="height:2px;width:62%;"></div>
+                </div>
+
+                <!-- Node 02 CPU -->
+                <div style="position:absolute;left:112px;top:456px;font-size:14px;letter-spacing:3px;"><span class="red">02</span> &nbsp;<span class="muted">RYZEN 7 9850X3D</span></div>
+                <div style="position:absolute;left:110px;top:492px;display:flex;align-items:flex-start;gap:6px;">
+                  <span class="num-96" id="hdCpuT">58</span>
+                  <span style="font-size:24px;color:var(--muted);margin-top:8px;">°C</span>
+                </div>
+                <div style="position:absolute;left:112px;top:616px;font-size:16px;color:var(--silver);" id="hdCpuMeta">LOAD 44% &nbsp;5.18GHz &nbsp;64W</div>
+                <div class="rule-bar-wrap" style="left:112px;top:652px;width:302px;">
+                  <div class="rule-bar-base" style="top:0;height:2px;background:var(--track);"></div>
+                  <div class="rule-bar-fill" id="hdCpuBar" style="height:2px;width:44%;"></div>
+                </div>
+                <canvas id="hdCpuChart" width="302" height="170" style="position:absolute;left:112px;top:678px;"></canvas>
+
+                <!-- Node 03 GPU -->
+                <div style="position:absolute;left:112px;top:968px;font-size:14px;letter-spacing:3px;"><span class="red">03</span> &nbsp;<span class="muted">RADEON RX 7800 XT</span></div>
+                <div style="position:absolute;left:110px;top:1004px;display:flex;align-items:flex-start;gap:6px;">
+                  <span class="num-96" id="hdGpuT">66</span>
+                  <span style="font-size:24px;color:var(--muted);margin-top:8px;">°C</span>
+                </div>
+                <div style="position:absolute;left:112px;top:1128px;font-size:16px;color:var(--silver);" id="hdGpuMeta">LOAD 80% &nbsp;2610MHz &nbsp;215W</div>
+                <div class="rule-bar-wrap" style="left:112px;top:1164px;width:302px;">
+                  <div class="rule-bar-base" style="top:0;height:2px;background:var(--track);"></div>
+                  <div class="rule-bar-fill red" id="hdGpuBar" style="height:2px;width:80%;"></div>
+                </div>
+                <canvas id="hdGpuChart" width="302" height="170" style="position:absolute;left:112px;top:1190px;"></canvas>
+
+                <!-- Node 04 Memory & Power -->
+                <div style="position:absolute;left:112px;top:1470px;font-size:14px;letter-spacing:3px;"><span class="red">04</span> &nbsp;<span class="muted">MEMORY &amp; POWER</span></div>
+                <div style="position:absolute;left:112px;top:1514px;font-size:16px;" id="hdRamL">RAM &nbsp;16.4/32G &nbsp;51%</div>
+                <div class="rule-bar-wrap" style="left:112px;top:1546px;width:302px;">
+                  <div class="rule-bar-base" style="top:0;height:2px;background:var(--track);"></div>
+                  <div class="rule-bar-fill" id="hdRamBar" style="height:2px;width:51%;"></div>
+                </div>
+                <div style="position:absolute;left:112px;top:1576px;font-size:16px;" id="hdVramL">VRAM &nbsp;10.6/16G &nbsp;66%</div>
+                <div class="rule-bar-wrap" style="left:112px;top:1608px;width:302px;">
+                  <div class="rule-bar-base" style="top:0;height:2px;background:var(--track);"></div>
+                  <div class="rule-bar-fill" id="hdVramBar" style="height:2px;width:66%;"></div>
+                </div>
+                <div style="position:absolute;left:112px;top:1662px;font-size:14px;letter-spacing:3px;color:var(--muted);">TOTAL DRAW</div>
+                <div class="num-44" style="position:absolute;right:26px;top:1646px;" id="hdTotalW">279W</div>
+              </div>
+
+              <!-- ==================== PAGE 4: 05 / CONTROL ==================== -->
+              <div class="tile tile-ctl">
+                <div style="position:absolute;left:32px;top:32px;font-size:14px;letter-spacing:3px;color:var(--red);">01</div>
+                <div style="position:absolute;left:66px;top:30px;font-size:16px;letter-spacing:4px;">BRIGHTNESS</div>
+                <div style="position:absolute;right:32px;top:32px;font-size:14px;letter-spacing:2px;color:var(--dim);">25KHZ PWM</div>
+
+                <div style="position:absolute;left:30px;top:84px;display:flex;align-items:flex-start;gap:8px;">
+                  <span class="num-96" id="ctlBlVal">45</span>
+                  <span style="font-size:28px;color:var(--muted);margin-top:12px;">%</span>
+                </div>
+
+                <input type="range" min="5" max="100" value="45" class="ctl-slider" id="ctlBlSlider" />
+
+                <button class="ctl-preset" style="left:32px;" data-bl="15"><span class="pv">15%</span><span class="pn">NIGHT</span></button>
+                <button class="ctl-preset active" style="left:128px;" data-bl="45"><span class="pv">45%</span><span class="pn">SOFT</span></button>
+                <button class="ctl-preset" style="left:224px;" data-bl="75"><span class="pv">75%</span><span class="pn">DAY</span></button>
+                <button class="ctl-preset" style="left:320px;" data-bl="100"><span class="pv">100%</span><span class="pn">MAX</span></button>
+
+                <div class="hairline" style="left:32px;top:412px;width:376px;"></div>
+
+                <!-- 02 WATCHFACE -->
+                <div style="position:absolute;left:32px;top:448px;font-size:14px;letter-spacing:3px;color:var(--red);">02</div>
+                <div style="position:absolute;left:66px;top:446px;font-size:16px;letter-spacing:4px;">WATCHFACE</div>
+                <div style="position:absolute;right:32px;top:448px;font-size:14px;letter-spacing:2px;color:var(--dim);">AUTO NVS</div>
+
+                <button class="ctl-face active" style="left:32px;top:498px;" data-face="0">
+                  <span class="fi">01</span><span class="fn">SWISS</span><span class="fs">EDITORIAL</span>
+                </button>
+                <button class="ctl-face" style="left:226px;top:498px;" data-face="1">
+                  <span class="fi">02</span><span class="fn">BRAUN</span><span class="fs">CALIPER</span>
+                </button>
+                <button class="ctl-face" style="left:32px;top:624px;" data-face="2">
+                  <span class="fi">03</span><span class="fn">MATRIX</span><span class="fs">DOT MATRIX</span>
+                </button>
+                <button class="ctl-face" style="left:226px;top:624px;" data-face="3">
+                  <span class="fi">04</span><span class="fn">AVIONICS</span><span class="fs">HUD SPINE</span>
+                </button>
+
+                <div class="hairline" style="left:32px;top:774px;width:376px;"></div>
+
+                <!-- 03 TELEMETRY LINK -->
+                <div style="position:absolute;left:32px;top:810px;font-size:14px;letter-spacing:3px;color:var(--red);">03</div>
+                <div style="position:absolute;left:66px;top:808px;font-size:16px;letter-spacing:4px;">TELEMETRY LINK</div>
+                <div style="position:absolute;left:32px;top:874px;font-size:20px;letter-spacing:1px;">FORCE DEMO MODE</div>
+                <button class="ctl-sw" id="ctlDemoSw"><span></span></button>
+
+                <div class="hairline dim" style="left:32px;top:930px;width:376px;"></div>
+                <div style="position:absolute;left:32px;top:956px;font-size:14px;letter-spacing:3px;color:var(--muted);">STATUS</div>
+                <div style="position:absolute;right:32px;top:954px;font-size:16px;letter-spacing:2px;color:var(--red);" id="ctlLinkStat">LIVE / USB</div>
+
+                <div style="position:absolute;left:32px;top:1002px;font-size:14px;letter-spacing:3px;color:var(--muted);">PACKETS</div>
+                <div style="position:absolute;right:32px;top:1000px;font-size:16px;color:var(--silver);" id="ctlLinkRx">RX 14820 &nbsp; ERR 0</div>
+
+                <div style="position:absolute;left:32px;top:1048px;font-size:14px;letter-spacing:3px;color:var(--muted);">FRAME AGE</div>
+                <div style="position:absolute;right:32px;top:1046px;font-size:16px;color:var(--silver);" id="ctlLinkLat">18 ms</div>
+
+                <div class="hairline" style="left:32px;top:1114px;width:376px;"></div>
+
+                <!-- 04 SPECIFICATION -->
+                <div style="position:absolute;left:32px;top:1150px;font-size:14px;letter-spacing:3px;color:var(--red);">04</div>
+                <div style="position:absolute;left:66px;top:1148px;font-size:16px;letter-spacing:4px;">SPECIFICATION</div>
+                <div id="specTable"></div>
+                <div style="position:absolute;bottom:48px;left:0;right:0;text-align:center;font-size:14px;letter-spacing:2px;color:var(--dim);">
+                  CASE SUBSCREEN // MONOLITH EDITION
+                </div>
+              </div>
+
+            </div>
+          </div>
+
+          <!-- 底部 5-Tab 极简触控切换栏 -->
+          <div class="ftr" id="ftrNav">
+            <button class="ftr-tab active" data-page="0"><span>01</span><div class="bar"></div></button>
+            <button class="ftr-tab" data-page="1"><span>02</span><div class="bar"></div></button>
+            <button class="ftr-tab" data-page="2"><span>03</span><div class="bar"></div></button>
+            <button class="ftr-tab" data-page="3"><span>04</span><div class="bar"></div></button>
+            <button class="ftr-tab" data-page="4"><span>CTL</span><div class="bar"></div></button>
+          </div>
+
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 右侧：桌面端交互仿真控制栏 -->
+  <div class="side-panel">
+    <div>
+      <div class="sp-brand">
+        <span class="sp-dot"></span>
+        <span class="sp-title">MONOLITH SUITE</span>
+      </div>
+      <p class="sp-sub">
+        440×1920 竖屏 1:1 硬件同步仿真器 · 与 ESP32-P4 LVGL 9 固件像素结构完全一致。支持点按底部 5-Tab、键盘 ← → 方向键或点击下方按钮实时切换表盘。
+      </p>
+    </div>
+
+    <div class="sp-group">
+      <div class="sp-cap">Watchface / 表盘切换</div>
+      <div class="sp-grid" id="spFaceBtns">
+        <button class="sp-btn active" data-page="0">01 · SWISS<small>瑞士印刷 / 徕卡极简</small></button>
+        <button class="sp-btn" data-page="1">02 · BRAUN<small>博朗游标刻度尺</small></button>
+        <button class="sp-btn" data-page="2">03 · MATRIX<small>Nothing 点阵先锋</small></button>
+        <button class="sp-btn" data-page="3">04 · AVIONICS<small>航电纵贯光轴 HUD</small></button>
+        <button class="sp-btn full" data-page="4">05 · CONTROL DECK<small>无卡片调光 / 表盘记忆 / USB 诊断 / 铭牌</small></button>
+      </div>
+    </div>
+
+    <div class="sp-group">
+      <div class="sp-cap">Telemetry Scene / 工况模拟</div>
+      <div class="sp-grid" id="spSceneBtns">
+        <button class="sp-btn active" data-scene="game">3A 游戏运行<small>148 FPS · 58°C / 66°C</small></button>
+        <button class="sp-btn" data-scene="stress">双烤高温告警<small>86°C / 84°C 触发徕卡红</small></button>
+        <button class="sp-btn full" data-scene="idle">桌面待机（无 FPS）<small>Hero 自动切换整机总功耗 W</small></button>
+      </div>
+    </div>
+
+    <div class="sp-meta">
+      <div><b>主机配置：</b>Ryzen 7 9850X3D · RX 7800 XT</div>
+      <div><b>屏幕规格：</b>10.11" FL51277 440×1920 @ 60Hz</div>
+      <div><b>持久化：</b>亮度 &amp; 选中表盘 自动保存至 NVS</div>
+    </div>
+  </div>
+
+<script>
+const PAGE_TITLES = ["01 / SWISS", "02 / BRAUN", "03 / MATRIX", "04 / HUD", "05 / CONTROL"];
+const FONT5x7 = {
+  '0': ["01110","10001","10011","10101","11001","10001","01110"],
+  '1': ["00100","01100","00100","00100","00100","00100","01110"],
+  '2': ["01110","10001","00001","00110","01000","10000","11111"],
+  '3': ["11110","00001","00001","01110","00001","00001","11110"],
+  '4': ["00010","00110","01010","10010","11111","00010","00010"],
+  '5': ["11111","10000","11110","00001","00001","10001","01110"],
+  '6': ["01110","10000","11110","10001","10001","10001","01110"],
+  '7': ["11111","00001","00010","00100","01000","01000","01000"],
+  '8': ["01110","10001","10001","01110","10001","10001","01110"],
+  '9': ["01110","10001","10001","01111","00001","00001","01110"],
+  '°': ["01100","10010","01100","00000","00000","00000","00000"],
+  'C': ["01110","10001","10000","10000","10000","10001","01110"],
+  'F': ["11111","10000","11110","10000","10000","10000","10000"],
+  'P': ["11110","10001","10001","11110","10000","10000","10000"],
+  'S': ["01111","10000","10000","01110","00001","00001","11110"],
+  'W': ["10001","10001","10001","10101","10101","11011","10001"],
+  ' ': ["00","00","00","00","00","00","00"]
+};
+
+// 填充第 5 页硬件规格铭牌
+(function initSpecPlate() {
+  const rows = [
+    ["MCU", "ESP32-P4X 400MHz"],
+    ["DISPLAY", "440 x 1920 @ 60Hz"],
+    ["PANEL", "FL51277 RGB888"],
+    ["LINK", "USB 2.0 CDC ACM"],
+    ["UI", "MONOLITH SUITE v2.0"],
+    ["STORAGE", "NVS BL + WATCHFACE"]
+  ];
+  const host = document.getElementById("specTable");
+  rows.forEach(([k, v], i) => {
+    const y = 1212 + i * 54;
+    host.innerHTML += `
+      <div style="position:absolute;left:32px;top:${y}px;font-size:14px;letter-spacing:3px;color:var(--muted);">${k}</div>
+      <div style="position:absolute;right:32px;top:${y - 1}px;font-size:16px;letter-spacing:1px;color:var(--silver);">${v}</div>
+      <div class="hairline dim" style="left:32px;top:${y + 32}px;width:376px;"></div>`;
+  });
+})();
+
+let curPage = 0;
+let activeFace = 0;
+let scene = "game";
+let brightness = 45;
+let forceDemo = false;
+let rxPackets = 14820;
+
+const histCpu = Array.from({length: 60}, (_, i) => Math.round(42 + 12 * Math.sin(i * 0.25)));
+const histGpu = Array.from({length: 60}, (_, i) => Math.round(78 + 10 * Math.cos(i * 0.22)));
+
+let smooth = {
+  fps: 148, fps1: 118,
+  cpuT: 58, cpuU: 44, cpuF: 5180, cpuW: 64,
+  gpuT: 66, gpuU: 80, gpuF: 2610, gpuW: 215,
+  ramU: 16.4, ramT: 32, vramU: 10.6, vramT: 16
+};
+
+function setPage(idx) {
+  curPage = Math.max(0, Math.min(4, idx));
+  document.getElementById("tileTrack").style.transform = `translateX(${-curPage * 440}px)`;
+  document.getElementById("hdrTitle").textContent = PAGE_TITLES[curPage];
+  document.querySelectorAll(".ftr-tab").forEach(b => b.classList.toggle("active", +b.dataset.page === curPage));
+  document.querySelectorAll("#spFaceBtns .sp-btn").forEach(b => b.classList.toggle("active", +b.dataset.page === curPage));
+  if (curPage < 4) {
+    activeFace = curPage;
+    document.querySelectorAll(".ctl-face").forEach(b => b.classList.toggle("active", +b.dataset.face === activeFace));
+  }
+}
+
+function setBrightness(pct) {
+  brightness = Math.max(5, Math.min(100, Math.round(pct)));
+  document.getElementById("hdrBl").textContent = `BL ${brightness}%`;
+  document.getElementById("ctlBlVal").textContent = brightness;
+  document.getElementById("ctlBlSlider").value = brightness;
+  document.querySelectorAll(".ctl-preset").forEach(b => b.classList.toggle("active", +b.dataset.bl === brightness));
+  const f = 0.32 + 0.68 * (brightness / 100);
+  document.getElementById("screenRoot").style.filter = `brightness(${f.toFixed(2)})`;
+}
+
+// 事件绑定
+document.querySelectorAll(".ftr-tab, #spFaceBtns .sp-btn").forEach(b => {
+  b.addEventListener("click", () => setPage(+b.dataset.page));
+});
+document.querySelectorAll(".ctl-face").forEach(b => {
+  b.addEventListener("click", () => setPage(+b.dataset.face));
+});
+document.querySelectorAll(".ctl-preset").forEach(b => {
+  b.addEventListener("click", () => setBrightness(+b.dataset.bl));
+});
+document.getElementById("ctlBlSlider").addEventListener("input", e => setBrightness(+e.target.value));
+document.getElementById("ctlDemoSw").addEventListener("click", e => {
+  forceDemo = !forceDemo;
+  e.currentTarget.classList.toggle("on", forceDemo);
+  document.getElementById("hdrMode").textContent = forceDemo ? "DEMO" : "LIVE";
+  document.getElementById("hdrDot").style.background = forceDemo ? "#F5F5F3" : "#E52521";
+  document.getElementById("ctlLinkStat").textContent = forceDemo ? "DEMO / LOCAL" : "LIVE / USB";
+  document.getElementById("ctlLinkStat").style.color = forceDemo ? "#F5F5F3" : "#E52521";
+});
+document.querySelectorAll("#spSceneBtns .sp-btn").forEach(b => {
+  b.addEventListener("click", () => {
+    scene = b.dataset.scene;
+    document.querySelectorAll("#spSceneBtns .sp-btn").forEach(x => x.classList.toggle("active", x === b));
+  });
+});
+window.addEventListener("keydown", e => {
+  if (e.key === "ArrowRight") setPage(curPage + 1);
+  if (e.key === "ArrowLeft") setPage(curPage - 1);
+});
+
+// ================= Canvas 绘制辅助函数（与 LVGL 9 固件 1:1 对齐） =================
+function drawScope(id, arr, color) {
+  const c = document.getElementById(id), ctx = c.getContext("2d");
+  const w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = "#18181A"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2); ctx.stroke();
+
+  ctx.strokeStyle = color; ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i < arr.length; i++) {
+    const x = (i / (arr.length - 1)) * (w - 4) + 2;
+    const y = h - 4 - (arr[i] / 100) * (h - 8);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+}
+
+function drawRuler(id, frac, hotFrom) {
+  const c = document.getElementById(id), ctx = c.getContext("2d");
+  const w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+  for (let i = 0; i <= 40; i++) {
+    const f = i / 40;
+    const tx = 2 + Math.round(f * (w - 4));
+    const major = i % 10 === 0, mid = i % 5 === 0;
+    const th = major ? 28 : mid ? 19 : 11;
+    ctx.strokeStyle = f >= hotFrom ? "#E52521" : major ? "#F5F5F3" : mid ? "#666666" : "#303030";
+    ctx.lineWidth = major ? 2 : 1;
+    ctx.beginPath(); ctx.moveTo(tx, h - th); ctx.lineTo(tx, h); ctx.stroke();
+  }
+  const cf = Math.max(0, Math.min(1, frac));
+  const cx = 2 + Math.round(cf * (w - 4));
+  ctx.fillStyle = "#E52521";
+  ctx.beginPath(); ctx.moveTo(cx - 7, 0); ctx.lineTo(cx + 7, 0); ctx.lineTo(cx, 12); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = "#E52521"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(cx, 12); ctx.lineTo(cx, h); ctx.stroke();
+}
+
+function drawBraunMem(ramF, vramF) {
+  const c = document.getElementById("brMemBar"), ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, c.width, c.height);
+  const rOn = Math.round(ramF * 32), vOn = Math.round(vramF * 32);
+  for (let i = 0; i < 32; i++) {
+    ctx.fillStyle = i < rOn ? (i >= 27 ? "#E52521" : "#F5F5F3") : "#1C1C1E";
+    ctx.fillRect(i * 12, 4, 8, 24);
+    ctx.fillStyle = i < vOn ? (i >= 25 ? "#E52521" : "#F5F5F3") : "#1C1C1E";
+    ctx.fillRect(i * 12, 42, 8, 24);
+  }
+}
+
+function drawDotText(id, text, pitch, diam, accentFrom) {
+  const c = document.getElementById(id), ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, c.width, c.height);
+  const r = diam / 2;
+  let ox = 2;
+  [...text].forEach((ch, idx) => {
+    const g = FONT5x7[ch] || FONT5x7[' '];
+    const cols = g[0].length;
+    const isRed = accentFrom >= 0 && idx >= accentFrom;
+    for (let row = 0; row < 7; row++) {
+      for (let col = 0; col < cols; col++) {
+        const on = g[row][col] === '1';
+        ctx.fillStyle = on ? (isRed ? "#E52521" : "#F5F5F3") : "#151515";
+        ctx.beginPath();
+        ctx.arc(ox + col * pitch + r, 4 + row * pitch + r, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ox += (cols + 1) * pitch;
+  });
+}
+
+function drawDotBar(id, frac, redFrom) {
+  const c = document.getElementById(id), ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, c.width, c.height);
+  const lit = Math.round(Math.max(0, Math.min(1, frac)) * 38);
+  for (let x = 0; x < 38; x++) {
+    ctx.fillStyle = x < lit ? (x >= redFrom ? "#E52521" : "#F5F5F3") : "#151515";
+    for (let y = 0; y < 3; y++) {
+      ctx.beginPath();
+      ctx.arc(5 + x * 10, 5 + y * 10, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function drawDotHist(id, arr, redAbove) {
+  const c = document.getElementById(id), ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, c.width, c.height);
+  const slice = arr.slice(arr.length - 32);
+  for (let x = 0; x < 32; x++) {
+    const v = slice[x];
+    const hRows = Math.max(v > 0 ? 1 : 0, Math.min(14, Math.round((v / 100) * 14)));
+    for (let y = 0; y < 14; y++) {
+      const fromBot = 13 - y;
+      const on = fromBot < hRows;
+      ctx.fillStyle = !on ? "#111111"
+        : fromBot === hRows - 1 ? (v >= redAbove ? "#E52521" : "#F5F5F3")
+        : "#666666";
+      ctx.beginPath();
+      ctx.arc(5.5 + x * 12, 7.5 + y * 14, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function drawHudSpine(redY1, redY2, hotNodes) {
+  const c = document.getElementById("hudSpine"), ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, 112, 1768);
+  ctx.fillStyle = "#08080A"; ctx.fillRect(0, 0, 84, 1768);
+  ctx.strokeStyle = "#242428"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(84, 0); ctx.lineTo(84, 1768); ctx.stroke();
+
+  ctx.font = "14px Bahnschrift, sans-serif";
+  ctx.fillStyle = "#4A4A52";
+  for (let y = 24; y < 1744; y += 16) {
+    const major = (y - 24) % 80 === 0, mid = (y - 24) % 40 === 0;
+    const len = major ? 28 : mid ? 16 : 8;
+    ctx.strokeStyle = major ? "#666666" : "#26262A";
+    ctx.lineWidth = major ? 2 : 1;
+    ctx.beginPath(); ctx.moveTo(84 - len, y); ctx.lineTo(84, y); ctx.stroke();
+    if ((y - 24) % 160 === 0) {
+      ctx.fillText(String(Math.round((y - 24) / 8)).padStart(3, "0"), 12, y + 5);
+    }
+  }
+
+  ctx.fillStyle = "#E52521";
+  ctx.fillRect(80, redY1, 4, redY2 - redY1);
+
+  const nodeYs = [92, 466, 978, 1480];
+  nodeYs.forEach((ny, i) => {
+    const hot = hotNodes[i];
+    ctx.strokeStyle = hot ? "#E52521" : "#666666";
+    ctx.lineWidth = hot ? 2 : 1;
+    ctx.beginPath(); ctx.moveTo(84, ny); ctx.lineTo(84 + (hot ? 22 : 18), ny); ctx.stroke();
+    ctx.fillStyle = hot ? "#E52521" : "#F5F5F3";
+    ctx.beginPath(); ctx.arc(84, ny, 4, 0, Math.PI * 2); ctx.fill();
+  });
+}
+
+// ================= 30Hz 平滑插值与渲染循环 =================
+let tSec = 0;
+let lastHistPush = 0;
+
+function targetMetrics(t) {
+  if (scene === "stress") {
+    return {
+      fps: 112 + 6 * Math.sin(t * 1.4), fps1: 94 + 4 * Math.sin(t * 1.1),
+      cpuT: 86 + 2.5 * Math.sin(t * 0.7), cpuU: 96 + 2 * Math.sin(t * 1.2), cpuF: 5220 + 60 * Math.sin(t), cpuW: 128 + 8 * Math.sin(t * 0.8),
+      gpuT: 84 + 2 * Math.cos(t * 0.6), gpuU: 99, gpuF: 2660 + 40 * Math.cos(t), gpuW: 263 + 10 * Math.cos(t * 0.9),
+      ramU: 25.4, ramT: 32, vramU: 14.2, vramT: 16
+    };
+  }
+  if (scene === "idle") {
+    return {
+      fps: 0, fps1: 0,
+      cpuT: 41 + 1.5 * Math.sin(t * 0.6), cpuU: 8 + 4 * Math.sin(t * 0.9), cpuF: 3650 + 350 * Math.sin(t * 0.5), cpuW: 24 + 4 * Math.sin(t * 0.7),
+      gpuT: 37 + 1.2 * Math.cos(t * 0.5), gpuU: 3 + 2 * Math.cos(t * 0.8), gpuF: 780 + 80 * Math.cos(t * 0.4), gpuW: 18 + 3 * Math.cos(t * 0.5),
+      ramU: 11.2, ramT: 32, vramU: 2.4, vramT: 16
+    };
+  }
+  return {
+    fps: 148 + 14 * Math.sin(t * 1.1), fps1: 118 + 8 * Math.sin(t * 0.9),
+    cpuT: 58 + 4.5 * Math.sin(t * 0.55), cpuU: 44 + 14 * Math.sin(t * 0.65), cpuF: 5180 + 180 * Math.sin(t * 0.5), cpuW: 64 + 14 * Math.sin(t * 0.6),
+    gpuT: 66 + 4 * Math.cos(t * 0.45), gpuU: 80 + 10 * Math.cos(t * 0.5), gpuF: 2610 + 90 * Math.cos(t * 0.4), gpuW: 215 + 24 * Math.cos(t * 0.5),
+    ramU: 16.4 + 0.4 * Math.sin(t * 0.3), ramT: 32, vramU: 10.6 + 0.3 * Math.cos(t * 0.3), vramT: 16
+  };
+}
+
+function tick() {
+  tSec += 0.033;
+  const tgt = targetMetrics(tSec);
+  const a = 0.14;
+  for (const k in smooth) smooth[k] += (tgt[k] - smooth[k]) * a;
+
+  if (tSec - lastHistPush >= 0.45) {
+    lastHistPush = tSec;
+    histCpu.shift(); histCpu.push(Math.round(smooth.cpuU));
+    histGpu.shift(); histGpu.push(Math.round(smooth.gpuU));
+    rxPackets += 3;
+    document.getElementById("ctlLinkRx").textContent = `RX ${rxPackets}   ERR 0`;
+  }
+
+  const m = smooth;
+  const hasFps = m.fps > 1;
+  const totalW = Math.round(m.cpuW + m.gpuW);
+  const cpuT = Math.round(m.cpuT), gpuT = Math.round(m.gpuT);
+  const cpuU = Math.round(m.cpuU), gpuU = Math.round(m.gpuU);
+  const ramF = m.ramU / m.ramT, vramF = m.vramU / m.vramT;
+  const cpuHot = cpuT >= 82 || cpuU >= 88;
+  const gpuHot = gpuT >= 80 || gpuU >= 75;
+
+  // --- SWISS ---
+  if (hasFps) {
+    document.getElementById("swHeroK").textContent = "FRAME RATE";
+    document.getElementById("swHeroSrc").textContent = "RTSS";
+    document.getElementById("swHeroV").textContent = Math.round(m.fps);
+    document.getElementById("swHeroU").textContent = "FPS";
+    document.getElementById("swHeroU").style.color = "#E52521";
+    document.getElementById("swHeroSub").textContent = `1% LOW  ${Math.round(m.fps1)}`;
+    document.getElementById("swHeroMid").textContent = "120";
+    document.getElementById("swHeroMax").textContent = "240";
+    document.getElementById("swHeroBar").style.width = `${Math.min(100, m.fps / 2.4)}%`;
+    document.getElementById("swHeroBar").className = "rule-bar-fill red";
+  } else {
+    document.getElementById("swHeroK").textContent = "SYSTEM POWER";
+    document.getElementById("swHeroSrc").textContent = "IDLE";
+    document.getElementById("swHeroV").textContent = totalW;
+    document.getElementById("swHeroU").textContent = "WATTS";
+    document.getElementById("swHeroU").style.color = "#F5F5F3";
+    document.getElementById("swHeroSub").textContent = `CPU ${Math.round(m.cpuW)}W  GPU ${Math.round(m.gpuW)}W`;
+    document.getElementById("swHeroMid").textContent = "200";
+    document.getElementById("swHeroMax").textContent = "400W";
+    document.getElementById("swHeroBar").style.width = `${Math.min(100, totalW / 4)}%`;
+    document.getElementById("swHeroBar").className = "rule-bar-fill";
+  }
+  document.getElementById("swCpuT").textContent = cpuT;
+  document.getElementById("swCpuT").style.color = cpuT >= 82 ? "#E52521" : "#F5F5F3";
+  document.getElementById("swCpuLoad").textContent = `LOAD  ${cpuU}%`;
+  document.getElementById("swCpuClk").textContent = `CLK  ${(m.cpuF/1000).toFixed(2)}G`;
+  document.getElementById("swCpuPwr").textContent = `PWR  ${Math.round(m.cpuW)}W`;
+  document.getElementById("swCpuBar").style.width = `${cpuU}%`;
+  document.getElementById("swCpuBar").className = cpuHot ? "rule-bar-fill red" : "rule-bar-fill";
+  document.getElementById("swCpuBarMid").textContent = `LOAD ${cpuU}%`;
+
+  document.getElementById("swGpuT").textContent = gpuT;
+  document.getElementById("swGpuT").style.color = gpuT >= 82 ? "#E52521" : "#F5F5F3";
+  document.getElementById("swGpuLoad").textContent = `LOAD  ${gpuU}%`;
+  document.getElementById("swGpuClk").textContent = `CLK  ${Math.round(m.gpuF)}M`;
+  document.getElementById("swGpuPwr").textContent = `PWR  ${Math.round(m.gpuW)}W`;
+  document.getElementById("swGpuBar").style.width = `${gpuU}%`;
+  document.getElementById("swGpuBar").className = gpuHot ? "rule-bar-fill red" : "rule-bar-fill";
+  document.getElementById("swGpuBarMid").textContent = `LOAD ${gpuU}%`;
+
+  document.getElementById("swRamP").textContent = `${Math.round(ramF * 100)}%`;
+  document.getElementById("swRamS").textContent = `${m.ramU.toFixed(1)} / ${m.ramT} GB`;
+  document.getElementById("swRamBar").style.width = `${ramF * 100}%`;
+  document.getElementById("swVramP").textContent = `${Math.round(vramF * 100)}%`;
+  document.getElementById("swVramS").textContent = `${m.vramU.toFixed(1)} / ${m.vramT} GB`;
+  document.getElementById("swVramBar").style.width = `${vramF * 100}%`;
+  document.getElementById("swTotalW").textContent = `${totalW}W`;
+  drawScope("swCpuChart", histCpu, "#F5F5F3");
+  drawScope("swGpuChart", histGpu, "#E52521");
+
+  // --- BRAUN ---
+  if (hasFps) {
+    document.getElementById("brHeroTit").textContent = "01  FRAME RATE";
+    document.getElementById("brHeroPill").textContent = "RTSS";
+    document.getElementById("brHeroPill").className = "b-pill red-pill";
+    document.getElementById("brHeroV").textContent = Math.round(m.fps);
+    document.getElementById("brHeroU").textContent = "FPS";
+    document.getElementById("brHeroSide").innerHTML = `1% LOW<br/>${Math.round(m.fps1)} FPS`;
+    document.getElementById("brHeroScale").innerHTML = "<span>0</span><span>60</span><span>120</span><span>180</span><span>240</span>";
+    drawRuler("brHeroRuler", m.fps / 240, 1.1);
+  } else {
+    document.getElementById("brHeroTit").textContent = "01  SYS POWER";
+    document.getElementById("brHeroPill").textContent = "IDLE";
+    document.getElementById("brHeroPill").className = "b-pill";
+    document.getElementById("brHeroV").textContent = totalW;
+    document.getElementById("brHeroU").textContent = "W";
+    document.getElementById("brHeroSide").innerHTML = `CPU ${Math.round(m.cpuW)}W<br/>GPU ${Math.round(m.gpuW)}W`;
+    document.getElementById("brHeroScale").innerHTML = "<span>0</span><span>100</span><span>200</span><span>300</span><span>400W</span>";
+    drawRuler("brHeroRuler", totalW / 400, 1.1);
+  }
+  document.getElementById("brCpuPill").textContent = `${(m.cpuF/1000).toFixed(2)} GHz / ${Math.round(m.cpuW)}W`;
+  document.getElementById("brCpuT").textContent = cpuT;
+  document.getElementById("brCpuT").style.color = cpuT >= 82 ? "#E52521" : "#F5F5F3";
+  document.getElementById("brCpuSide").innerHTML = `LOAD &nbsp;${cpuU}%<br/>TCTL &nbsp;${cpuT >= 82 ? "HOT" : "OK"}`;
+  drawRuler("brCpuRuler", (m.cpuT - 20) / 80, 0.775);
+
+  document.getElementById("brGpuPill").textContent = `${Math.round(m.gpuF)} MHz / ${Math.round(m.gpuW)}W`;
+  document.getElementById("brGpuT").textContent = gpuT;
+  document.getElementById("brGpuT").style.color = gpuT >= 82 ? "#E52521" : "#F5F5F3";
+  document.getElementById("brGpuSide").innerHTML = `LOAD &nbsp;${gpuU}%<br/>EDGE &nbsp;${gpuT >= 82 ? "HOT" : "OK"}`;
+  drawRuler("brGpuRuler", (m.gpuT - 20) / 80, 0.775);
+
+  drawScope("brCpuChart", histCpu, "#F5F5F3");
+  drawScope("brGpuChart", histGpu, "#E52521");
+  drawBraunMem(ramF, vramF);
+  document.getElementById("brMemHdr").textContent = `RAM ${m.ramU.toFixed(1)}G / VRAM ${m.vramU.toFixed(1)}G`;
+  document.getElementById("brRamSub").textContent = `RAM  ${Math.round(ramF*100)}%   ${m.ramU.toFixed(1)} / ${m.ramT} GB`;
+  document.getElementById("brVramSub").textContent = `VRAM  ${Math.round(vramF*100)}%   ${m.vramU.toFixed(1)} / ${m.vramT} GB`;
+  document.getElementById("brTotalW").textContent = `${totalW}W`;
+
+  // --- MATRIX ---
+  if (hasFps) {
+    const s = `${Math.round(m.fps)} FPS`;
+    document.getElementById("mxHeroL").textContent = "FPS // RTSS";
+    document.getElementById("mxHeroR").textContent = `1% LOW  ${Math.round(m.fps1)}`;
+    document.getElementById("mxHeroR").style.color = "#E52521";
+    drawDotText("mxHeroTxt", s, 9, 6, s.indexOf(" ") + 1);
+    drawDotBar("mxHeroBar", m.fps / 240, 32);
+  } else {
+    const s = `${totalW} W`;
+    document.getElementById("mxHeroL").textContent = "POWER // IDLE";
+    document.getElementById("mxHeroR").textContent = `CPU ${Math.round(m.cpuW)}W  GPU ${Math.round(m.gpuW)}W`;
+    document.getElementById("mxHeroR").style.color = "#A0A09E";
+    drawDotText("mxHeroTxt", s, 9, 6, s.indexOf(" ") + 1);
+    drawDotBar("mxHeroBar", totalW / 400, 32);
+  }
+  const ctStr = `${cpuT}°C`, gtStr = `${gpuT}°C`;
+  document.getElementById("mxCpuR").textContent = `${(m.cpuF/1000).toFixed(2)} GHZ  ${Math.round(m.cpuW)}W`;
+  drawDotText("mxCpuTxt", ctStr, 8, 6, cpuT >= 82 ? 0 : ctStr.indexOf("°"));
+  document.getElementById("mxCpuStat").innerHTML = `LOAD &nbsp;${cpuU}%<br/>TCTL &nbsp;${cpuT >= 82 ? "HOT" : "OK"}`;
+  drawDotHist("mxCpuHist", histCpu, 72);
+
+  document.getElementById("mxGpuR").textContent = `${Math.round(m.gpuF)} MHZ  ${Math.round(m.gpuW)}W`;
+  drawDotText("mxGpuTxt", gtStr, 8, 6, gpuT >= 82 ? 0 : gtStr.indexOf("°"));
+  document.getElementById("mxGpuStat").innerHTML = `LOAD &nbsp;${gpuU}%<br/>VRAM &nbsp;${m.vramU.toFixed(1)}G`;
+  drawDotHist("mxGpuHist", histGpu, 80);
+
+  document.getElementById("mxRamL").textContent = `RAM // ${m.ramU.toFixed(1)} / ${m.ramT} GB`;
+  document.getElementById("mxRamR").textContent = `${Math.round(ramF*100)}%`;
+  drawDotBar("mxRamBar", ramF, 32);
+  document.getElementById("mxVramL").textContent = `VRAM // ${m.vramU.toFixed(1)} / ${m.vramT} GB`;
+  document.getElementById("mxVramR").textContent = `${Math.round(vramF*100)}%`;
+  drawDotBar("mxVramBar", vramF, 30);
+  document.getElementById("mxTotalW").textContent = `${totalW}W`;
+
+  // --- AVIONICS HUD ---
+  if (hasFps) {
+    document.getElementById("hdN1Tag").textContent = "FRAME RATE";
+    document.getElementById("hdN1V").textContent = Math.round(m.fps);
+    document.getElementById("hdN1U").textContent = "FPS";
+    document.getElementById("hdN1Meta").textContent = `1% LOW ${Math.round(m.fps1)}   RTSS ACTIVE`;
+    document.getElementById("hdN1Bar").style.width = `${Math.min(100, m.fps / 2.4)}%`;
+    document.getElementById("hdN1Bar").className = "rule-bar-fill red";
+  } else {
+    document.getElementById("hdN1Tag").textContent = "SYSTEM POWER";
+    document.getElementById("hdN1V").textContent = totalW;
+    document.getElementById("hdN1U").textContent = "W";
+    document.getElementById("hdN1Meta").textContent = `CPU ${Math.round(m.cpuW)}W   GPU ${Math.round(m.gpuW)}W`;
+    document.getElementById("hdN1Bar").style.width = `${Math.min(100, totalW / 4)}%`;
+    document.getElementById("hdN1Bar").className = "rule-bar-fill";
+  }
+  document.getElementById("hdCpuT").textContent = cpuT;
+  document.getElementById("hdCpuT").style.color = cpuT >= 82 ? "#E52521" : "#F5F5F3";
+  document.getElementById("hdCpuMeta").textContent = `LOAD ${cpuU}%  ${(m.cpuF/1000).toFixed(2)}GHz  ${Math.round(m.cpuW)}W`;
+  document.getElementById("hdCpuBar").style.width = `${cpuU}%`;
+  document.getElementById("hdCpuBar").className = cpuHot ? "rule-bar-fill red" : "rule-bar-fill";
+  drawScope("hdCpuChart", histCpu, "#F5F5F3");
+
+  document.getElementById("hdGpuT").textContent = gpuT;
+  document.getElementById("hdGpuT").style.color = gpuT >= 82 ? "#E52521" : "#F5F5F3";
+  document.getElementById("hdGpuMeta").textContent = `LOAD ${gpuU}%  ${Math.round(m.gpuF)}MHz  ${Math.round(m.gpuW)}W`;
+  document.getElementById("hdGpuBar").style.width = `${gpuU}%`;
+  document.getElementById("hdGpuBar").className = gpuHot ? "rule-bar-fill red" : "rule-bar-fill";
+  drawScope("hdGpuChart", histGpu, "#E52521");
+
+  document.getElementById("hdRamL").textContent = `RAM   ${m.ramU.toFixed(1)}/${m.ramT}G  ${Math.round(ramF*100)}%`;
+  document.getElementById("hdRamBar").style.width = `${ramF * 100}%`;
+  document.getElementById("hdVramL").textContent = `VRAM  ${m.vramU.toFixed(1)}/${m.vramT}G  ${Math.round(vramF*100)}%`;
+  document.getElementById("hdVramBar").style.width = `${vramF * 100}%`;
+  document.getElementById("hdTotalW").textContent = `${totalW}W`;
+
+  const ry1 = gpuU >= cpuU ? 960 : 450;
+  const ry2 = ry1 + 60 + Math.round(((gpuU >= cpuU ? gpuU : cpuU) / 100) * 320);
+  drawHudSpine(ry1, ry2, [hasFps, cpuHot, gpuHot, ramF >= 0.85 || vramF >= 0.85]);
+
+  requestAnimationFrame(tick);
+}
+
+setBrightness(45);
+setPage(0);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

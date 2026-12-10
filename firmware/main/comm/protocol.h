@@ -1,0 +1,30 @@
+// -*- coding: utf-8 -*-
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef void (*protocol_reply_fn_t)(const char *text, size_t len);
+typedef void (*protocol_page_req_fn_t)(uint8_t page_idx);
+typedef void (*protocol_brightness_req_fn_t)(uint8_t percent);
+
+typedef struct {
+    protocol_reply_fn_t on_reply;
+    protocol_page_req_fn_t on_page_req;
+    protocol_brightness_req_fn_t on_brightness_req;
+} protocol_callbacks_t;
+
+void protocol_init(const protocol_callbacks_t *cbs);
+
+/**
+ * @brief 向协议解析器喂入来自 USB/UART 的原始字节流（自动按行切分并验证 XOR 校验）。
+ */
+void protocol_feed_bytes(const uint8_t *data, size_t len);
+
+#ifdef __cplusplus
+}
+#endif

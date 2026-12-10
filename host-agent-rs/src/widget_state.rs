@@ -1,0 +1,419 @@
+use crate::metrics::Metrics;
+use std::collections::VecDeque;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+static INI_LOCK: Mutex<()> = Mutex::new(());
+
+pub const LOGICAL_W: f32 = 440.0;
+pub const LOGICAL_H: f32 = 1920.0;
+pub const HEADER_H: f32 = 76.0;
+pub const FOOTER_H: f32 = 76.0;
+pub const CONTENT_H: f32 = LOGICAL_H - HEADER_H - FOOTER_H; // 1768.0
+pub const HISTORY_LEN: usize = 60;
+
+pub const ACCENT_PRESETS: [(u32, &str); 5] = [
+    (0xE52521, "LEICA RED"),
+    (0xF59E0B, "BRAUN AMBER"),
+    (0xF5F5F3, "TITANIUM WHITE"),
+    (0x38BDF8, "COBALT"),
+    (0x22C55E, "PHOSPHOR"),
+];
+
+#[derive(Clone, Debug)]
+pub struct WidgetPrefs {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub page: u8,
+    pub active_face: u8,
+    pub brightness: u8,
+    pub opacity: u8, // 65..100 (%)
+    pub topmost: bool,
+    pub click_through: bool,
+    pub has_saved_pos: bool,
+    pub accent_rgb: u32,
+    pub cpu_alert_c: u8,
+    pub gpu_alert_c: u8,
+    pub taskbar_enabled: bool,
+    pub taskbar_x: i32,
+    pub taskbar_style: u8, // 0=GLASS PIXEL, 1=OBSIDIAN BAY, 2=CRT MATRIX
+    pub taskbar_compact: bool,
+    pub taskbar_locked: bool,
+}
+
+impl Default for WidgetPrefs {
+    fn default() -> Self {
+        Self {
+            x: 60,
+            y: 48,
+            width: 216, // 216 x 943 exact 440:1920
+            page: 0,
+            active_face: 0,
+            brightness: 100,
+            opacity: 100,
+            topmost: true,
+            click_through: false,
+            has_saved_pos: false,
+            accent_rgb: 0xE52521,
+            cpu_alert_c: 82,
+            gpu_alert_c: 82,
+            taskbar_enabled: true,
+            taskbar_x: -1,
+            taskbar_style: 0,
+            taskbar_compact: false,
+            taskbar_locked: false,
+        }
+    }
+}
+
+impl WidgetPrefs {
+    pub fn height_for_width(w: i32) -> i32 {
+        ((w as f64) * (LOGICAL_H as f64) / (LOGICAL_W as f64)).round() as i32
+    }
+
+    fn config_path() -> Option<PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")?;
+        let mut p = PathBuf::from(base);
+        p.push("CaseSubscreen");
+        p.push("widget.ini");
+        Some(p)
+    }
+
+    pub fn load() -> Self {
+        let _guard = INI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self::load_unlocked()
+    }
+
+    fn load_unlocked() -> Self {
+        let mut prefs = Self::default();
+        let Some(path) = Self::config_path() else {
+            return prefs;
+        };
+        let Ok(txt) = fs::read_to_string(path) else {
+            return prefs;
+        };
+        for line in txt.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "x" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        prefs.x = n;
+                        prefs.has_saved_pos = true;
+                    }
+                }
+                "y" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        prefs.y = n;
+                        prefs.has_saved_pos = true;
+                    }
+                }
+                "width" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        prefs.width = n.clamp(150, 420);
+                    }
+                }
+                "active_face" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        prefs.active_face = n.min(3);
+                        prefs.page = prefs.active_face;
+                    }
+                }
+                "brightness" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        prefs.brightness = n.clamp(15, 100);
+                    }
+                }
+                "opacity" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        prefs.opacity = n.clamp(55, 100);
+                    }
+                }
+                "topmost" => prefs.topmost = v == "1" || v.eq_ignore_ascii_case("true"),
+                "accent_rgb" => {
+                    if let Ok(n) = u32::from_str_radix(v.trim_start_matches("0x"), 16) {
+                        prefs.accent_rgb = n & 0x00FF_FFFF;
+                    }
+                }
+                "cpu_alert_c" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        prefs.cpu_alert_c = n.clamp(60, 100);
+                    }
+                }
+                "gpu_alert_c" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        prefs.gpu_alert_c = n.clamp(60, 100);
+                    }
+                }
+                "taskbar_enabled" => prefs.taskbar_enabled = v == "1" || v.eq_ignore_ascii_case("true"),
+                "taskbar_x" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        prefs.taskbar_x = n;
+                    }
+                }
+                "taskbar_style" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        prefs.taskbar_style = n.min(2);
+                    }
+                }
+                "taskbar_compact" => prefs.taskbar_compact = v == "1" || v.eq_ignore_ascii_case("true"),
+                "taskbar_locked" => prefs.taskbar_locked = v == "1" || v.eq_ignore_ascii_case("true"),
+                _ => {}
+            }
+        }
+        prefs
+    }
+
+    fn write_all_unlocked(&self) {
+        let Some(path) = Self::config_path() else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let body = format!(
+            "x={}\ny={}\nwidth={}\nactive_face={}\nbrightness={}\nopacity={}\ntopmost={}\naccent_rgb={:06X}\ncpu_alert_c={}\ngpu_alert_c={}\ntaskbar_enabled={}\ntaskbar_x={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_locked={}\n",
+            self.x,
+            self.y,
+            self.width,
+            self.active_face.min(3),
+            self.brightness.clamp(15, 100),
+            self.opacity.clamp(55, 100),
+            if self.topmost { 1 } else { 0 },
+            self.accent_rgb & 0x00FF_FFFF,
+            self.cpu_alert_c.clamp(60, 100),
+            self.gpu_alert_c.clamp(60, 100),
+            if self.taskbar_enabled { 1 } else { 0 },
+            self.taskbar_x,
+            self.taskbar_style.min(2),
+            if self.taskbar_compact { 1 } else { 0 },
+            if self.taskbar_locked { 1 } else { 0 },
+        );
+        // Atomic write via sibling temp file so concurrent/crash writes never truncate widget.ini.
+        let tmp = path.with_extension("ini.tmp");
+        if fs::write(&tmp, &body).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::write(&path, &body);
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    /// Saves vertical desktop-widget settings while preserving current taskbar keys on disk.
+    pub fn save(&self) {
+        let _guard = INI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut merged = Self::load_unlocked();
+        merged.x = self.x;
+        merged.y = self.y;
+        merged.width = self.width;
+        merged.active_face = self.active_face;
+        merged.brightness = self.brightness;
+        merged.opacity = self.opacity;
+        merged.topmost = self.topmost;
+        merged.accent_rgb = self.accent_rgb;
+        merged.cpu_alert_c = self.cpu_alert_c;
+        merged.gpu_alert_c = self.gpu_alert_c;
+        merged.write_all_unlocked();
+    }
+
+    /// Saves taskbar pixel-strip settings while preserving current vertical-widget keys on disk.
+    pub fn save_taskbar_fields(&self) {
+        let _guard = INI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut merged = Self::load_unlocked();
+        merged.taskbar_enabled = self.taskbar_enabled;
+        merged.taskbar_x = self.taskbar_x;
+        merged.taskbar_style = self.taskbar_style;
+        merged.taskbar_compact = self.taskbar_compact;
+        merged.taskbar_locked = self.taskbar_locked;
+        merged.write_all_unlocked();
+    }
+}
+
+/// Produces concise display nameplates from raw CPUID / ADL2 strings.
+/// Example: `"AMD Ryzen 7 9850X3D 8-Core Processor"` -> `("9850X3D", "RYZEN 7 9850X3D")`.
+pub fn format_cpu_nameplates(raw_brand: &str) -> (String, String) {
+    let clean = raw_brand
+        .replace("(R)", "")
+        .replace("(TM)", "")
+        .replace("(r)", "")
+        .replace("(tm)", "");
+    let tokens: Vec<&str> = clean
+        .split_whitespace()
+        .take_while(|w| {
+            let low = w.to_ascii_lowercase();
+            !low.ends_with("-core")
+                && low != "processor"
+                && low != "cpu"
+                && low != "with"
+                && !low.starts_with('@')
+        })
+        .filter(|w| {
+            let low = w.to_ascii_lowercase();
+            low != "amd" && low != "intel" && low != "core"
+        })
+        .collect();
+    let full = if tokens.is_empty() {
+        "CPU".to_string()
+    } else {
+        tokens.join(" ").to_ascii_uppercase()
+    };
+    let short = full
+        .split_whitespace()
+        .last()
+        .unwrap_or("CPU")
+        .to_string();
+    (short, full)
+}
+
+pub fn format_gpu_nameplates(raw_gpu: &str) -> (String, String) {
+    let clean = raw_gpu
+        .replace("(TM)", "")
+        .replace("(R)", "")
+        .replace("AMD ", "")
+        .replace("NVIDIA ", "")
+        .replace("GeForce ", "");
+    let full = clean
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    let full = if full.is_empty() {
+        "GPU".to_string()
+    } else {
+        full
+    };
+    let short = full
+        .strip_prefix("RADEON ")
+        .unwrap_or(&full)
+        .to_string();
+    (short, full)
+}
+
+pub struct RenderSnapshot {
+    pub smooth: Metrics,
+    pub hist_cpu: [f32; HISTORY_LEN],
+    pub hist_gpu: [f32; HISTORY_LEN],
+    pub page: u8,
+    pub active_face: u8,
+    pub brightness: u8,
+    pub accent_rgb: u32,
+    pub cpu_alert_c: f32,
+    pub gpu_alert_c: f32,
+    pub cpu_short: String,
+    pub cpu_full: String,
+    pub gpu_short: String,
+    pub gpu_full: String,
+    pub demo_mode: bool,
+    pub has_data: bool,
+    pub cpu_source: String,
+    pub gpu_source: String,
+    pub usb_port: Option<String>,
+    pub sample_count: u64,
+}
+
+pub struct SmoothTelemetry {
+    pub smooth: Metrics,
+    pub seeded: bool,
+    hist_cpu: VecDeque<f32>,
+    hist_gpu: VecDeque<f32>,
+    hist_accum_sec: f32,
+}
+
+impl SmoothTelemetry {
+    pub fn new() -> Self {
+        let mut hist_cpu = VecDeque::with_capacity(HISTORY_LEN);
+        let mut hist_gpu = VecDeque::with_capacity(HISTORY_LEN);
+        for _ in 0..HISTORY_LEN {
+            hist_cpu.push_back(0.0);
+            hist_gpu.push_back(0.0);
+        }
+        Self {
+            smooth: Metrics::default(),
+            seeded: false,
+            hist_cpu,
+            hist_gpu,
+            hist_accum_sec: 0.0,
+        }
+    }
+
+    pub fn tick(&mut self, raw: &Metrics, has_data: bool, dt_sec: f32) {
+        if !has_data {
+            return;
+        }
+        if !self.seeded {
+            self.smooth = *raw;
+            self.seeded = true;
+            for v in &mut self.hist_cpu {
+                *v = raw.cpu_usage.clamp(0.0, 100.0);
+            }
+            for v in &mut self.hist_gpu {
+                *v = raw.gpu_usage.clamp(0.0, 100.0);
+            }
+            return;
+        }
+
+        let dt = dt_sec.clamp(0.005, 0.25);
+        let alpha = 1.0 - (-dt / 0.16).exp();
+        let lerp = |c: f32, t: f32| {
+            if (t - c).abs() < 0.05 {
+                t
+            } else {
+                c + (t - c) * alpha
+            }
+        };
+
+        self.smooth.cpu_usage = lerp(self.smooth.cpu_usage, raw.cpu_usage);
+        self.smooth.cpu_temp = lerp(self.smooth.cpu_temp, raw.cpu_temp);
+        self.smooth.cpu_clock_mhz = lerp(self.smooth.cpu_clock_mhz, raw.cpu_clock_mhz);
+        self.smooth.cpu_power_w = lerp(self.smooth.cpu_power_w, raw.cpu_power_w);
+        self.smooth.gpu_usage = lerp(self.smooth.gpu_usage, raw.gpu_usage);
+        self.smooth.gpu_temp = lerp(self.smooth.gpu_temp, raw.gpu_temp);
+        self.smooth.gpu_clock_mhz = lerp(self.smooth.gpu_clock_mhz, raw.gpu_clock_mhz);
+        self.smooth.gpu_power_w = lerp(self.smooth.gpu_power_w, raw.gpu_power_w);
+        self.smooth.vram_used_gb = lerp(self.smooth.vram_used_gb, raw.vram_used_gb);
+        self.smooth.vram_total_gb = raw.vram_total_gb;
+        self.smooth.ram_used_gb = lerp(self.smooth.ram_used_gb, raw.ram_used_gb);
+        self.smooth.ram_total_gb = raw.ram_total_gb;
+
+        self.smooth.fps = if raw.fps <= 0.5 {
+            0.0
+        } else if self.smooth.fps <= 0.5 {
+            raw.fps
+        } else {
+            lerp(self.smooth.fps, raw.fps)
+        };
+        self.smooth.fps_1p_low = if raw.fps_1p_low <= 0.5 {
+            0.0
+        } else if self.smooth.fps_1p_low <= 0.5 {
+            raw.fps_1p_low
+        } else {
+            lerp(self.smooth.fps_1p_low, raw.fps_1p_low)
+        };
+
+        self.hist_accum_sec += dt;
+        if self.hist_accum_sec >= 1.0 {
+            self.hist_accum_sec -= 1.0;
+            self.hist_cpu.pop_front();
+            self.hist_cpu.push_back(raw.cpu_usage.clamp(0.0, 100.0));
+            self.hist_gpu.pop_front();
+            self.hist_gpu.push_back(raw.gpu_usage.clamp(0.0, 100.0));
+        }
+    }
+
+    pub fn copy_history(&self) -> ([f32; HISTORY_LEN], [f32; HISTORY_LEN]) {
+        let mut c = [0.0f32; HISTORY_LEN];
+        let mut g = [0.0f32; HISTORY_LEN];
+        for (i, &v) in self.hist_cpu.iter().enumerate() {
+            c[i] = v;
+        }
+        for (i, &v) in self.hist_gpu.iter().enumerate() {
+            g[i] = v;
+        }
+        (c, g)
+    }
+}

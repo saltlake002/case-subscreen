@@ -1,0 +1,154 @@
+use std::collections::VecDeque;
+use std::mem::size_of;
+use std::ptr;
+use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::System::Memory::{
+    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery, FILE_MAP_READ,
+    MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+};
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
+
+const MAX_FPS_SAMPLES: usize = 120;
+
+pub struct RtssReader {
+    window: VecDeque<f32>,
+    last_pid: u32,
+}
+
+impl RtssReader {
+    pub fn new() -> Self {
+        Self {
+            window: VecDeque::with_capacity(MAX_FPS_SAMPLES),
+            last_pid: 0,
+        }
+    }
+
+    /// Reads current foreground 3D app FPS & 1% Low directly from `RTSSSharedMemoryV2`.
+    /// Designed to be called at 5~10Hz (takes ~5 microseconds) for accurate 1% Low percentiles.
+    pub fn poll(&mut self) -> (f32, f32) {
+        let name: Vec<u16> = "RTSSSharedMemoryV2\0".encode_utf16().collect();
+        let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr()) };
+        if handle.is_null() {
+            self.window.clear();
+            self.last_pid = 0;
+            return (0.0, 0.0);
+        }
+
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
+        if view.Value.is_null() {
+            unsafe { CloseHandle(handle) };
+            return (0.0, 0.0);
+        }
+
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let q = unsafe {
+            VirtualQuery(
+                view.Value,
+                &mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        let region_size = if q > 0 { mbi.RegionSize } else { 0 };
+
+        let result = if region_size >= 20 {
+            self.parse_view(view.Value as *const u8, region_size)
+        } else {
+            (0.0, 0.0)
+        };
+
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.Value });
+            CloseHandle(handle);
+        }
+
+        result
+    }
+
+    fn parse_view(&mut self, base: *const u8, region_size: usize) -> (f32, f32) {
+        unsafe {
+            let sig = std::slice::from_raw_parts(base, 4);
+            if sig != b"RTSS" {
+                return (0.0, 0.0);
+            }
+            let entry_size = read_u32(base.add(8)) as usize;
+            let arr_offset = read_u32(base.add(12)) as usize;
+            let arr_size = read_u32(base.add(16)) as usize;
+
+            if entry_size < 280 || arr_size == 0 || arr_size > 256 {
+                return (0.0, 0.0);
+            }
+            let Some(total_end) = arr_size
+                .checked_mul(entry_size)
+                .and_then(|bytes| arr_offset.checked_add(bytes))
+            else {
+                return (0.0, 0.0);
+            };
+            if total_end > region_size {
+                return (0.0, 0.0);
+            }
+
+            let now_tick = GetTickCount();
+            let mut best_fps: f32 = 0.0;
+            let mut best_age: u32 = u32::MAX;
+            let mut best_pid: u32 = 0;
+
+            for i in 0..arr_size {
+                let entry = base.add(arr_offset + i * entry_size);
+                let pid = read_u32(entry);
+                if pid == 0 {
+                    continue;
+                }
+                let t0 = read_u32(entry.add(264));
+                let t1 = read_u32(entry.add(268));
+                let frames = read_u32(entry.add(272));
+                let frame_time_us = read_u32(entry.add(276));
+
+                let age = now_tick.wrapping_sub(t1);
+                if t1 == 0 || age > 2500 {
+                    continue;
+                }
+
+                let dt_ms = t1.wrapping_sub(t0);
+                let fps = if frame_time_us >= 500 {
+                    1_000_000.0 / (frame_time_us as f32)
+                } else if dt_ms > 0 && dt_ms < 60_000 && frames > 0 {
+                    (frames as f32) * 1000.0 / (dt_ms as f32)
+                } else {
+                    0.0
+                };
+
+                if (0.5..=2000.0).contains(&fps) && age <= best_age {
+                    best_age = age;
+                    best_fps = fps;
+                    best_pid = pid;
+                }
+            }
+
+            if best_fps > 0.5 {
+                if best_pid != self.last_pid {
+                    self.window.clear();
+                    self.last_pid = best_pid;
+                }
+                if self.window.len() >= MAX_FPS_SAMPLES {
+                    self.window.pop_front();
+                }
+                self.window.push_back(best_fps);
+
+                let mut sorted: Vec<f32> = self.window.iter().copied().collect();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                let idx = ((sorted.len() as f32) * 0.01).floor() as usize;
+                let low_1p = sorted[idx.min(sorted.len() - 1)];
+                (best_fps, low_1p)
+            } else {
+                self.window.clear();
+                self.last_pid = 0;
+                (0.0, 0.0)
+            }
+        }
+    }
+}
+
+#[inline]
+unsafe fn read_u32(p: *const u8) -> u32 {
+    ptr::read_unaligned(p as *const u32)
+}

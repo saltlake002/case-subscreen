@@ -1,0 +1,722 @@
+use crate::desktop_widget::WidgetHandle;
+use crate::metrics::Metrics;
+use crate::studio_window::StudioHandle;
+use crate::sys_info::is_elevated;
+use crate::taskbar_pixel::TaskbarHandle;
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFOHEADER, BITMAPV5HEADER, BI_BITFIELDS,
+    DIB_RGB_COLORS, HBITMAP,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Shell::{
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW,
+};
+
+const WM_TRAY_ICON: u32 = WM_APP + 1;
+const WM_TRAY_QUIT: u32 = WM_APP + 2;
+const TRAY_UID: u32 = 1;
+const TIMER_TOOLTIP_ID: usize = 1001;
+
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tip: &str) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_UID;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY_ICON;
+    nid.hIcon = hicon;
+    fill_tooltip(&mut nid, tip);
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+pub fn request_tray_quit() {
+    let raw = TRAY_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe {
+            PostMessageW(raw as HWND, WM_TRAY_QUIT, 0, 0);
+        }
+    }
+}
+
+const CMD_OPEN_STUDIO: usize = 1996;
+const CMD_TOGGLE_TASKBAR: usize = 1995;
+const CMD_TOGGLE_WIDGET: usize = 1997;
+const CMD_TOGGLE_TOPMOST: usize = 1998;
+const CMD_TOGGLE_CLICKTHROUGH: usize = 1999;
+const CMD_PAGE_0: usize = 2000;
+const CMD_PAGE_1: usize = 2001;
+const CMD_PAGE_2: usize = 2002;
+const CMD_PAGE_3: usize = 2003;
+const CMD_PAGE_4: usize = 2004;
+const CMD_BRIGHT_15: usize = 2010;
+const CMD_BRIGHT_45: usize = 2011;
+const CMD_BRIGHT_75: usize = 2012;
+const CMD_BRIGHT_100: usize = 2013;
+const CMD_TOGGLE_DEMO: usize = 2020;
+const CMD_ELEVATE: usize = 2021;
+const CMD_INSTALL_AUTOSTART: usize = 2022;
+const CMD_UNINSTALL_AUTOSTART: usize = 2023;
+const CMD_QUIT: usize = 2099;
+
+pub enum ControlCmd {
+    SetPage(u8),
+    SetBrightness(u8),
+    SetDemo(bool),
+    RescanUsb,
+    PauseUsb(u64),
+    OpenStudio,
+    Quit,
+}
+
+#[derive(Clone)]
+pub struct SharedState {
+    pub connected_port: Option<String>,
+    pub cpu_source: String,
+    pub gpu_source: String,
+    pub cpu_short: String,
+    pub cpu_full: String,
+    pub gpu_short: String,
+    pub gpu_full: String,
+    pub demo_mode: bool,
+    pub metrics: Metrics,
+    pub sample_count: u64,
+    pub tx_packets: u64,
+    pub tx_errors: u64,
+    pub last_frame: String,
+    pub widget_visible: bool,
+    pub widget_topmost: bool,
+    pub widget_click_through: bool,
+    pub widget_page: u8,
+    pub widget_active_face: u8,
+    pub widget_brightness: u8,
+    pub widget_opacity: u8,
+    pub accent_rgb: u32,
+    pub cpu_alert_c: u8,
+    pub gpu_alert_c: u8,
+    pub taskbar_visible: bool,
+    pub taskbar_style: u8,
+    pub taskbar_compact: bool,
+}
+
+impl Default for SharedState {
+    fn default() -> Self {
+        Self {
+            connected_port: None,
+            cpu_source: String::new(),
+            gpu_source: String::new(),
+            cpu_short: "CPU".to_string(),
+            cpu_full: "CPU".to_string(),
+            gpu_short: "GPU".to_string(),
+            gpu_full: "GPU".to_string(),
+            demo_mode: false,
+            metrics: Metrics::default(),
+            sample_count: 0,
+            tx_packets: 0,
+            tx_errors: 0,
+            last_frame: String::new(),
+            widget_visible: false,
+            widget_topmost: true,
+            widget_click_through: false,
+            widget_page: 0,
+            widget_active_face: 0,
+            widget_brightness: 100,
+            widget_opacity: 100,
+            accent_rgb: 0xE52521,
+            cpu_alert_c: 82,
+            gpu_alert_c: 82,
+            taskbar_visible: true,
+            taskbar_style: 0,
+            taskbar_compact: false,
+        }
+    }
+}
+
+struct TrayContext {
+    state: Arc<Mutex<SharedState>>,
+    tx: mpsc::Sender<ControlCmd>,
+    stop_flag: Arc<AtomicBool>,
+    widget: WidgetHandle,
+    studio: StudioHandle,
+    taskbar: TaskbarHandle,
+    hicon: HICON,
+}
+
+unsafe impl Send for TrayContext {}
+
+static TRAY_CTX: Mutex<Option<TrayContext>> = Mutex::new(None);
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Procedurally builds a DPI-exact, pixel-aligned Monolith 5x5 dot-matrix "M" tray icon
+/// on a pure transparent background (Titanium White pillars + Leica Red #E52521 focal dot).
+/// Renders at exact `SM_CXSMICON` (16px @ 100%, 20px @ 125%, 24px @ 150%, 32px @ 200%) for zero blur.
+fn create_tray_icon() -> HICON {
+    const GRID: [[u8; 5]; 5] = [
+        [1, 0, 0, 0, 1],
+        [1, 1, 0, 1, 1],
+        [1, 0, 2, 0, 1],
+        [1, 0, 0, 0, 1],
+        [1, 0, 0, 0, 1],
+    ];
+    unsafe {
+        let sz = GetSystemMetrics(SM_CXSMICON).clamp(16, 48);
+        let (dot, pitch) = if sz <= 17 {
+            (2, 3) // 5*2 + 4*1 = 14px centered in 16px (1px crisp margin)
+        } else if sz <= 21 {
+            (3, 4) // 19px in 20px
+        } else if sz <= 27 {
+            (3, 5) // 23px in 24px
+        } else {
+            (4, 6) // 28px in 32px
+        };
+        let total = 4 * pitch + dot;
+        let off = ((sz - total) / 2).max(0);
+
+        let mut bi: BITMAPV5HEADER = std::mem::zeroed();
+        bi.bV5Size = std::mem::size_of::<BITMAPV5HEADER>() as u32;
+        bi.bV5Width = sz;
+        bi.bV5Height = -sz; // top-down
+        bi.bV5Planes = 1;
+        bi.bV5BitCount = 32;
+        bi.bV5Compression = BI_BITFIELDS;
+        bi.bV5RedMask = 0x00FF_0000;
+        bi.bV5GreenMask = 0x0000_FF00;
+        bi.bV5BlueMask = 0x0000_00FF;
+        bi.bV5AlphaMask = 0xFF00_0000;
+
+        let mut bits: *mut c_void = ptr::null_mut();
+        let hbm_color: HBITMAP = CreateDIBSection(
+            ptr::null_mut(),
+            &bi as *const BITMAPV5HEADER as *const _ as *const windows_sys::Win32::Graphics::Gdi::BITMAPINFO,
+            DIB_RGB_COLORS,
+            &mut bits,
+            ptr::null_mut(),
+            0,
+        );
+        if hbm_color.is_null() || bits.is_null() {
+            return ptr::null_mut();
+        }
+
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (sz * sz) as usize);
+        pixels.fill(0x0000_0000);
+
+        for gy in 0..5 {
+            for gx in 0..5 {
+                let cell = GRID[gy][gx];
+                if cell == 0 {
+                    continue;
+                }
+                let col: u32 = if cell == 1 {
+                    0xFFF5_F5F3 // Titanium White
+                } else {
+                    0xFFE5_2521 // Leica Red core LED
+                };
+                let x0 = off + (gx as i32) * pitch;
+                let y0 = off + (gy as i32) * pitch;
+                for dy in 0..dot {
+                    for dx in 0..dot {
+                        let px = x0 + dx;
+                        let py = y0 + dy;
+                        if px >= 0 && px < sz && py >= 0 && py < sz {
+                            pixels[(py * sz + px) as usize] = col;
+                        }
+                    }
+                }
+            }
+        }
+
+        let hbm_mask: HBITMAP = CreateBitmap(sz, sz, 1, 1, ptr::null());
+        let mut ii = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let icon = CreateIconIndirect(&mut ii);
+        DeleteObject(hbm_color as _);
+        DeleteObject(hbm_mask as _);
+        let _ = std::mem::size_of::<BITMAPINFOHEADER>();
+        icon
+    }
+}
+
+fn fill_tooltip(nid: &mut NOTIFYICONDATAW, text: &str) {
+    nid.szTip.fill(0);
+    for (i, ch) in text.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
+        nid.szTip[i] = ch;
+    }
+}
+
+fn format_tooltip(st: &SharedState) -> String {
+    let m = st.metrics;
+    let link = match &st.connected_port {
+        Some(p) => p.as_str(),
+        None => "待连接",
+    };
+    if m.fps > 0.5 {
+        format!(
+            "CaseSubscreen [{}]\nCPU {:.0}C {:.0}W | GPU {:.0}C | {:.0} FPS",
+            link, m.cpu_temp, m.cpu_power_w, m.gpu_temp, m.fps
+        )
+    } else {
+        format!(
+            "CaseSubscreen [{}]\nCPU {:.0}C {:.0}W | GPU {:.0}C {:.0}W",
+            link, m.cpu_temp, m.cpu_power_w, m.gpu_temp, m.gpu_power_w
+        )
+    }
+}
+
+/// Spawns UAC elevation off the UI thread so the UAC prompt NEVER freezes Windows message pumps.
+/// Only tears down the current instance if the user approves UAC (ShellExecuteW > 32).
+pub(crate) fn relaunch_elevated_async(tx: mpsc::Sender<ControlCmd>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe.to_string_lossy().into_owned();
+    thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let verb = to_wide("runas");
+        let file = to_wide(&exe_str);
+        let params = to_wide("--relaunch");
+        let rc = ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        ) as isize;
+        CoUninitialize();
+        if rc > 32 {
+            let _ = tx.send(ControlCmd::Quit);
+            request_tray_quit();
+        }
+    });
+}
+
+/// Spawns autostart Task Scheduler registration off the UI thread (non-blocking during UAC).
+pub(crate) fn run_autostart_script(install: bool) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_path = exe.to_string_lossy().into_owned();
+    thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let ps_cmd = if install {
+            format!(
+                "-NoProfile -ExecutionPolicy Bypass -Command \"\
+                $action = New-ScheduledTaskAction -Execute '{}'; \
+                $trigger = New-ScheduledTaskTrigger -AtLogOn; \
+                $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest; \
+                $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0); \
+                Register-ScheduledTask -TaskName 'CaseSubscreenAgent' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force\"",
+                exe_path.replace('\'', "''")
+            )
+        } else {
+            "-NoProfile -ExecutionPolicy Bypass -Command \"Unregister-ScheduledTask -TaskName 'CaseSubscreenAgent' -Confirm:$false -ErrorAction SilentlyContinue\"".to_string()
+        };
+        let verb = to_wide("runas");
+        let file = to_wide("powershell.exe");
+        let args = to_wide(&ps_cmd);
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            args.as_ptr(),
+            ptr::null(),
+            0, // SW_HIDE
+        );
+        CoUninitialize();
+    });
+}
+
+unsafe fn show_context_menu(hwnd: HWND) {
+    let st = {
+        let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ctx) = guard.as_ref() else {
+            return;
+        };
+        let cloned = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        cloned
+    };
+
+    let menu = CreatePopupMenu();
+    let conn_label = match &st.connected_port {
+        Some(p) => format!("● 副屏已连接：{}", p),
+        None => "○ 等待副屏连接（插入 USB 口自动识别）".to_string(),
+    };
+    let m = st.metrics;
+    let readout = format!(
+        "CPU {:.0}%  {:.1}°C  {:.0}MHz  {:.0}W",
+        m.cpu_usage, m.cpu_temp, m.cpu_clock_mhz, m.cpu_power_w
+    );
+    let gpu_readout = if m.fps > 0.5 {
+        format!(
+            "GPU {:.0}%  {:.0}°C  {:.0}W  |  FPS {:.0} (1% {:.0})",
+            m.gpu_usage, m.gpu_temp, m.gpu_power_w, m.fps, m.fps_1p_low
+        )
+    } else {
+        format!(
+            "GPU {:.0}%  {:.0}°C  {:.0}MHz  {:.0}W",
+            m.gpu_usage, m.gpu_temp, m.gpu_clock_mhz, m.gpu_power_w
+        )
+    };
+    let src_label = format!("采集源：{} / {}", st.cpu_source, st.gpu_source);
+
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, to_wide(&conn_label).as_ptr());
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, to_wide(&readout).as_ptr());
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, to_wide(&gpu_readout).as_ptr());
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, to_wide(&src_label).as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_OPEN_STUDIO,
+        to_wide("打开控制中心 (Monolith Studio)").as_ptr(),
+    );
+    let tb_flags = if st.taskbar_visible { MF_STRING | MF_CHECKED } else { MF_STRING };
+    AppendMenuW(
+        menu,
+        tb_flags,
+        CMD_TOGGLE_TASKBAR,
+        to_wide("任务栏像素监控条 (Pixel Bar)").as_ptr(),
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+    let vis_label = if st.widget_visible {
+        "隐藏桌面悬浮副屏"
+    } else {
+        "显示桌面悬浮副屏 (Monolith)"
+    };
+    AppendMenuW(menu, MF_STRING, CMD_TOGGLE_WIDGET, to_wide(vis_label).as_ptr());
+
+    let top_flags = if st.widget_topmost { MF_STRING | MF_CHECKED } else { MF_STRING };
+    AppendMenuW(menu, top_flags, CMD_TOGGLE_TOPMOST, to_wide("桌面副屏始终置顶").as_ptr());
+
+    let ct_flags = if st.widget_click_through { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let ct_label = if st.widget_click_through {
+        "解除鼠标穿透（恢复拖拽）"
+    } else {
+        "桌面副屏鼠标穿透（防误触）"
+    };
+    AppendMenuW(menu, ct_flags, CMD_TOGGLE_CLICKTHROUGH, to_wide(ct_label).as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+    // Submenu: Switch Watchface / Page
+    let page_menu = CreatePopupMenu();
+    AppendMenuW(page_menu, MF_STRING, CMD_PAGE_0, to_wide("01 · 瑞士印刷 (SWISS)").as_ptr());
+    AppendMenuW(page_menu, MF_STRING, CMD_PAGE_1, to_wide("02 · 博朗游标 (BRAUN)").as_ptr());
+    AppendMenuW(page_menu, MF_STRING, CMD_PAGE_2, to_wide("03 · 点阵先锋 (MATRIX)").as_ptr());
+    AppendMenuW(page_menu, MF_STRING, CMD_PAGE_3, to_wide("04 · 航电光轴 (AVIONICS)").as_ptr());
+    AppendMenuW(page_menu, MF_SEPARATOR, 0, ptr::null());
+    AppendMenuW(page_menu, MF_STRING, CMD_PAGE_4, to_wide("05 · 亮度与控制 (CONTROL)").as_ptr());
+    AppendMenuW(menu, MF_POPUP, page_menu as usize, to_wide("切换副屏表盘").as_ptr());
+
+    // Submenu: Brightness
+    let bright_menu = CreatePopupMenu();
+    AppendMenuW(bright_menu, MF_STRING, CMD_BRIGHT_15, to_wide("15%（夜间微光）").as_ptr());
+    AppendMenuW(bright_menu, MF_STRING, CMD_BRIGHT_45, to_wide("45%（默认推荐）").as_ptr());
+    AppendMenuW(bright_menu, MF_STRING, CMD_BRIGHT_75, to_wide("75%（室内明亮）").as_ptr());
+    AppendMenuW(bright_menu, MF_STRING, CMD_BRIGHT_100, to_wide("100%（最大亮度）").as_ptr());
+    AppendMenuW(menu, MF_POPUP, bright_menu as usize, to_wide("远程调节亮度").as_ptr());
+
+    let demo_flags = if st.demo_mode { MF_STRING | MF_CHECKED } else { MF_STRING };
+    AppendMenuW(menu, demo_flags, CMD_TOGGLE_DEMO, to_wide("发送模拟演示数据 (DEMO)").as_ptr());
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+    if !is_elevated() {
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_ELEVATE,
+            to_wide("以管理员身份重启（启用 CPU 温度/功耗）").as_ptr(),
+        );
+    }
+
+    let auto_menu = CreatePopupMenu();
+    AppendMenuW(
+        auto_menu,
+        MF_STRING,
+        CMD_INSTALL_AUTOSTART,
+        to_wide("启用开机静默自启（最高权限无弹窗）").as_ptr(),
+    );
+    AppendMenuW(
+        auto_menu,
+        MF_STRING,
+        CMD_UNINSTALL_AUTOSTART,
+        to_wide("取消开机自启").as_ptr(),
+    );
+    AppendMenuW(menu, MF_POPUP, auto_menu as usize, to_wide("开机自启管理").as_ptr());
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    AppendMenuW(menu, MF_STRING, CMD_QUIT, to_wide("退出 CaseSubscreen").as_ptr());
+
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, ptr::null());
+    DestroyMenu(menu);
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TRAY_ICON => {
+            let ev = (lparam & 0xFFFF) as u32;
+            if ev == WM_RBUTTONUP {
+                show_context_menu(hwnd);
+            } else if ev == WM_LBUTTONUP {
+                with_widget(|w| w.toggle_visible());
+            }
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_TOOLTIP_ID {
+                let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ctx) = guard.as_ref() {
+                    let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                    nid.hWnd = hwnd;
+                    nid.uID = TRAY_UID;
+                    nid.uFlags = NIF_TIP;
+                    fill_tooltip(&mut nid, &format_tooltip(&st));
+                    Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+            }
+            0
+        }
+        WM_COMMAND => {
+            let cmd = wparam & 0xFFFF;
+            match cmd {
+                CMD_OPEN_STUDIO => with_studio(|s| s.open_or_focus()),
+                CMD_TOGGLE_TASKBAR => with_taskbar(|t| t.toggle_visible()),
+                CMD_TOGGLE_WIDGET => with_widget(|w| w.toggle_visible()),
+                CMD_TOGGLE_TOPMOST => with_widget(|w| w.toggle_topmost()),
+                CMD_TOGGLE_CLICKTHROUGH => {
+                    let next = {
+                        let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .as_ref()
+                            .map(|c| !c.state.lock().unwrap_or_else(|e| e.into_inner()).widget_click_through)
+                            .unwrap_or(false)
+                    };
+                    with_widget(|w| w.set_click_through(next));
+                }
+                CMD_PAGE_0 => send_cmd(ControlCmd::SetPage(0)),
+                CMD_PAGE_1 => send_cmd(ControlCmd::SetPage(1)),
+                CMD_PAGE_2 => send_cmd(ControlCmd::SetPage(2)),
+                CMD_PAGE_3 => send_cmd(ControlCmd::SetPage(3)),
+                CMD_PAGE_4 => send_cmd(ControlCmd::SetPage(4)),
+                CMD_BRIGHT_15 => send_cmd(ControlCmd::SetBrightness(15)),
+                CMD_BRIGHT_45 => send_cmd(ControlCmd::SetBrightness(45)),
+                CMD_BRIGHT_75 => send_cmd(ControlCmd::SetBrightness(75)),
+                CMD_BRIGHT_100 => send_cmd(ControlCmd::SetBrightness(100)),
+                CMD_TOGGLE_DEMO => {
+                    let next = {
+                        let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .as_ref()
+                            .map(|c| !c.state.lock().unwrap_or_else(|e| e.into_inner()).demo_mode)
+                            .unwrap_or(false)
+                    };
+                    send_cmd(ControlCmd::SetDemo(next));
+                }
+                CMD_ELEVATE => {
+                    let tx_opt = {
+                        let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.as_ref().map(|c| c.tx.clone())
+                    };
+                    if let Some(tx) = tx_opt {
+                        relaunch_elevated_async(tx);
+                    }
+                }
+                CMD_INSTALL_AUTOSTART => run_autostart_script(true),
+                CMD_UNINSTALL_AUTOSTART => run_autostart_script(false),
+                CMD_QUIT => {
+                    send_cmd(ControlCmd::Quit);
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_TRAY_QUIT => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            TRAY_HWND.store(0, Ordering::Release);
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = TRAY_UID;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+
+            let mut guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ctx) = guard.take() {
+                ctx.stop_flag.store(true, Ordering::SeqCst);
+                if !ctx.hicon.is_null() {
+                    DestroyIcon(ctx.hicon);
+                }
+            }
+            PostQuitMessage(0);
+            0
+        }
+        _ => {
+            let tb_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+            if tb_msg != 0 && msg == tb_msg {
+                let icon_and_tip = {
+                    let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.as_ref().map(|ctx| {
+                        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        (ctx.hicon, format_tooltip(&st))
+                    })
+                };
+                if let Some((hicon, tip)) = icon_and_tip {
+                    add_tray_icon(hwnd, hicon, &tip);
+                }
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+fn send_cmd(cmd: ControlCmd) {
+    let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ctx) = guard.as_ref() {
+        let _ = ctx.tx.send(cmd);
+    }
+}
+
+fn with_widget<F: FnOnce(&WidgetHandle)>(f: F) {
+    let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ctx) = guard.as_ref() {
+        f(&ctx.widget);
+    }
+}
+
+fn with_studio<F: FnOnce(&StudioHandle)>(f: F) {
+    let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ctx) = guard.as_ref() {
+        f(&ctx.studio);
+    }
+}
+
+fn with_taskbar<F: FnOnce(&TaskbarHandle)>(f: F) {
+    let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ctx) = guard.as_ref() {
+        f(&ctx.taskbar);
+    }
+}
+
+pub fn run_tray_loop(
+    state: Arc<Mutex<SharedState>>,
+    tx: mpsc::Sender<ControlCmd>,
+    stop_flag: Arc<AtomicBool>,
+    widget: WidgetHandle,
+    studio: StudioHandle,
+    taskbar: TaskbarHandle,
+) {
+    unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        let cls_name = to_wide("CaseSubscreenTrayWnd");
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: ptr::null_mut(),
+            hCursor: ptr::null_mut(),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: cls_name.as_ptr(),
+            hIconSm: ptr::null_mut(),
+        };
+        RegisterClassExW(&wc);
+
+        let hwnd = CreateWindowExW(
+            0,
+            cls_name.as_ptr(),
+            to_wide("CaseSubscreen").as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null(),
+        );
+        if hwnd.is_null() {
+            stop_flag.store(true, Ordering::SeqCst);
+            return;
+        }
+
+        let hicon = create_tray_icon();
+
+        {
+            let mut guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(TrayContext {
+                state,
+                tx,
+                stop_flag,
+                widget,
+                studio,
+                taskbar,
+                hicon,
+            });
+        }
+        TRAY_HWND.store(hwnd as isize, Ordering::Release);
+        WM_TASKBAR_CREATED.store(
+            RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()),
+            Ordering::Relaxed,
+        );
+
+        add_tray_icon(hwnd, hicon, "CaseSubscreen 硬件监控（右键打开菜单）");
+
+        SetTimer(hwnd, TIMER_TOOLTIP_ID, 2000, None);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}

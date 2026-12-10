@@ -1,0 +1,44 @@
+# CaseSubscreen Host Agent (Pure Native Rust)
+
+极致轻量的纯原生 Windows 硬件监控后台托盘程序、任务栏像素条、竖屏浮窗与按需中控台（单文件 `.exe` 约 **672 KB**，零浏览器内核、零显存占用、零外部 DLL 打包依赖）。
+
+## 功能模块
+
+| 模块 | 文件 | 职责 |
+| :--- | :--- | :--- |
+| **硬件直采** | `amd_pawnio.rs` / `amd_adl.rs` / `nvml.rs` / `rtss.rs` / `sys_info.rs` | AMD Zen 1~5 CPU（PawnIO `Tctl/Tdie` + RAPL + APERF/MPERF 睿频）、AMD ADL2、NVIDIA NVML、RTSS 10Hz 1% Low、Win32 CPU/RAM |
+| **USB 串口链路** | `serial_link.rs` / `metrics.rs` | 自动识别 USB CDC 串口（跳过蓝牙虚拟口、`RTS=0` 防误复位）、`$PING/$PONG` 握手、`$M/$P/$B` 协议编码 |
+| **任务栏像素条** | `taskbar_pixel.rs` | Win11 底部任务栏 `UpdateLayeredWindow` 逐像素透明渲染、手工 `5×7`/`3×5` 像素字库、3 种底衬风格、28 列双通道像素波形、全屏自动隐藏 |
+| **桌面悬浮副屏** | `desktop_widget.rs` / `desktop_render.rs` | `440:1920` 无框圆角浮窗，纯 CPU Direct2D WARP 渲染，1:1 同步 Monolith 5 页表盘，支持滚轮等比缩放与多屏工作区适配 |
+| **Monolith Studio** | `studio_window.rs` | 按需创建的 `960×640` 原生控制中心（外观主题/温控红警、实时传感/协议帧诊断、原厂备份/刷机/自启实验室），关窗即释放渲染资源 |
+| **系统托盘与图标** | `tray.rs` / `build.rs` | `SM_CXSMICON` 像素精确点阵 `M` 托盘图标、`TaskbarCreated` 重启自恢复、纯 Rust COFF `.rsrc` 多分辨率应用图标嵌入 |
+| **持久化状态** | `widget_state.rs` | `%LOCALAPPDATA%\CaseSubscreen\widget.ini` 进程内锁 + 临时文件原子写入，400ms 滑块防抖落盘 |
+
+## 命令行参数
+
+```text
+case-subscreen-agent.exe [选项]
+  (无参数)        后台托盘模式（按上次配置自动恢复任务栏像素条，自动探测 USB 副屏）
+  --taskbar       强制启用 Windows 底部任务栏像素监控条
+  --open-screen   启动后直接显示 440:1920 桌面悬浮副屏
+  --studio        启动后直接打开 Monolith Studio 控制中心
+  --port COMx     手动指定副屏串口
+  --hz <1.0>      采集推送频率 Hz（默认 1.0，范围 0.2~10）
+  --demo          输出平滑模拟监控数据
+  --dry-run       仅在终端打印采集结果与协议帧，不连接串口
+  --once          采样校准后输出 1 帧并退出
+  --console       强制开启控制台日志窗口
+```
+
+## 构建与自启
+
+```powershell
+# 编译 Release 单文件（已开启 opt-level="z" + LTO + strip）
+cargo build --release
+
+# 注册开机最高权限静默自启（也可在 Studio 中一键操作）
+.\scripts\install_autostart.ps1
+
+# 取消开机自启
+.\scripts\uninstall_autostart.ps1
+```

@@ -1,0 +1,962 @@
+use crate::desktop_render::MonolithRenderer;
+use crate::tray::{ControlCmd, SharedState};
+use crate::widget_state::{RenderSnapshot, SmoothTelemetry, WidgetPrefs, HEADER_H, LOGICAL_H, LOGICAL_W};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use windows::core::w;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongW,
+    GetWindowRect, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongW,
+    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HTCAPTION,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN, WM_APP, WM_CAPTURECHANGED,
+    WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+const TIMER_RENDER_ID: usize = 2001;
+const WM_W_SHOW: u32 = WM_APP + 10;
+const WM_W_HIDE: u32 = WM_APP + 11;
+const WM_W_TOGGLE: u32 = WM_APP + 12;
+const WM_W_SET_PAGE: u32 = WM_APP + 13;
+const WM_W_SET_BL: u32 = WM_APP + 14;
+const WM_W_TOGGLE_TOP: u32 = WM_APP + 15;
+const WM_W_SET_CLICKTHROUGH: u32 = WM_APP + 16;
+const WM_W_SET_OPACITY: u32 = WM_APP + 17;
+const WM_W_SET_ACCENT: u32 = WM_APP + 18;
+const WM_W_SET_ALERTS: u32 = WM_APP + 20;
+const WM_W_QUIT: u32 = WM_APP + 19;
+
+// Right-click menu IDs
+const WCMD_PAGE_0: usize = 3000;
+const WCMD_PAGE_1: usize = 3001;
+const WCMD_PAGE_2: usize = 3002;
+const WCMD_PAGE_3: usize = 3003;
+const WCMD_PAGE_4: usize = 3004;
+const WCMD_TOPMOST: usize = 3010;
+const WCMD_CLICKTHROUGH: usize = 3011;
+const WCMD_OPA_100: usize = 3020;
+const WCMD_OPA_92: usize = 3021;
+const WCMD_OPA_82: usize = 3022;
+const WCMD_OPA_70: usize = 3023;
+const WCMD_RESET_SIZE: usize = 3030;
+const WCMD_HIDE: usize = 3031;
+const WCMD_OPEN_STUDIO: usize = 3032;
+
+#[derive(Clone)]
+pub struct WidgetHandle {
+    hwnd_raw: Arc<AtomicIsize>,
+}
+
+impl WidgetHandle {
+    pub fn spawn(
+        state: Arc<Mutex<SharedState>>,
+        tx: mpsc::Sender<ControlCmd>,
+        stop_flag: Arc<AtomicBool>,
+        start_visible: bool,
+    ) -> Self {
+        let hwnd_raw = Arc::new(AtomicIsize::new(0));
+        let hwnd_slot = Arc::clone(&hwnd_raw);
+
+        thread::spawn(move || {
+            run_widget_thread(hwnd_slot, state, tx, stop_flag, start_visible);
+        });
+
+        Self { hwnd_raw }
+    }
+
+    fn post(&self, msg: u32, wparam: usize, lparam: isize) {
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut _);
+            unsafe {
+                let _ = PostMessageW(hwnd, msg, WPARAM(wparam), LPARAM(lparam));
+            }
+        }
+    }
+
+    pub fn toggle_visible(&self) {
+        self.post(WM_W_TOGGLE, 0, 0);
+    }
+
+    pub fn set_page(&self, page: u8) {
+        self.post(WM_W_SET_PAGE, page.min(4) as usize, 0);
+    }
+
+    pub fn set_brightness(&self, pct: u8) {
+        self.post(WM_W_SET_BL, pct.clamp(15, 100) as usize, 0);
+    }
+
+    pub fn toggle_topmost(&self) {
+        self.post(WM_W_TOGGLE_TOP, 0, 0);
+    }
+
+    pub fn set_click_through(&self, on: bool) {
+        self.post(WM_W_SET_CLICKTHROUGH, if on { 1 } else { 0 }, 0);
+    }
+
+    pub fn set_opacity(&self, pct: u8) {
+        self.post(WM_W_SET_OPACITY, pct.clamp(55, 100) as usize, 0);
+    }
+
+    pub fn set_accent(&self, rgb: u32) {
+        self.post(WM_W_SET_ACCENT, (rgb & 0x00FF_FFFF) as usize, 0);
+    }
+
+    pub fn set_alerts(&self, cpu_c: u8, gpu_c: u8) {
+        let packed = ((cpu_c.clamp(60, 100) as usize) << 8) | (gpu_c.clamp(60, 100) as usize);
+        self.post(WM_W_SET_ALERTS, packed, 0);
+    }
+
+    pub fn quit(&self) {
+        self.post(WM_W_QUIT, 0, 0);
+    }
+}
+
+/// Deferred Win32 side-effects executed strictly AFTER releasing `WIDGET_RT` RefCell borrow.
+/// Prevents any Win32 re-entrant callback (`WM_SIZE`, `WM_PAINT`, `WM_TIMER`) from double-borrowing.
+#[derive(Default)]
+struct WinAction {
+    move_rect: Option<(i32, i32, i32, i32)>,
+    show: Option<bool>,
+    topmost: Option<bool>,
+    click_through: Option<bool>,
+    opacity: Option<u8>,
+    capture: Option<bool>,
+    invalidate: bool,
+}
+
+unsafe fn apply_win_action(hwnd: HWND, act: WinAction) {
+    if let Some(cap) = act.capture {
+        if cap {
+            let _ = SetCapture(hwnd);
+        } else {
+            let _ = ReleaseCapture();
+        }
+    }
+    if let Some((x, y, w, h)) = act.move_rect {
+        let _ = MoveWindow(hwnd, x, y, w, h, true);
+    }
+    if let Some(vis) = act.show {
+        let _ = ShowWindow(hwnd, if vis { SW_SHOW } else { SW_HIDE });
+        // Only tick at 20Hz while the desktop widget is visible; idle at 1Hz when hidden.
+        SetTimer(hwnd, TIMER_RENDER_ID, if vis { 50 } else { 1000 }, None);
+    }
+    if let Some(top) = act.topmost {
+        let z = if top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let _ = SetWindowPos(hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    if let Some(ct) = act.click_through {
+        let mut ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ct {
+            ex |= WS_EX_TRANSPARENT.0;
+        } else {
+            ex &= !WS_EX_TRANSPARENT.0;
+        }
+        SetWindowLongW(hwnd, GWL_EXSTYLE, ex as i32);
+        // Preserve Z-order (SWP_NOZORDER) and avoid SWP_FRAMECHANGED DWM surface churn.
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+    if let Some(opa) = act.opacity {
+        let alpha = ((opa as f32 / 100.0) * 255.0).round().clamp(120.0, 255.0) as u8;
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    }
+    if act.invalidate {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+struct WidgetRuntime {
+    hwnd: HWND,
+    state: Arc<Mutex<SharedState>>,
+    tx: mpsc::Sender<ControlCmd>,
+    prefs: WidgetPrefs,
+    visible: bool,
+    renderer: MonolithRenderer,
+    smooth: SmoothTelemetry,
+    last_tick: Instant,
+    dragging_slider: bool,
+    in_menu: bool,
+    dirty_save_since: Option<Instant>,
+}
+
+thread_local! {
+    static WIDGET_RT: RefCell<Option<WidgetRuntime>> = const { RefCell::new(None) };
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+impl WidgetRuntime {
+    fn sync_shared_flags(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.widget_visible = self.visible;
+            st.widget_topmost = self.prefs.topmost;
+            st.widget_click_through = self.prefs.click_through;
+            st.widget_page = self.prefs.page;
+            st.widget_active_face = self.prefs.active_face;
+            st.widget_brightness = self.prefs.brightness;
+            st.widget_opacity = self.prefs.opacity;
+            st.accent_rgb = self.prefs.accent_rgb;
+            st.cpu_alert_c = self.prefs.cpu_alert_c;
+            st.gpu_alert_c = self.prefs.gpu_alert_c;
+        }
+    }
+
+    fn plan_visible(&mut self, vis: bool) -> WinAction {
+        self.visible = vis;
+        self.sync_shared_flags();
+        WinAction {
+            show: Some(vis),
+            topmost: if vis { Some(self.prefs.topmost) } else { None },
+            invalidate: vis,
+            ..Default::default()
+        }
+    }
+
+    fn plan_page(&mut self, page: u8, notify_host: bool) -> WinAction {
+        let p = page.min(4);
+        self.prefs.page = p;
+        if p < 4 {
+            self.prefs.active_face = p;
+            self.prefs.save();
+        }
+        self.sync_shared_flags();
+        if notify_host {
+            let _ = self.tx.send(ControlCmd::SetPage(p));
+        }
+        WinAction {
+            invalidate: true,
+            ..Default::default()
+        }
+    }
+
+    fn mark_dirty_save(&mut self) {
+        self.dirty_save_since = Some(Instant::now());
+    }
+
+    fn flush_dirty_save_if_ready(&mut self, force: bool) {
+        if let Some(since) = self.dirty_save_since {
+            if force || since.elapsed() >= Duration::from_millis(400) {
+                self.dirty_save_since = None;
+                self.prefs.save();
+            }
+        }
+    }
+
+    fn plan_brightness(&mut self, pct: u8, notify_host: bool) -> WinAction {
+        let b = pct.clamp(15, 100);
+        self.prefs.brightness = b;
+        self.mark_dirty_save();
+        self.sync_shared_flags();
+        if notify_host {
+            let _ = self.tx.send(ControlCmd::SetBrightness(b));
+        }
+        WinAction {
+            invalidate: true,
+            ..Default::default()
+        }
+    }
+
+    fn plan_resize(&mut self, new_w: i32) -> WinAction {
+        let mut rc = RECT::default();
+        let mon_rc = unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut rc);
+            let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                mi.rcWork
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: GetSystemMetrics(SM_CXSCREEN),
+                    bottom: GetSystemMetrics(SM_CYSCREEN),
+                }
+            }
+        };
+        let mon_w = (mon_rc.right - mon_rc.left).max(640);
+        let mon_h = (mon_rc.bottom - mon_rc.top).max(480);
+        let max_w_for_scr = (((mon_h - 32).max(400) as f64) * (LOGICAL_W as f64) / (LOGICAL_H as f64))
+            .floor() as i32;
+        let max_w = max_w_for_scr.clamp(160, 420);
+        let w = new_w.clamp(150, max_w);
+        let h = WidgetPrefs::height_for_width(w);
+
+        let mut x = rc.left;
+        let mon_mid_x = mon_rc.left + mon_w / 2;
+        if rc.left + (rc.right - rc.left) / 2 > mon_mid_x {
+            x = rc.right - w;
+        }
+        let max_x = (mon_rc.right - w).max(mon_rc.left);
+        let max_y = (mon_rc.bottom - h).max(mon_rc.top);
+        let x = x.clamp(mon_rc.left, max_x);
+        let y = rc.top.clamp(mon_rc.top, max_y);
+
+        self.prefs.x = x;
+        self.prefs.y = y;
+        self.prefs.width = w;
+        self.mark_dirty_save();
+
+        WinAction {
+            move_rect: Some((x, y, w, h)),
+            invalidate: true,
+            ..Default::default()
+        }
+    }
+
+    fn client_to_logical(&self, mx: i32, my: i32) -> (f32, f32) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let w = (rc.right - rc.left).max(1) as f32;
+        let h = (rc.bottom - rc.top).max(1) as f32;
+        let scale = (w / LOGICAL_W).min(h / LOGICAL_H);
+        let ox = (w - LOGICAL_W * scale) * 0.5;
+        let oy = (h - LOGICAL_H * scale) * 0.5;
+        ((mx as f32 - ox) / scale, (my as f32 - oy) / scale)
+    }
+
+    fn handle_paint_inner(&mut self) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let w = (rc.right - rc.left).max(1) as u32;
+        let h = (rc.bottom - rc.top).max(1) as u32;
+
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (hist_cpu, hist_gpu) = self.smooth.copy_history();
+        let snap = RenderSnapshot {
+            smooth: self.smooth.smooth,
+            hist_cpu,
+            hist_gpu,
+            page: self.prefs.page,
+            active_face: self.prefs.active_face,
+            brightness: self.prefs.brightness,
+            accent_rgb: self.prefs.accent_rgb,
+            cpu_alert_c: self.prefs.cpu_alert_c as f32,
+            gpu_alert_c: self.prefs.gpu_alert_c as f32,
+            cpu_short: st.cpu_short,
+            cpu_full: st.cpu_full,
+            gpu_short: st.gpu_short,
+            gpu_full: st.gpu_full,
+            demo_mode: st.demo_mode,
+            has_data: st.sample_count > 0,
+            cpu_source: st.cpu_source,
+            gpu_source: st.gpu_source,
+            usb_port: st.connected_port,
+            sample_count: st.sample_count,
+        };
+
+        self.renderer.render(self.hwnd, w, h, &snap);
+    }
+
+    fn handle_tick(&mut self) -> bool {
+        self.flush_dirty_save_if_ready(false);
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f32();
+        self.last_tick = now;
+
+        let (raw, has_data) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.metrics, st.sample_count > 0)
+        };
+        self.smooth.tick(&raw, has_data, dt);
+        self.visible && !self.in_menu
+    }
+
+    /// Returns `(hit_interactive_control, action)`.
+    fn handle_left_down(&mut self, mx: i32, my: i32) -> (bool, WinAction) {
+        let (lx, ly) = self.client_to_logical(mx, my);
+
+        // 1. Bottom 5-tab navigation bar (ly >= 1844)
+        if ly >= LOGICAL_H - 76.0 {
+            let tab = ((lx / (LOGICAL_W / 5.0)).floor() as i32).clamp(0, 4) as u8;
+            return (true, self.plan_page(tab, true));
+        }
+
+        // 2. Interactive controls on Page 4 (05 / CONTROL)
+        if self.prefs.page == 4 {
+            let cy = ly - HEADER_H;
+            if (24.0..=416.0).contains(&lx) && (204.0..=260.0).contains(&cy) {
+                self.dragging_slider = true;
+                let frac = ((lx - 32.0) / 376.0).clamp(0.0, 1.0);
+                let pct = (15.0 + frac * 85.0).round() as u8;
+                let mut act = self.plan_brightness(pct, true);
+                act.capture = Some(true);
+                return (true, act);
+            }
+            if (286.0..=370.0).contains(&cy) {
+                let presets = [15u8, 45, 75, 100];
+                for (i, &pct) in presets.iter().enumerate() {
+                    let bx = 32.0 + i as f32 * 96.0;
+                    if lx >= bx && lx <= bx + 88.0 {
+                        return (true, self.plan_brightness(pct, true));
+                    }
+                }
+            }
+            for i in 0..4usize {
+                let col = (i % 2) as f32;
+                let row = (i / 2) as f32;
+                let bx = 32.0 + col * 194.0;
+                let by = 498.0 + row * 126.0;
+                if lx >= bx && lx <= bx + 182.0 && cy >= by && cy <= by + 114.0 {
+                    return (true, self.plan_page(i as u8, true));
+                }
+            }
+            if (332.0..=412.0).contains(&lx) && (860.0..=910.0).contains(&cy) {
+                let next = !self.state.lock().unwrap_or_else(|e| e.into_inner()).demo_mode;
+                let _ = self.tx.send(ControlCmd::SetDemo(next));
+                return (true, WinAction { invalidate: true, ..Default::default() });
+            }
+        }
+
+        (false, WinAction::default())
+    }
+}
+
+unsafe fn show_context_menu(hwnd: HWND, page: u8, topmost: bool, opacity: u8) {
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let f_flag = |i: u8| if page == i { MF_STRING | MF_CHECKED } else { MF_STRING };
+
+    let _ = AppendMenuW(menu, MF_STRING, WCMD_OPEN_STUDIO, windows::core::PCWSTR(to_wide("打开控制中心 (Monolith Studio)").as_ptr()));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+
+    let _ = AppendMenuW(menu, f_flag(0), WCMD_PAGE_0, windows::core::PCWSTR(to_wide("01 · 瑞士印刷 (SWISS)").as_ptr()));
+    let _ = AppendMenuW(menu, f_flag(1), WCMD_PAGE_1, windows::core::PCWSTR(to_wide("02 · 博朗游标 (BRAUN)").as_ptr()));
+    let _ = AppendMenuW(menu, f_flag(2), WCMD_PAGE_2, windows::core::PCWSTR(to_wide("03 · 点阵先锋 (MATRIX)").as_ptr()));
+    let _ = AppendMenuW(menu, f_flag(3), WCMD_PAGE_3, windows::core::PCWSTR(to_wide("04 · 航电光轴 (AVIONICS)").as_ptr()));
+    let _ = AppendMenuW(menu, f_flag(4), WCMD_PAGE_4, windows::core::PCWSTR(to_wide("05 · 控制台 (CONTROL)").as_ptr()));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+
+    let top_flag = if topmost { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let _ = AppendMenuW(menu, top_flag, WCMD_TOPMOST, windows::core::PCWSTR(to_wide("始终置顶 (Always on Top)").as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, WCMD_CLICKTHROUGH, windows::core::PCWSTR(to_wide("开启鼠标穿透（右键托盘可解锁）").as_ptr()));
+
+    if let Ok(opa_menu) = CreatePopupMenu() {
+        let o_flag = |v: u8| if opacity == v { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(opa_menu, o_flag(100), WCMD_OPA_100, windows::core::PCWSTR(to_wide("100%（纯黑不透明）").as_ptr()));
+        let _ = AppendMenuW(opa_menu, o_flag(92), WCMD_OPA_92, windows::core::PCWSTR(to_wide("92%（微透玻璃感）").as_ptr()));
+        let _ = AppendMenuW(opa_menu, o_flag(82), WCMD_OPA_82, windows::core::PCWSTR(to_wide("82%（半透悬浮）").as_ptr()));
+        let _ = AppendMenuW(opa_menu, o_flag(70), WCMD_OPA_70, windows::core::PCWSTR(to_wide("70%（轻透融入）").as_ptr()));
+        let _ = AppendMenuW(menu, MF_POPUP, opa_menu.0 as usize, windows::core::PCWSTR(to_wide("窗口不透明度").as_ptr()));
+    }
+
+    let _ = AppendMenuW(menu, MF_STRING, WCMD_RESET_SIZE, windows::core::PCWSTR(to_wide("重置默认尺寸 (216×943)").as_ptr()));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, WCMD_HIDE, windows::core::PCWSTR(to_wide("隐藏桌面副屏（后台继续运行）").as_ptr()));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd, None);
+    let _ = DestroyMenu(menu);
+}
+
+unsafe extern "system" fn widget_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            // ALWAYS BeginPaint + EndPaint unconditionally so Win32 never infinite-loops on WM_PAINT.
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            WIDGET_RT.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        rt.handle_paint_inner();
+                    }
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_RENDER_ID {
+                let need_inv = WIDGET_RT.with(|cell| {
+                    cell.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut g| g.as_mut().map(|rt| rt.handle_tick()))
+                        .unwrap_or(false)
+                });
+                if need_inv {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (handled, act) = WIDGET_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| g.as_mut().map(|rt| rt.handle_left_down(mx, my)))
+                    .unwrap_or((false, WinAction::default()))
+            });
+            apply_win_action(hwnd, act);
+
+            if !handled {
+                let _ = ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    WIDGET_RT.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(rt) = guard.as_mut() {
+                                rt.prefs.x = rc.left;
+                                rt.prefs.y = rc.top;
+                                rt.prefs.save();
+                            }
+                        }
+                    });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let act = WIDGET_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        let rt = g.as_mut()?;
+                        if rt.dragging_slider {
+                            let (lx, _) = rt.client_to_logical(mx, my);
+                            let frac = ((lx - 32.0) / 376.0).clamp(0.0, 1.0);
+                            let pct = (15.0 + frac * 85.0).round() as u8;
+                            Some(rt.plan_brightness(pct, true))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default()
+            });
+            apply_win_action(hwnd, act);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let act = WIDGET_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        let rt = g.as_mut()?;
+                        if rt.dragging_slider {
+                            rt.dragging_slider = false;
+                            Some(WinAction {
+                                capture: Some(false),
+                                ..Default::default()
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default()
+            });
+            apply_win_action(hwnd, act);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            WIDGET_RT.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        rt.dragging_slider = false;
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            let step = if delta > 0 { 16 } else { -16 };
+            let act = WIDGET_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        let rt = g.as_mut()?;
+                        let next_w = rt.prefs.width + step;
+                        Some(rt.plan_resize(next_w))
+                    })
+                    .unwrap_or_default()
+            });
+            apply_win_action(hwnd, act);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let menu_info = WIDGET_RT.with(|cell| {
+                cell.try_borrow_mut().ok().and_then(|mut g| {
+                    let rt = g.as_mut()?;
+                    rt.in_menu = true;
+                    Some((rt.prefs.page, rt.prefs.topmost, rt.prefs.opacity))
+                })
+            });
+            if let Some((page, topmost, opacity)) = menu_info {
+                show_context_menu(hwnd, page, topmost, opacity);
+                WIDGET_RT.with(|cell| {
+                    if let Ok(mut g) = cell.try_borrow_mut() {
+                        if let Some(rt) = g.as_mut() {
+                            rt.in_menu = false;
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u32;
+            let act = WIDGET_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        let rt = g.as_mut()?;
+                        let a = match vk {
+                            0x25 if rt.prefs.page > 0 => {
+                                let p = rt.prefs.page - 1;
+                                rt.plan_page(p, true)
+                            }
+                            0x27 if rt.prefs.page < 4 => {
+                                let p = rt.prefs.page + 1;
+                                rt.plan_page(p, true)
+                            }
+                            0x31..=0x35 => rt.plan_page((vk - 0x31) as u8, true),
+                            0x54 => {
+                                rt.prefs.topmost = !rt.prefs.topmost;
+                                rt.prefs.save();
+                                rt.sync_shared_flags();
+                                WinAction {
+                                    topmost: Some(rt.prefs.topmost),
+                                    ..Default::default()
+                                }
+                            }
+                            0x1B => rt.plan_visible(false),
+                            _ => WinAction::default(),
+                        };
+                        Some(a)
+                    })
+                    .unwrap_or_default()
+            });
+            apply_win_action(hwnd, act);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let cmd = wparam.0 & 0xFFFF;
+            let act = WIDGET_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        let rt = g.as_mut()?;
+                        let a = match cmd {
+                            WCMD_PAGE_0 => rt.plan_page(0, true),
+                            WCMD_PAGE_1 => rt.plan_page(1, true),
+                            WCMD_PAGE_2 => rt.plan_page(2, true),
+                            WCMD_PAGE_3 => rt.plan_page(3, true),
+                            WCMD_PAGE_4 => rt.plan_page(4, true),
+                            WCMD_TOPMOST => {
+                                rt.prefs.topmost = !rt.prefs.topmost;
+                                rt.prefs.save();
+                                rt.sync_shared_flags();
+                                WinAction {
+                                    topmost: Some(rt.prefs.topmost),
+                                    ..Default::default()
+                                }
+                            }
+                            WCMD_CLICKTHROUGH => {
+                                rt.prefs.click_through = true;
+                                rt.sync_shared_flags();
+                                WinAction {
+                                    click_through: Some(true),
+                                    ..Default::default()
+                                }
+                            }
+                            WCMD_OPA_100 => {
+                                rt.prefs.opacity = 100;
+                                rt.prefs.save();
+                                rt.sync_shared_flags();
+                                WinAction { opacity: Some(100), ..Default::default() }
+                            }
+                            WCMD_OPA_92 => {
+                                rt.prefs.opacity = 92;
+                                rt.prefs.save();
+                                rt.sync_shared_flags();
+                                WinAction { opacity: Some(92), ..Default::default() }
+                            }
+                            WCMD_OPA_82 => {
+                                rt.prefs.opacity = 82;
+                                rt.prefs.save();
+                                rt.sync_shared_flags();
+                                WinAction { opacity: Some(82), ..Default::default() }
+                            }
+                            WCMD_OPA_70 => {
+                                rt.prefs.opacity = 70;
+                                rt.prefs.save();
+                                rt.sync_shared_flags();
+                                WinAction { opacity: Some(70), ..Default::default() }
+                            }
+                            WCMD_RESET_SIZE => rt.plan_resize(216),
+                            WCMD_OPEN_STUDIO => {
+                                let _ = rt.tx.send(ControlCmd::OpenStudio);
+                                WinAction::default()
+                            }
+                            WCMD_HIDE => rt.plan_visible(false),
+                            _ => WinAction::default(),
+                        };
+                        Some(a)
+                    })
+                    .unwrap_or_default()
+            });
+            apply_win_action(hwnd, act);
+            LRESULT(0)
+        }
+        WM_W_SHOW | WM_W_HIDE | WM_W_TOGGLE | WM_W_SET_PAGE | WM_W_SET_BL | WM_W_TOGGLE_TOP
+        | WM_W_SET_CLICKTHROUGH | WM_W_SET_OPACITY | WM_W_SET_ACCENT | WM_W_SET_ALERTS => {
+            let act = WIDGET_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        let rt = g.as_mut()?;
+                        let a = match msg {
+                            WM_W_SHOW => rt.plan_visible(true),
+                            WM_W_HIDE => rt.plan_visible(false),
+                            WM_W_TOGGLE => {
+                                let next = !rt.visible;
+                                rt.plan_visible(next)
+                            }
+                            WM_W_SET_PAGE => rt.plan_page(wparam.0 as u8, false),
+                            WM_W_SET_BL => rt.plan_brightness(wparam.0 as u8, false),
+                            WM_W_TOGGLE_TOP => {
+                                rt.prefs.topmost = !rt.prefs.topmost;
+                                rt.prefs.save();
+                                rt.sync_shared_flags();
+                                WinAction {
+                                    topmost: Some(rt.prefs.topmost),
+                                    ..Default::default()
+                                }
+                            }
+                            WM_W_SET_CLICKTHROUGH => {
+                                let on = wparam.0 != 0;
+                                rt.prefs.click_through = on;
+                                rt.sync_shared_flags();
+                                WinAction {
+                                    click_through: Some(on),
+                                    ..Default::default()
+                                }
+                            }
+                            WM_W_SET_OPACITY => {
+                                let opa = (wparam.0 as u8).clamp(55, 100);
+                                rt.prefs.opacity = opa;
+                                rt.prefs.save();
+                                rt.sync_shared_flags();
+                                WinAction {
+                                    opacity: Some(opa),
+                                    ..Default::default()
+                                }
+                            }
+                            WM_W_SET_ACCENT => {
+                                rt.prefs.accent_rgb = (wparam.0 as u32) & 0x00FF_FFFF;
+                                rt.prefs.save();
+                                rt.sync_shared_flags();
+                                WinAction {
+                                    invalidate: true,
+                                    ..Default::default()
+                                }
+                            }
+                            WM_W_SET_ALERTS => {
+                                rt.prefs.cpu_alert_c = ((wparam.0 >> 8) as u8).clamp(60, 100);
+                                rt.prefs.gpu_alert_c = ((wparam.0 & 0xFF) as u8).clamp(60, 100);
+                                rt.mark_dirty_save();
+                                rt.sync_shared_flags();
+                                WinAction {
+                                    invalidate: true,
+                                    ..Default::default()
+                                }
+                            }
+                            _ => WinAction::default(),
+                        };
+                        Some(a)
+                    })
+                    .unwrap_or_default()
+            });
+            apply_win_action(hwnd, act);
+            LRESULT(0)
+        }
+        WM_W_QUIT => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            WIDGET_RT.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(rt) = guard.as_mut() {
+                        rt.flush_dirty_save_if_ready(true);
+                    }
+                    *guard = None;
+                }
+            });
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn run_widget_thread(
+    hwnd_slot: Arc<AtomicIsize>,
+    state: Arc<Mutex<SharedState>>,
+    tx: mpsc::Sender<ControlCmd>,
+    _stop_flag: Arc<AtomicBool>,
+    start_visible: bool,
+) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let Ok(renderer) = MonolithRenderer::new() else {
+            CoUninitialize();
+            return;
+        };
+
+        let cls_name = w!("CaseSubscreenMonolithWidget");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(widget_wnd_proc),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: cls_name,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let mut prefs = WidgetPrefs::load();
+        let scr_w = GetSystemMetrics(SM_CXSCREEN);
+        let scr_h = GetSystemMetrics(SM_CYSCREEN);
+        let max_w_for_scr = (((scr_h - 32).max(400) as f64) * (LOGICAL_W as f64) / (LOGICAL_H as f64))
+            .floor() as i32;
+        prefs.width = prefs.width.clamp(150, max_w_for_scr.clamp(160, 420));
+        let w = prefs.width;
+        let h = WidgetPrefs::height_for_width(w);
+        if !prefs.has_saved_pos {
+            prefs.x = (scr_w - w - 28).max(16);
+            prefs.y = ((scr_h - h) / 2).max(16);
+        } else {
+            prefs.x = prefs.x.clamp(-w + 48, scr_w - 48);
+            prefs.y = prefs.y.clamp(0, (scr_h - 64).max(0));
+        }
+
+        let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+        if prefs.topmost {
+            ex_style |= WS_EX_TOPMOST;
+        }
+
+        let Ok(hwnd) = CreateWindowExW(
+            ex_style,
+            cls_name,
+            w!("MONOLITH"),
+            WS_POPUP,
+            prefs.x,
+            prefs.y,
+            w,
+            h,
+            None,
+            None,
+            None,
+            None,
+        ) else {
+            CoUninitialize();
+            return;
+        };
+
+        let corner_pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_pref as *const _ as *const _,
+            std::mem::size_of_val(&corner_pref) as u32,
+        );
+
+        let init_opacity = prefs.opacity;
+        let init_topmost = prefs.topmost;
+
+        let runtime = WidgetRuntime {
+            hwnd,
+            state,
+            tx,
+            prefs,
+            visible: start_visible,
+            renderer,
+            smooth: SmoothTelemetry::new(),
+            last_tick: Instant::now(),
+            dragging_slider: false,
+            in_menu: false,
+            dirty_save_since: None,
+        };
+        runtime.sync_shared_flags();
+
+        WIDGET_RT.with(|cell| {
+            *cell.borrow_mut() = Some(runtime);
+        });
+
+        apply_win_action(
+            hwnd,
+            WinAction {
+                opacity: Some(init_opacity),
+                topmost: Some(init_topmost),
+                show: Some(start_visible),
+                invalidate: start_visible,
+                ..Default::default()
+            },
+        );
+
+        hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
+        SetTimer(hwnd, TIMER_RENDER_ID, if start_visible { 50 } else { 1000 }, None);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        hwnd_slot.store(0, Ordering::Release);
+        WIDGET_RT.with(|cell| {
+            if let Ok(mut g) = cell.try_borrow_mut() {
+                *g = None;
+            }
+        });
+        CoUninitialize();
+    }
+}
