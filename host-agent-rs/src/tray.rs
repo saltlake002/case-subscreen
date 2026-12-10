@@ -122,6 +122,7 @@ pub struct SharedState {
     pub taskbar_visible: bool,
     pub taskbar_style: u8,
     pub taskbar_compact: bool,
+    pub taskbar_hide_fullscreen: bool,
 }
 
 impl Default for SharedState {
@@ -153,6 +154,7 @@ impl Default for SharedState {
             taskbar_visible: true,
             taskbar_style: 0,
             taskbar_compact: false,
+            taskbar_hide_fullscreen: true,
         }
     }
 }

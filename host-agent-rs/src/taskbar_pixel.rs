@@ -17,14 +17,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindow, GetWindowRect, IsIconic, IsWindowVisible, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, GW_HWNDPREV, HWND_TOPMOST,
-    IDC_ARROW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
+    SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA, WM_APP,
+    WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const LOGICAL_W_FULL: usize = 604;
@@ -36,6 +37,7 @@ const TIMER_TASKBAR_ID: usize = 4001;
 const WM_TB_TOGGLE: u32 = WM_APP + 60;
 const WM_TB_SET_STYLE: u32 = WM_APP + 62;
 const WM_TB_REFRESH: u32 = WM_APP + 65;
+const WM_TB_SET_HIDE_FS: u32 = WM_APP + 66;
 const WM_TB_QUIT: u32 = WM_APP + 69;
 
 // Right-click menu IDs
@@ -45,6 +47,7 @@ const TCMD_STYLE_MATRIX: usize = 4102;
 const TCMD_TOGGLE_COMPACT: usize = 4110;
 const TCMD_TOGGLE_LOCK: usize = 4111;
 const TCMD_RESET_POS: usize = 4112;
+const TCMD_TOGGLE_HIDE_FS: usize = 4113;
 const TCMD_OPEN_STUDIO: usize = 4120;
 const TCMD_HIDE: usize = 4121;
 
@@ -86,6 +89,10 @@ impl TaskbarHandle {
 
     pub fn set_style(&self, style: u8) {
         self.post(WM_TB_SET_STYLE, (style.min(2)) as usize, 0);
+    }
+
+    pub fn set_hide_fullscreen(&self, hide: bool) {
+        self.post(WM_TB_SET_HIDE_FS, if hide { 1 } else { 0 }, 0);
     }
 
     pub fn refresh(&self) {
@@ -656,6 +663,7 @@ struct TaskbarRuntime {
     prefs: WidgetPrefs,
     visible: bool,
     hidden_for_fullscreen: bool,
+    fs_click_through: bool,
     hist_cpu: VecDeque<f32>,
     hist_gpu: VecDeque<f32>,
     hist_seeded: bool,
@@ -699,6 +707,7 @@ impl Drop for TaskbarRuntime {
 struct TbWinAction {
     show: Option<bool>,
     reassert_topmost: bool,
+    click_through: Option<bool>,
     capture: Option<bool>,
     render_now: bool,
 }
@@ -765,11 +774,15 @@ fn is_fullscreen_or_taskbar_hidden(my_hwnd: HWND) -> bool {
     }
 }
 
-/// Checks if Shell_TrayWnd jumped above our window in Z-order (e.g. user clicked Start/Taskbar).
-fn taskbar_is_above_us(my_hwnd: HWND) -> bool {
+/// Checks if Shell_TrayWnd or a borderless fullscreen foreground window jumped above us in Z-order.
+fn window_is_above_us(my_hwnd: HWND, include_fg: bool) -> bool {
     unsafe {
-        let Some((tb, _)) = query_taskbar_rect() else {
-            return false;
+        let tb = query_taskbar_rect().map(|(h, _)| h);
+        let fg = if include_fg {
+            let f = GetForegroundWindow();
+            if !f.0.is_null() && f != my_hwnd { Some(f) } else { None }
+        } else {
+            None
         };
         let mut cur = my_hwnd;
         for _ in 0..16 {
@@ -779,7 +792,7 @@ fn taskbar_is_above_us(my_hwnd: HWND) -> bool {
             if prev.0.is_null() {
                 break;
             }
-            if prev == tb {
+            if tb == Some(prev) || fg == Some(prev) {
                 return true;
             }
             cur = prev;
@@ -877,6 +890,7 @@ impl TaskbarRuntime {
             st.taskbar_visible = self.visible;
             st.taskbar_style = self.prefs.taskbar_style;
             st.taskbar_compact = self.prefs.taskbar_compact;
+            st.taskbar_hide_fullscreen = self.prefs.taskbar_hide_fullscreen;
         }
     }
 
@@ -984,25 +998,46 @@ impl TaskbarRuntime {
         }
 
         let fs = is_fullscreen_or_taskbar_hidden(self.hwnd);
-        if fs != self.hidden_for_fullscreen {
-            self.hidden_for_fullscreen = fs;
-            return TbWinAction {
-                show: Some(!fs),
-                render_now: !fs,
-                reassert_topmost: !fs,
-                ..Default::default()
-            };
-        }
-        if self.hidden_for_fullscreen {
-            return TbWinAction::default();
+        if self.prefs.taskbar_hide_fullscreen {
+            let mut act = TbWinAction::default();
+            if self.fs_click_through {
+                self.fs_click_through = false;
+                act.click_through = Some(false);
+            }
+            if fs != self.hidden_for_fullscreen {
+                self.hidden_for_fullscreen = fs;
+                act.show = Some(!fs);
+                act.render_now = !fs;
+                act.reassert_topmost = !fs;
+                return act;
+            }
+            if self.hidden_for_fullscreen {
+                return act;
+            }
+            act.reassert_topmost = window_is_above_us(self.hwnd, false);
+            act.render_now = true;
+            return act;
         }
 
-        let need_top = taskbar_is_above_us(self.hwnd);
-        TbWinAction {
-            reassert_topmost: need_top,
+        // Fullscreen Keep-Visible (Game HUD) mode: stay visible above borderless fullscreen games
+        // and auto-enable WS_EX_TRANSPARENT click-through while fullscreen so game clicks never snag.
+        let mut act = TbWinAction {
             render_now: true,
             ..Default::default()
+        };
+        if self.hidden_for_fullscreen {
+            self.hidden_for_fullscreen = false;
+            act.show = Some(true);
+            act.reassert_topmost = true;
         }
+        if fs != self.fs_click_through {
+            self.fs_click_through = fs;
+            act.click_through = Some(fs);
+        }
+        if !act.reassert_topmost {
+            act.reassert_topmost = window_is_above_us(self.hwnd, fs);
+        }
+        act
     }
 }
 
@@ -1027,6 +1062,24 @@ unsafe fn apply_tb_action(hwnd: HWND, act: TbWinAction) {
             }
         });
     }
+    if let Some(ct) = act.click_through {
+        let mut ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ct {
+            ex |= WS_EX_TRANSPARENT.0;
+        } else {
+            ex &= !WS_EX_TRANSPARENT.0;
+        }
+        SetWindowLongW(hwnd, GWL_EXSTYLE, ex as i32);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
     if let Some(show) = act.show {
         let _ = ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
     }
@@ -1043,7 +1096,13 @@ unsafe fn apply_tb_action(hwnd: HWND, act: TbWinAction) {
     }
 }
 
-unsafe fn show_taskbar_menu(hwnd: HWND, style: u8, compact: bool, locked: bool) {
+unsafe fn show_taskbar_menu(
+    hwnd: HWND,
+    style: u8,
+    compact: bool,
+    locked: bool,
+    hide_fs: bool,
+) {
     let Ok(menu) = CreatePopupMenu() else { return };
 
     let _ = AppendMenuW(
@@ -1064,6 +1123,14 @@ unsafe fn show_taskbar_menu(hwnd: HWND, style: u8, compact: bool, locked: bool) 
 
     let c_flag = if compact { MF_STRING | MF_CHECKED } else { MF_STRING };
     let _ = AppendMenuW(menu, c_flag, TCMD_TOGGLE_COMPACT, PCWSTR(to_wide("紧凑模式（隐藏右侧像素波形）").as_ptr()));
+
+    let fs_flag = if !hide_fs { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let _ = AppendMenuW(
+        menu,
+        fs_flag,
+        TCMD_TOGGLE_HIDE_FS,
+        PCWSTR(to_wide("全屏时保持显示（游戏内自动穿透防误触）").as_ptr()),
+    );
 
     let l_flag = if locked { MF_STRING | MF_CHECKED } else { MF_STRING };
     let _ = AppendMenuW(menu, l_flag, TCMD_TOGGLE_LOCK, PCWSTR(to_wide("锁定水平位置（防误拖）").as_ptr()));
@@ -1202,11 +1269,12 @@ unsafe extern "system" fn taskbar_wnd_proc(
                         rt.prefs.taskbar_style,
                         rt.prefs.taskbar_compact,
                         rt.prefs.taskbar_locked,
+                        rt.prefs.taskbar_hide_fullscreen,
                     ))
                 })
             });
-            if let Some((style, compact, locked)) = info {
-                show_taskbar_menu(hwnd, style, compact, locked);
+            if let Some((style, compact, locked, hide_fs)) = info {
+                show_taskbar_menu(hwnd, style, compact, locked, hide_fs);
                 TB_RT.with(|cell| {
                     if let Ok(mut g) = cell.try_borrow_mut() {
                         if let Some(rt) = g.as_mut() {
@@ -1248,6 +1316,17 @@ unsafe extern "system" fn taskbar_wnd_proc(
                                 rt.prefs.taskbar_compact = !rt.prefs.taskbar_compact;
                                 rt.prefs.save_taskbar_fields();
                                 rt.sync_shared();
+                                a.render_now = true;
+                            }
+                            TCMD_TOGGLE_HIDE_FS => {
+                                rt.prefs.taskbar_hide_fullscreen = !rt.prefs.taskbar_hide_fullscreen;
+                                rt.prefs.save_taskbar_fields();
+                                rt.sync_shared();
+                                if !rt.prefs.taskbar_hide_fullscreen && rt.hidden_for_fullscreen {
+                                    rt.hidden_for_fullscreen = false;
+                                    a.show = Some(true);
+                                    a.reassert_topmost = true;
+                                }
                                 a.render_now = true;
                             }
                             TCMD_TOGGLE_LOCK => {
@@ -1316,6 +1395,36 @@ unsafe extern "system" fn taskbar_wnd_proc(
                             render_now: rt.visible,
                             ..Default::default()
                         })
+                    })
+                    .unwrap_or_default()
+            });
+            apply_tb_action(hwnd, act);
+            LRESULT(0)
+        }
+        WM_TB_SET_HIDE_FS => {
+            let hide = wparam.0 != 0;
+            let act = TB_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        let rt = g.as_mut()?;
+                        rt.prefs.taskbar_hide_fullscreen = hide;
+                        rt.prefs.save_taskbar_fields();
+                        rt.sync_shared();
+                        let mut a = TbWinAction {
+                            render_now: rt.visible,
+                            ..Default::default()
+                        };
+                        if !hide && rt.hidden_for_fullscreen && rt.visible {
+                            rt.hidden_for_fullscreen = false;
+                            a.show = Some(true);
+                            a.reassert_topmost = true;
+                        }
+                        if hide && rt.fs_click_through {
+                            rt.fs_click_through = false;
+                            a.click_through = Some(false);
+                        }
+                        Some(a)
                     })
                     .unwrap_or_default()
             });
@@ -1415,6 +1524,7 @@ fn run_taskbar_thread(
         prefs,
         visible: start_visible,
         hidden_for_fullscreen: false,
+        fs_click_through: false,
         hist_cpu,
         hist_gpu,
         hist_seeded: false,

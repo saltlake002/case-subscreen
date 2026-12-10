@@ -182,8 +182,9 @@ const SLIDER_BRIGHTNESS: RectF = RectF::new(602.0, 316.0, 328.0, 26.0);
 fn opacity_rect(i: usize) -> RectF {
     RectF::new(602.0 + (i as f32) * 84.0, 370.0, 76.0, 30.0)
 }
-const TOGGLE_TASKBAR: RectF = RectF::new(240.0, 438.0, 336.0, 38.0);
-const BTN_TASKBAR_STYLE: RectF = RectF::new(594.0, 438.0, 336.0, 38.0);
+const TOGGLE_TASKBAR: RectF = RectF::new(240.0, 438.0, 222.0, 38.0);
+const TOGGLE_TASKBAR_FS: RectF = RectF::new(472.0, 438.0, 222.0, 38.0);
+const BTN_TASKBAR_STYLE: RectF = RectF::new(704.0, 438.0, 226.0, 38.0);
 const TOGGLE_STRIP: RectF = RectF::new(240.0, 482.0, 336.0, 38.0);
 const TOGGLE_TOPMOST: RectF = RectF::new(594.0, 482.0, 336.0, 38.0);
 const TOGGLE_CLICKTHROUGH: RectF = RectF::new(240.0, 526.0, 336.0, 38.0);
@@ -929,15 +930,30 @@ impl StudioRenderer {
         }
 
         // 04 DESKTOP & TASKBAR CONTROLS
-        self.draw_section_header(rt, b, 410.0, "04 · TASKBAR PIXEL BAR & DESKTOP STRIP / 任务栏像素条与竖屏浮窗", "AUTO-HIDE IN FULLSCREEN");
+        let fs_hint = if st.taskbar_hide_fullscreen {
+            "FULLSCREEN: AUTO-HIDE"
+        } else {
+            "FULLSCREEN: GAME HUD (CLICK-THROUGH)"
+        };
+        self.draw_section_header(rt, b, 410.0, "04 · TASKBAR PIXEL BAR & DESKTOP STRIP / 任务栏像素条与竖屏浮窗", fs_hint);
         self.draw_toggle(
             rt,
             b,
             TOGGLE_TASKBAR,
-            "任务栏像素监控条 (PIXEL BAR)",
-            "贴合 Win11 底部任务栏左侧 · 逐像素透明",
+            "任务栏像素条",
+            "底部任务栏左侧",
             st.taskbar_visible,
             hover.map(|(x, y)| TOGGLE_TASKBAR.contains(x, y)).unwrap_or(false),
+            accent,
+        );
+        self.draw_toggle(
+            rt,
+            b,
+            TOGGLE_TASKBAR_FS,
+            "全屏保持显示",
+            "游戏内自动防误触穿透",
+            !st.taskbar_hide_fullscreen,
+            hover.map(|(x, y)| TOGGLE_TASKBAR_FS.contains(x, y)).unwrap_or(false),
             accent,
         );
         // Taskbar background style cycler tile
@@ -947,9 +963,9 @@ impl StudioRenderer {
             let style_idx = (st.taskbar_style as usize).min(2);
             self.fill_rect(rt, b, r, if hov { COL_HOVER } else { COL_SURFACE });
             self.stroke_rect(rt, b, r, if hov { accent } else { COL_RULE }, 1.0);
-            self.text(rt, b, &self.fonts.body_semi, "任务栏像素底衬风格", RectF::new(r.x + 12.0, r.y + 3.0, r.w - 134.0, 17.0), COL_WHITE, Align::Left, true);
-            self.text(rt, b, &self.fonts.small, "点击切换：纯像素 / 黑曜石 / 点阵背板", RectF::new(r.x + 12.0, r.y + 19.0, r.w - 134.0, 16.0), COL_MUTED, Align::Left, true);
-            let pill = RectF::new(r.x + r.w - 114.0, r.y + 8.0, 102.0, 22.0);
+            self.text(rt, b, &self.fonts.body_semi, "像素底衬", RectF::new(r.x + 10.0, r.y + 3.0, r.w - 118.0, 17.0), COL_WHITE, Align::Left, true);
+            self.text(rt, b, &self.fonts.small, "点击切换风格", RectF::new(r.x + 10.0, r.y + 19.0, r.w - 118.0, 16.0), COL_MUTED, Align::Left, true);
+            let pill = RectF::new(r.x + r.w - 106.0, r.y + 8.0, 96.0, 22.0);
             self.fill_rect(rt, b, pill, COL_ACTIVE);
             self.stroke_rect(rt, b, pill, accent, 1.0);
             self.text(rt, b, &self.fonts.mono_sm, TASKBAR_STYLE_NAMES[style_idx], pill, COL_WHITE, Align::Center, true);
@@ -1702,6 +1718,13 @@ impl StudioRuntime {
                 if TOGGLE_TASKBAR.contains(lx, ly) {
                     self.state.lock().unwrap_or_else(|e| e.into_inner()).taskbar_visible = !st.taskbar_visible;
                     self.taskbar.toggle_visible();
+                    act.invalidate = true;
+                    return act;
+                }
+                if TOGGLE_TASKBAR_FS.contains(lx, ly) {
+                    let next_hide = !st.taskbar_hide_fullscreen;
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).taskbar_hide_fullscreen = next_hide;
+                    self.taskbar.set_hide_fullscreen(next_hide);
                     act.invalidate = true;
                     return act;
                 }

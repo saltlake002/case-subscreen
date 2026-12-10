@@ -41,6 +41,7 @@ pub struct WidgetPrefs {
     pub taskbar_style: u8, // 0=GLASS PIXEL, 1=OBSIDIAN BAY, 2=CRT MATRIX
     pub taskbar_compact: bool,
     pub taskbar_locked: bool,
+    pub taskbar_hide_fullscreen: bool,
 }
 
 impl Default for WidgetPrefs {
@@ -64,6 +65,7 @@ impl Default for WidgetPrefs {
             taskbar_style: 0,
             taskbar_compact: false,
             taskbar_locked: false,
+            taskbar_hide_fullscreen: true,
         }
     }
 }
@@ -163,6 +165,9 @@ impl WidgetPrefs {
                 }
                 "taskbar_compact" => prefs.taskbar_compact = v == "1" || v.eq_ignore_ascii_case("true"),
                 "taskbar_locked" => prefs.taskbar_locked = v == "1" || v.eq_ignore_ascii_case("true"),
+                "taskbar_hide_fullscreen" => {
+                    prefs.taskbar_hide_fullscreen = v == "1" || v.eq_ignore_ascii_case("true")
+                }
                 _ => {}
             }
         }
@@ -177,7 +182,7 @@ impl WidgetPrefs {
             let _ = fs::create_dir_all(dir);
         }
         let body = format!(
-            "x={}\ny={}\nwidth={}\nactive_face={}\nbrightness={}\nopacity={}\ntopmost={}\naccent_rgb={:06X}\ncpu_alert_c={}\ngpu_alert_c={}\ntaskbar_enabled={}\ntaskbar_x={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_locked={}\n",
+            "x={}\ny={}\nwidth={}\nactive_face={}\nbrightness={}\nopacity={}\ntopmost={}\naccent_rgb={:06X}\ncpu_alert_c={}\ngpu_alert_c={}\ntaskbar_enabled={}\ntaskbar_x={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_locked={}\ntaskbar_hide_fullscreen={}\n",
             self.x,
             self.y,
             self.width,
@@ -193,6 +198,7 @@ impl WidgetPrefs {
             self.taskbar_style.min(2),
             if self.taskbar_compact { 1 } else { 0 },
             if self.taskbar_locked { 1 } else { 0 },
+            if self.taskbar_hide_fullscreen { 1 } else { 0 },
         );
         // Atomic write via sibling temp file so concurrent/crash writes never truncate widget.ini.
         let tmp = path.with_extension("ini.tmp");
@@ -230,6 +236,7 @@ impl WidgetPrefs {
         merged.taskbar_style = self.taskbar_style;
         merged.taskbar_compact = self.taskbar_compact;
         merged.taskbar_locked = self.taskbar_locked;
+        merged.taskbar_hide_fullscreen = self.taskbar_hide_fullscreen;
         merged.write_all_unlocked();
     }
 }
