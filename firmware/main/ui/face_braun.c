@@ -13,13 +13,15 @@
 
 typedef struct {
     float frac;          // 0.0 .. 1.0
-    float hot_from_frac; // >= 此比例的刻度绘为徕卡红（>1.0 表示无红区）
+    float hot_from_frac; // >= 此比例的刻度绘为红警色（>1.0 表示无红区）
+    lv_color_t accent;   // 游标与指示针主题信号色
     int32_t last_px;
 } braun_ruler_state_t;
 
 typedef struct {
     float ram_frac;
     float vram_frac;
+    lv_color_t accent;
     int8_t last_ram_seg;
     int8_t last_vram_seg;
 } braun_mem_state_t;
@@ -37,6 +39,7 @@ typedef struct {
     braun_ruler_state_t hero_rs;
 
     // 02 CPU
+    lv_obj_t *cpu_title;
     lv_obj_t *cpu_pill_lbl;
     lv_obj_t *cpu_val;
     lv_obj_t *cpu_deg;
@@ -47,6 +50,7 @@ typedef struct {
     lv_chart_series_t *cpu_ser;
 
     // 03 GPU
+    lv_obj_t *gpu_title;
     lv_obj_t *gpu_pill_lbl;
     lv_obj_t *gpu_val;
     lv_obj_t *gpu_deg;
@@ -65,6 +69,7 @@ typedef struct {
     lv_obj_t *total_pwr_lbl;
 
     uint32_t last_hist_ver;
+    uint32_t last_cfg_ver;
 } braun_ui_t;
 
 static braun_ui_t s_ui = {0};
@@ -108,15 +113,16 @@ static void on_ruler_draw_post(lv_event_t *e)
         lv_draw_line(layer, &ld);
     }
 
-    // 2. 绘制顶部滑动徕卡红倒三角游标 + 红色垂直指示针
+    // 2. 绘制顶部滑动倒三角游标 + 垂直指示针（超红警区时切告警红，否则随主题信号色）
     float frac = st->frac;
     if (frac < 0.0f) frac = 0.0f;
     if (frac > 1.0f) frac = 1.0f;
     const int32_t cx = x0 + 2 + (int32_t)lroundf(frac * (float)(w - 4));
+    const lv_color_t ptr_col = (frac >= st->hot_from_frac) ? UI_COLOR_RED : st->accent;
 
     lv_draw_triangle_dsc_t td;
     lv_draw_triangle_dsc_init(&td);
-    td.color = UI_COLOR_RED;
+    td.color = ptr_col;
     td.opa = LV_OPA_COVER;
     td.p[0].x = cx - 7; td.p[0].y = y0;
     td.p[1].x = cx + 7; td.p[1].y = y0;
@@ -128,7 +134,7 @@ static void on_ruler_draw_post(lv_event_t *e)
     ld.p2.x = cx;
     ld.p2.y = y0 + h;
     ld.width = 2;
-    ld.color = UI_COLOR_RED;
+    ld.color = ptr_col;
     lv_draw_line(layer, &ld);
 }
 
@@ -156,14 +162,14 @@ static void on_mem_draw_post(lv_event_t *e)
         // Row 1: RAM
         lv_area_t a1 = { x0 + i * 12, y0 + 4, x0 + i * 12 + 7, y0 + 28 };
         rd.bg_color = (i < ram_on)
-                    ? (i >= 27 ? UI_COLOR_RED : UI_COLOR_WHITE)
+                    ? (i >= 27 ? st->accent : UI_COLOR_WHITE)
                     : UI_COLOR_TRACK;
         lv_draw_rect(layer, &rd, &a1);
 
         // Row 2: VRAM
         lv_area_t a2 = { x0 + i * 12, y0 + 42, x0 + i * 12 + 7, y0 + 66 };
         rd.bg_color = (i < vram_on)
-                    ? (i >= 25 ? UI_COLOR_RED : UI_COLOR_WHITE)
+                    ? (i >= 25 ? st->accent : UI_COLOR_WHITE)
                     : UI_COLOR_TRACK;
         lv_draw_rect(layer, &rd, &a2);
     }
@@ -193,6 +199,7 @@ static lv_obj_t *create_ruler_canvas(lv_obj_t *parent, int32_t y, braun_ruler_st
 {
     st->frac = 0.0f;
     st->hot_from_frac = hot_from;
+    st->accent = UI_COLOR_RED;
     st->last_px = -1;
 
     lv_obj_t *obj = lv_obj_create(parent);
@@ -249,7 +256,7 @@ void face_braun_create(lv_obj_t *parent)
     // ======================== 01 FRAME RATE / POWER (y: 26 .. 310) ========================
     s_ui.hero_title = ui_create_label(parent, "01  FRAME RATE", &lv_font_montserrat_16, UI_COLOR_WHITE, 3);
     lv_obj_set_pos(s_ui.hero_title, BRAUN_MX, 28);
-    s_ui.hero_pill = create_outline_pill(parent, 24, "RTSS", UI_COLOR_RED, UI_COLOR_RED, &s_ui.hero_pill_lbl);
+    s_ui.hero_pill = create_outline_pill(parent, 24, "ETW", UI_COLOR_RED, UI_COLOR_RED, &s_ui.hero_pill_lbl);
 
     s_ui.hero_val = ui_create_label(parent, "148", &font_monolith_96, UI_COLOR_WHITE, 0);
     lv_obj_set_style_text_letter_space(s_ui.hero_val, -2, 0);
@@ -270,8 +277,8 @@ void face_braun_create(lv_obj_t *parent)
     ui_create_hairline(parent, BRAUN_MX, 304, BRAUN_INNER_W, UI_COLOR_RULE);
 
     // ======================== 02 CPU (y: 332 .. 832) ========================
-    lv_obj_t *c_t = ui_create_label(parent, "02  CPU / 9850X3D", &lv_font_montserrat_16, UI_COLOR_WHITE, 2);
-    lv_obj_set_pos(c_t, BRAUN_MX, 334);
+    s_ui.cpu_title = ui_create_label(parent, "02  CPU / 9850X3D", &lv_font_montserrat_16, UI_COLOR_WHITE, 2);
+    lv_obj_set_pos(s_ui.cpu_title, BRAUN_MX, 334);
     create_outline_pill(parent, 330, "5.18 GHz / 64W", UI_COLOR_RULE, UI_COLOR_SILVER, &s_ui.cpu_pill_lbl);
 
     s_ui.cpu_val = ui_create_label(parent, "58", &font_monolith_96, UI_COLOR_WHITE, 0);
@@ -298,8 +305,8 @@ void face_braun_create(lv_obj_t *parent)
     ui_create_hairline(parent, BRAUN_MX, 826, BRAUN_INNER_W, UI_COLOR_RULE);
 
     // ======================== 03 GPU (y: 854 .. 1354) ========================
-    lv_obj_t *g_t = ui_create_label(parent, "03  GPU / 7800 XT", &lv_font_montserrat_16, UI_COLOR_WHITE, 2);
-    lv_obj_set_pos(g_t, BRAUN_MX, 856);
+    s_ui.gpu_title = ui_create_label(parent, "03  GPU / RX 7800 XT", &lv_font_montserrat_16, UI_COLOR_WHITE, 2);
+    lv_obj_set_pos(s_ui.gpu_title, BRAUN_MX, 856);
     create_outline_pill(parent, 852, "2610 MHz / 215W", UI_COLOR_RULE, UI_COLOR_SILVER, &s_ui.gpu_pill_lbl);
 
     s_ui.gpu_val = ui_create_label(parent, "66", &font_monolith_96, UI_COLOR_WHITE, 0);
@@ -330,6 +337,7 @@ void face_braun_create(lv_obj_t *parent)
     s_ui.mem_hdr_val = ui_create_label(parent, "RAM 16.4G / VRAM 10.6G", &lv_font_montserrat_14, UI_COLOR_SILVER, 1);
     lv_obj_align(s_ui.mem_hdr_val, LV_ALIGN_TOP_RIGHT, -BRAUN_MX, 1382);
 
+    s_ui.mem_st.accent = UI_COLOR_RED;
     s_ui.mem_st.last_ram_seg = -1;
     s_ui.mem_st.last_vram_seg = -1;
     s_ui.mem_bar_obj = lv_obj_create(parent);
@@ -358,21 +366,44 @@ void face_braun_create(lv_obj_t *parent)
     lv_obj_align(s_ui.total_pwr_lbl, LV_ALIGN_TOP_RIGHT, -BRAUN_MX, 1624);
 
     s_ui.last_hist_ver = UINT32_MAX;
+    s_ui.last_cfg_ver = UINT32_MAX;
 }
 
 void face_braun_update(const telemetry_snapshot_t *snap)
 {
     const telemetry_metrics_t *m = &snap->smooth;
+    const lv_color_t accent = ui_accent_color(snap->accent_rgb);
     char buf[64];
+
+    if (snap->config_version != s_ui.last_cfg_ver) {
+        s_ui.last_cfg_ver = snap->config_version;
+        snprintf(buf, sizeof(buf), "02  CPU / %s", snap->cpu_short);
+        ui_label_set_text_if_changed(s_ui.cpu_title, buf);
+        snprintf(buf, sizeof(buf), "03  GPU / %s", snap->gpu_short);
+        ui_label_set_text_if_changed(s_ui.gpu_title, buf);
+
+        s_ui.hero_rs.accent = accent;
+        s_ui.cpu_rs.accent = accent;
+        s_ui.gpu_rs.accent = accent;
+        s_ui.cpu_rs.hot_from_frac = ((float)snap->cpu_alert_c - 20.0f) / 80.0f;
+        s_ui.gpu_rs.hot_from_frac = ((float)snap->gpu_alert_c - 20.0f) / 80.0f;
+        s_ui.mem_st.accent = accent;
+
+        lv_chart_set_series_color(s_ui.gpu_chart, s_ui.gpu_ser, accent);
+        lv_obj_invalidate(s_ui.hero_ruler);
+        lv_obj_invalidate(s_ui.cpu_ruler);
+        lv_obj_invalidate(s_ui.gpu_ruler);
+        lv_obj_invalidate(s_ui.mem_bar_obj);
+    }
 
     // 1. FPS / Power
     if (m->fps > 1.0f) {
         ui_label_set_text_if_changed(s_ui.hero_title, "01  FRAME RATE");
-        ui_label_set_text_if_changed(s_ui.hero_pill_lbl, "RTSS");
-        if (!lv_color_eq(lv_obj_get_style_border_color(s_ui.hero_pill, 0), UI_COLOR_RED)) {
-            lv_obj_set_style_border_color(s_ui.hero_pill, UI_COLOR_RED, 0);
+        ui_label_set_text_if_changed(s_ui.hero_pill_lbl, "ETW");
+        if (!lv_color_eq(lv_obj_get_style_border_color(s_ui.hero_pill, 0), accent)) {
+            lv_obj_set_style_border_color(s_ui.hero_pill, accent, 0);
         }
-        ui_set_text_color_if_changed(s_ui.hero_pill_lbl, UI_COLOR_RED);
+        ui_set_text_color_if_changed(s_ui.hero_pill_lbl, accent);
 
         snprintf(buf, sizeof(buf), "%d", (int)lroundf(m->fps));
         const bool v_chg = ui_label_set_text_if_changed(s_ui.hero_val, buf);
@@ -429,10 +460,10 @@ void face_braun_update(const telemetry_snapshot_t *snap)
         lv_obj_update_layout(s_ui.cpu_val);
         lv_obj_align_to(s_ui.cpu_deg, s_ui.cpu_val, LV_ALIGN_OUT_RIGHT_TOP, 6, 8);
     }
-    ui_set_text_color_if_changed(s_ui.cpu_val, ui_temp_color(m->cpu_temp));
+    ui_set_text_color_if_changed(s_ui.cpu_val, ui_temp_color_thresh(m->cpu_temp, snap->cpu_alert_c));
 
     snprintf(buf, sizeof(buf), "LOAD  %d%%\nTCTL  %s",
-             (int)lroundf(m->cpu_usage), (m->cpu_temp >= 82.0f) ? "HOT" : "OK");
+             (int)lroundf(m->cpu_usage), (m->cpu_temp >= (float)snap->cpu_alert_c) ? "HOT" : "OK");
     ui_label_set_text_if_changed(s_ui.cpu_side, buf);
     update_ruler(s_ui.cpu_ruler, &s_ui.cpu_rs, (m->cpu_temp - 20.0f) / 80.0f);
 
@@ -445,10 +476,10 @@ void face_braun_update(const telemetry_snapshot_t *snap)
         lv_obj_update_layout(s_ui.gpu_val);
         lv_obj_align_to(s_ui.gpu_deg, s_ui.gpu_val, LV_ALIGN_OUT_RIGHT_TOP, 6, 8);
     }
-    ui_set_text_color_if_changed(s_ui.gpu_val, ui_temp_color(m->gpu_temp));
+    ui_set_text_color_if_changed(s_ui.gpu_val, ui_temp_color_thresh(m->gpu_temp, snap->gpu_alert_c));
 
     snprintf(buf, sizeof(buf), "LOAD  %d%%\nEDGE  %s",
-             (int)lroundf(m->gpu_usage), (m->gpu_temp >= 82.0f) ? "HOT" : "OK");
+             (int)lroundf(m->gpu_usage), (m->gpu_temp >= (float)snap->gpu_alert_c) ? "HOT" : "OK");
     ui_label_set_text_if_changed(s_ui.gpu_side, buf);
     update_ruler(s_ui.gpu_ruler, &s_ui.gpu_rs, (m->gpu_temp - 20.0f) / 80.0f);
 

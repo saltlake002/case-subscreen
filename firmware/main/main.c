@@ -54,6 +54,7 @@ void app_main(void)
         .on_reply = usb_link_send,
         .on_page_req = ui_manager_request_page,
         .on_brightness_req = ui_manager_request_brightness,
+        .on_theme_req = ui_manager_notify_theme_changed,
     };
     protocol_init(&proto_cbs);
 

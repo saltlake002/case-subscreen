@@ -8,7 +8,11 @@
 extern "C" {
 #endif
 
-#define TELEMETRY_HISTORY_LEN 60
+#define TELEMETRY_HISTORY_LEN   60
+#define TELEMETRY_SHORT_NAME_MAX 24
+#define TELEMETRY_FULL_NAME_MAX  36
+#define TELEMETRY_DEFAULT_ACCENT 0xE52521U
+#define TELEMETRY_DEFAULT_ALERT  82U
 
 typedef enum {
     TELEMETRY_MODE_DEMO = 0,     // 离线演示模式（未连电脑或手动开启）
@@ -49,6 +53,16 @@ typedef struct {
     int16_t hist_cpu_temp[TELEMETRY_HISTORY_LEN];
     int16_t hist_gpu_temp[TELEMETRY_HISTORY_LEN];
     uint32_t hist_version; // 每次历史推进自增，UI 仅在变化时更新曲线，避免无效重绘
+
+    // 主题信号色、温控预警阈值与硬件铭牌（由上位机 $C / $N 实时同步，支持 NVS 持久化）
+    uint32_t accent_rgb;
+    uint8_t cpu_alert_c;
+    uint8_t gpu_alert_c;
+    char cpu_short[TELEMETRY_SHORT_NAME_MAX];
+    char cpu_full[TELEMETRY_FULL_NAME_MAX];
+    char gpu_short[TELEMETRY_SHORT_NAME_MAX];
+    char gpu_full[TELEMETRY_FULL_NAME_MAX];
+    uint32_t config_version;
 } telemetry_snapshot_t;
 
 #ifdef __cplusplus

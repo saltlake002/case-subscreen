@@ -25,6 +25,9 @@
 #define UI_WATCHFACE_COUNT 4
 #define NVS_NAMESPACE      "subscreen"
 #define NVS_KEY_FACE       "face_idx"
+#define NVS_KEY_ACCENT     "accent"
+#define NVS_KEY_CPU_ALERT  "cpu_alrt"
+#define NVS_KEY_GPU_ALERT  "gpu_alrt"
 #define FACE_SAVE_DEBOUNCE 1500000LL
 
 static const char *TAG = "ui_manager";
@@ -50,13 +53,62 @@ static uint8_t s_cur_page = 0;
 static uint8_t s_active_face = 0;
 static bool s_face_dirty = false;
 static int64_t s_face_dirty_us = 0;
+static bool s_theme_dirty = false;
+static int64_t s_theme_dirty_us = 0;
+static lv_color_t s_accent_col = {0};
 
 // 跨线程原子请求（通信回调写原子值，LVGL 定时器 atomic_exchange 消费，彻底消除竞态）
 static atomic_int s_req_page = -1;
 static atomic_int s_req_bl = -1;
+static atomic_bool s_req_theme_save = false;
 static int64_t s_last_tick_us = 0;
 static int64_t s_last_nvs_flush_us = 0;
 static uint32_t s_last_bg_sync_ver = UINT32_MAX;
+static uint32_t s_last_config_ver = UINT32_MAX;
+
+static void load_saved_theme(void)
+{
+    nvs_handle_t h = 0;
+    uint32_t accent = TELEMETRY_DEFAULT_ACCENT;
+    uint8_t ca = TELEMETRY_DEFAULT_ALERT;
+    uint8_t ga = TELEMETRY_DEFAULT_ALERT;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        uint32_t saved_acc = 0;
+        if (nvs_get_u32(h, NVS_KEY_ACCENT, &saved_acc) == ESP_OK) {
+            accent = saved_acc & 0x00FFFFFFU;
+        }
+        uint8_t saved_ca = 0;
+        if (nvs_get_u8(h, NVS_KEY_CPU_ALERT, &saved_ca) == ESP_OK && saved_ca >= 60 && saved_ca <= 100) {
+            ca = saved_ca;
+        }
+        uint8_t saved_ga = 0;
+        if (nvs_get_u8(h, NVS_KEY_GPU_ALERT, &saved_ga) == ESP_OK && saved_ga >= 60 && saved_ga <= 100) {
+            ga = saved_ga;
+        }
+        nvs_close(h);
+    }
+    telemetry_store_set_theme(accent, ca, ga);
+    s_accent_col = ui_accent_color(accent);
+}
+
+static void flush_theme_if_dirty(int64_t now_us, const telemetry_snapshot_t *snap)
+{
+    if (!s_theme_dirty || (now_us - s_theme_dirty_us < FACE_SAVE_DEBOUNCE)) {
+        return;
+    }
+    s_theme_dirty = false;
+    nvs_handle_t h = 0;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u32(h, NVS_KEY_ACCENT, snap->accent_rgb & 0x00FFFFFFU);
+        nvs_set_u8(h, NVS_KEY_CPU_ALERT, snap->cpu_alert_c);
+        nvs_set_u8(h, NVS_KEY_GPU_ALERT, snap->gpu_alert_c);
+        nvs_commit(h);
+        nvs_close(h);
+        ESP_LOGI(TAG, "主题色 #%06lX 与温控阈值(%u/%u°C)已保存到 NVS",
+                 (unsigned long)(snap->accent_rgb & 0x00FFFFFFU),
+                 snap->cpu_alert_c, snap->gpu_alert_c);
+    }
+}
 
 static uint8_t load_saved_face_idx(void)
 {
@@ -94,7 +146,7 @@ static void update_nav_indicators(uint8_t idx, bool mark_dirty)
     for (uint8_t i = 0; i < UI_PAGE_COUNT; i++) {
         const bool active = (i == idx);
         lv_obj_set_style_text_color(s_tab_lbls[i], active ? UI_COLOR_WHITE : UI_COLOR_MUTED, 0);
-        lv_obj_set_style_bg_color(s_tab_bars[i], active ? UI_COLOR_RED : UI_COLOR_BG, 0);
+        lv_obj_set_style_bg_color(s_tab_bars[i], active ? s_accent_col : UI_COLOR_BG, 0);
     }
 
     if (idx < UI_WATCHFACE_COUNT) {
@@ -158,15 +210,29 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
         brightness_ctrl_set((uint8_t)rb);
         page_control_sync_brightness((uint8_t)rb);
     }
+    if (atomic_exchange(&s_req_theme_save, false)) {
+        s_theme_dirty = true;
+        s_theme_dirty_us = now;
+    }
 
     // 推进本地平滑插值（30Hz）
     telemetry_store_tick(dt);
     telemetry_snapshot_t snap = {0};
     telemetry_store_get_snapshot(&snap);
 
-    // 顶部徕卡极简状态灯：LIVE 为徕卡信号红圆点，DEMO 为素白，WAIT 为暗灰
+    const bool cfg_changed = (snap.config_version != s_last_config_ver);
+    if (cfg_changed) {
+        s_last_config_ver = snap.config_version;
+        s_accent_col = ui_accent_color(snap.accent_rgb);
+        for (uint8_t i = 0; i < UI_PAGE_COUNT; i++) {
+            ui_set_bg_color_if_changed(s_tab_bars[i], (i == s_cur_page) ? s_accent_col : UI_COLOR_BG);
+        }
+        page_control_sync_theme(snap.accent_rgb);
+    }
+
+    // 顶部极简状态灯：LIVE 为主题信号色圆点，DEMO 为素白，WAIT 为暗灰
     if (snap.mode == TELEMETRY_MODE_LIVE) {
-        ui_set_bg_color_if_changed(s_status_dot, UI_COLOR_RED);
+        ui_set_bg_color_if_changed(s_status_dot, s_accent_col);
         ui_label_set_text_if_changed(s_status_lbl, "LIVE");
         ui_set_text_color_if_changed(s_status_lbl, UI_COLOR_WHITE);
     } else if (snap.mode == TELEMETRY_MODE_DEMO) {
@@ -183,15 +249,15 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
     snprintf(bl_buf, sizeof(bl_buf), "BL %u%%", brightness_ctrl_get());
     ui_label_set_text_if_changed(s_bl_lbl, bl_buf);
 
-    // 当前可见页 30Hz 丝滑刷新；其余离屏表盘随 1Hz 历史步进后台同步，滑动切页零闪现占位值
-    const bool sync_bg = (snap.hist_version != s_last_bg_sync_ver);
+    // 当前可见页 30Hz 丝滑刷新；其余离屏表盘随 1Hz 历史步进或配置变更后台同步，滑动切页零闪现占位值
+    const bool sync_bg = cfg_changed || (snap.hist_version != s_last_bg_sync_ver);
     if (sync_bg) {
         s_last_bg_sync_ver = snap.hist_version;
         face_swiss_update(&snap);
         face_braun_update(&snap);
         face_matrix_update(&snap);
         face_avionics_update(&snap);
-        if (s_cur_page == 4) {
+        if (s_cur_page == 4 || cfg_changed) {
             page_control_update(&snap);
         }
     } else {
@@ -204,11 +270,12 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
         }
     }
 
-    // 每秒检查一次延迟落盘（亮度 + 当前表盘）
+    // 每秒检查一次延迟落盘（亮度 + 当前表盘 + 主题色/预警阈值）
     if (now - s_last_nvs_flush_us >= 1000000LL) {
         s_last_nvs_flush_us = now;
         brightness_ctrl_flush_if_dirty();
         flush_face_if_dirty(now);
+        flush_theme_if_dirty(now, &snap);
     }
 }
 
@@ -218,6 +285,7 @@ esp_err_t ui_manager_init(lv_display_t *disp)
     ESP_RETURN_ON_FALSE(lvgl_port_lock(0), ESP_FAIL, TAG, "获取 LVGL 锁失败");
 
     const uint8_t init_face = load_saved_face_idx();
+    load_saved_theme();
     s_active_face = init_face;
 
     lv_obj_t *scr = lv_display_get_screen_active(disp);
@@ -317,12 +385,14 @@ esp_err_t ui_manager_init(lv_display_t *disp)
     // 首次用真实快照预填充全部 5 页，避免切页瞬间闪现占位字或空曲线
     telemetry_snapshot_t init_snap = {0};
     telemetry_store_get_snapshot(&init_snap);
+    page_control_sync_theme(init_snap.accent_rgb);
     face_swiss_update(&init_snap);
     face_braun_update(&init_snap);
     face_matrix_update(&init_snap);
     face_avionics_update(&init_snap);
     page_control_update(&init_snap);
     s_last_bg_sync_ver = init_snap.hist_version;
+    s_last_config_ver = init_snap.config_version;
 
     // 恢复上次保存的表盘
     jump_to_page(init_face, LV_ANIM_OFF, false);
@@ -347,4 +417,9 @@ void ui_manager_request_brightness(uint8_t percent)
     if (percent <= 100) {
         atomic_store(&s_req_bl, (int)percent);
     }
+}
+
+void ui_manager_notify_theme_changed(void)
+{
+    atomic_store(&s_req_theme_save, true);
 }

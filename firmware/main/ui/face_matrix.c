@@ -16,17 +16,20 @@ typedef struct {
     char text[16];
     int32_t pitch;
     int32_t diam;
-    int32_t accent_from; // 从第几个字符起染徕卡红（-1 表示全白，0 表示全红）
+    int32_t accent_from; // 从第几个字符起染强调色（-1 表示全白，0 表示全强调/告警）
+    lv_color_t accent;
 } dot_text_state_t;
 
 typedef struct {
     int32_t lit_cols; // 0..38
-    int32_t red_from; // >= 此列染徕卡红
+    int32_t red_from; // >= 此列染强调色
+    lv_color_t accent;
 } dot_bar_state_t;
 
 typedef struct {
     int16_t cols[32]; // 0..100
     int16_t red_above;
+    lv_color_t accent;
 } dot_hist_state_t;
 
 typedef struct {
@@ -39,6 +42,7 @@ typedef struct {
     dot_bar_state_t hero_bar;
 
     // CPU
+    lv_obj_t *cpu_cap_l;
     lv_obj_t *cpu_cap_r;
     lv_obj_t *cpu_txt_obj;
     dot_text_state_t cpu_txt;
@@ -47,6 +51,7 @@ typedef struct {
     dot_hist_state_t cpu_hist;
 
     // GPU
+    lv_obj_t *gpu_cap_l;
     lv_obj_t *gpu_cap_r;
     lv_obj_t *gpu_txt_obj;
     dot_text_state_t gpu_txt;
@@ -68,6 +73,7 @@ typedef struct {
     lv_obj_t *total_pwr_lbl;
 
     uint32_t last_hist_ver;
+    uint32_t last_cfg_ver;
 } matrix_ui_t;
 
 static matrix_ui_t s_ui = {0};
@@ -148,7 +154,7 @@ static void on_dot_text_draw(lv_event_t *e)
             const uint8_t row = g[r];
             for (int c = 0; c < cols; c++) {
                 const bool on = (cols == 5) && ((row & (1U << (4 - c))) != 0);
-                rd.bg_color = on ? (is_red ? UI_COLOR_RED : UI_COLOR_WHITE) : UI_COLOR_DOT_OFF;
+                rd.bg_color = on ? (is_red ? st->accent : UI_COLOR_WHITE) : UI_COLOR_DOT_OFF;
                 lv_area_t a = {
                     ox + c * pitch,
                     y0 + r * pitch,
@@ -185,7 +191,7 @@ static void on_dot_bar_draw(lv_event_t *e)
 
     for (int x = 0; x < cols; x++) {
         const bool on = (x < st->lit_cols);
-        rd.bg_color = on ? ((x >= st->red_from) ? UI_COLOR_RED : UI_COLOR_WHITE) : UI_COLOR_DOT_OFF;
+        rd.bg_color = on ? ((x >= st->red_from) ? st->accent : UI_COLOR_WHITE) : UI_COLOR_DOT_OFF;
         for (int y = 0; y < rows; y++) {
             lv_area_t a = {
                 x0 + x * pitch,
@@ -233,7 +239,7 @@ static void on_dot_hist_draw(lv_event_t *e)
             if (!on) {
                 rd.bg_color = lv_color_hex(0x111111);
             } else if (from_bot == h_rows - 1) {
-                rd.bg_color = (v >= st->red_above) ? UI_COLOR_RED : UI_COLOR_WHITE;
+                rd.bg_color = (v >= st->red_above) ? st->accent : UI_COLOR_WHITE;
             } else {
                 rd.bg_color = UI_COLOR_MUTED;
             }
@@ -264,9 +270,12 @@ static lv_obj_t *create_draw_box(lv_obj_t *parent, int32_t x, int32_t y, int32_t
     return obj;
 }
 
-static void set_dot_text(lv_obj_t *obj, dot_text_state_t *st, const char *txt, int32_t accent_from)
+static void set_dot_text(lv_obj_t *obj, dot_text_state_t *st, const char *txt,
+                         int32_t accent_from, lv_color_t accent)
 {
-    if (strncmp(st->text, txt, sizeof(st->text) - 1) != 0 || st->accent_from != accent_from) {
+    if (strncmp(st->text, txt, sizeof(st->text) - 1) != 0 ||
+        st->accent_from != accent_from ||
+        !lv_color_eq(st->accent, accent)) {
         size_t n = strlen(txt);
         if (n >= sizeof(st->text)) {
             n = sizeof(st->text) - 1;
@@ -274,6 +283,7 @@ static void set_dot_text(lv_obj_t *obj, dot_text_state_t *st, const char *txt, i
         memcpy(st->text, txt, n);
         st->text[n] = '\0';
         st->accent_from = accent_from;
+        st->accent = accent;
         lv_obj_invalidate(obj);
     }
 }
@@ -297,7 +307,7 @@ void face_matrix_create(lv_obj_t *parent)
     lv_obj_clear_flag(parent, LV_OBJ_FLAG_SCROLLABLE);
 
     // ======================== HERO (y: 30 .. 288) ========================
-    s_ui.hero_cap_l = ui_create_label(parent, "FPS // RTSS", &lv_font_montserrat_14, UI_COLOR_MUTED, 3);
+    s_ui.hero_cap_l = ui_create_label(parent, "FPS // ETW", &lv_font_montserrat_14, UI_COLOR_MUTED, 3);
     lv_obj_set_pos(s_ui.hero_cap_l, MTX_MX, 32);
     s_ui.hero_cap_r = ui_create_label(parent, "1% LOW  118", &lv_font_montserrat_14, UI_COLOR_RED, 2);
     lv_obj_align(s_ui.hero_cap_r, LV_ALIGN_TOP_RIGHT, -MTX_MX, 32);
@@ -305,26 +315,29 @@ void face_matrix_create(lv_obj_t *parent)
     s_ui.hero_txt.pitch = 9;
     s_ui.hero_txt.diam = 6;
     s_ui.hero_txt.accent_from = 4;
+    s_ui.hero_txt.accent = UI_COLOR_RED;
     snprintf(s_ui.hero_txt.text, sizeof(s_ui.hero_txt.text), "148 FPS");
     s_ui.hero_txt_obj = create_draw_box(parent, MTX_MX, 76, MTX_INNER_W, 74,
                                         on_dot_text_draw, &s_ui.hero_txt);
 
     s_ui.hero_bar.lit_cols = 24;
     s_ui.hero_bar.red_from = 32;
+    s_ui.hero_bar.accent = UI_COLOR_RED;
     s_ui.hero_bar_obj = create_draw_box(parent, MTX_MX, 182, MTX_INNER_W, 34,
                                         on_dot_bar_draw, &s_ui.hero_bar);
 
     ui_create_hairline(parent, MTX_MX, 256, MTX_INNER_W, UI_COLOR_RULE);
 
     // ======================== CPU MATRIX (y: 288 .. 826) ========================
-    lv_obj_t *c_l = ui_create_label(parent, "CPU // 9850X3D", &lv_font_montserrat_14, UI_COLOR_MUTED, 3);
-    lv_obj_set_pos(c_l, MTX_MX, 290);
+    s_ui.cpu_cap_l = ui_create_label(parent, "CPU // 9850X3D", &lv_font_montserrat_14, UI_COLOR_MUTED, 3);
+    lv_obj_set_pos(s_ui.cpu_cap_l, MTX_MX, 290);
     s_ui.cpu_cap_r = ui_create_label(parent, "5.18 GHZ  64W", &lv_font_montserrat_14, UI_COLOR_SILVER, 2);
     lv_obj_align(s_ui.cpu_cap_r, LV_ALIGN_TOP_RIGHT, -MTX_MX, 290);
 
     s_ui.cpu_txt.pitch = 8;
     s_ui.cpu_txt.diam = 6;
     s_ui.cpu_txt.accent_from = 2;
+    s_ui.cpu_txt.accent = UI_COLOR_RED;
     snprintf(s_ui.cpu_txt.text, sizeof(s_ui.cpu_txt.text), "58dC");
     s_ui.cpu_txt_obj = create_draw_box(parent, MTX_MX, 336, 248, 68,
                                        on_dot_text_draw, &s_ui.cpu_txt);
@@ -335,6 +348,7 @@ void face_matrix_create(lv_obj_t *parent)
     lv_obj_align(s_ui.cpu_stats, LV_ALIGN_TOP_RIGHT, -MTX_MX, 342);
 
     s_ui.cpu_hist.red_above = 72;
+    s_ui.cpu_hist.accent = UI_COLOR_RED;
     s_ui.cpu_hist_obj = create_draw_box(parent, MTX_MX, 444, MTX_INNER_W, 206,
                                         on_dot_hist_draw, &s_ui.cpu_hist);
 
@@ -344,14 +358,15 @@ void face_matrix_create(lv_obj_t *parent)
     ui_create_hairline(parent, MTX_MX, 720, MTX_INNER_W, UI_COLOR_RULE);
 
     // ======================== GPU MATRIX (y: 752 .. 1290) ========================
-    lv_obj_t *g_l = ui_create_label(parent, "GPU // RX 7800 XT", &lv_font_montserrat_14, UI_COLOR_MUTED, 3);
-    lv_obj_set_pos(g_l, MTX_MX, 754);
+    s_ui.gpu_cap_l = ui_create_label(parent, "GPU // RX 7800 XT", &lv_font_montserrat_14, UI_COLOR_MUTED, 3);
+    lv_obj_set_pos(s_ui.gpu_cap_l, MTX_MX, 754);
     s_ui.gpu_cap_r = ui_create_label(parent, "2610 MHZ  215W", &lv_font_montserrat_14, UI_COLOR_SILVER, 2);
     lv_obj_align(s_ui.gpu_cap_r, LV_ALIGN_TOP_RIGHT, -MTX_MX, 754);
 
     s_ui.gpu_txt.pitch = 8;
     s_ui.gpu_txt.diam = 6;
     s_ui.gpu_txt.accent_from = 2;
+    s_ui.gpu_txt.accent = UI_COLOR_RED;
     snprintf(s_ui.gpu_txt.text, sizeof(s_ui.gpu_txt.text), "66dC");
     s_ui.gpu_txt_obj = create_draw_box(parent, MTX_MX, 800, 248, 68,
                                        on_dot_text_draw, &s_ui.gpu_txt);
@@ -362,6 +377,7 @@ void face_matrix_create(lv_obj_t *parent)
     lv_obj_align(s_ui.gpu_stats, LV_ALIGN_TOP_RIGHT, -MTX_MX, 806);
 
     s_ui.gpu_hist.red_above = 80;
+    s_ui.gpu_hist.accent = UI_COLOR_RED;
     s_ui.gpu_hist_obj = create_draw_box(parent, MTX_MX, 908, MTX_INNER_W, 206,
                                         on_dot_hist_draw, &s_ui.gpu_hist);
 
@@ -378,6 +394,7 @@ void face_matrix_create(lv_obj_t *parent)
 
     s_ui.ram_bar.lit_cols = 19;
     s_ui.ram_bar.red_from = 32;
+    s_ui.ram_bar.accent = UI_COLOR_RED;
     s_ui.ram_bar_obj = create_draw_box(parent, MTX_MX, 1268, MTX_INNER_W, 34,
                                        on_dot_bar_draw, &s_ui.ram_bar);
 
@@ -388,6 +405,7 @@ void face_matrix_create(lv_obj_t *parent)
 
     s_ui.vram_bar.lit_cols = 25;
     s_ui.vram_bar.red_from = 30;
+    s_ui.vram_bar.accent = UI_COLOR_RED;
     s_ui.vram_bar_obj = create_draw_box(parent, MTX_MX, 1410, MTX_INNER_W, 34,
                                         on_dot_bar_draw, &s_ui.vram_bar);
 
@@ -402,29 +420,50 @@ void face_matrix_create(lv_obj_t *parent)
     lv_obj_align(s_ui.total_pwr_lbl, LV_ALIGN_TOP_RIGHT, -MTX_MX, 1576);
 
     s_ui.last_hist_ver = UINT32_MAX;
+    s_ui.last_cfg_ver = UINT32_MAX;
 }
 
 void face_matrix_update(const telemetry_snapshot_t *snap)
 {
     const telemetry_metrics_t *m = &snap->smooth;
+    const lv_color_t accent = ui_accent_color(snap->accent_rgb);
     char buf[48];
+
+    if (snap->config_version != s_ui.last_cfg_ver) {
+        s_ui.last_cfg_ver = snap->config_version;
+        snprintf(buf, sizeof(buf), "CPU // %s", snap->cpu_short);
+        ui_label_set_text_if_changed(s_ui.cpu_cap_l, buf);
+        snprintf(buf, sizeof(buf), "GPU // %s", snap->gpu_short);
+        ui_label_set_text_if_changed(s_ui.gpu_cap_l, buf);
+
+        s_ui.hero_bar.accent = accent;
+        s_ui.cpu_hist.accent = accent;
+        s_ui.gpu_hist.accent = accent;
+        s_ui.ram_bar.accent = accent;
+        s_ui.vram_bar.accent = accent;
+        lv_obj_invalidate(s_ui.hero_bar_obj);
+        lv_obj_invalidate(s_ui.cpu_hist_obj);
+        lv_obj_invalidate(s_ui.gpu_hist_obj);
+        lv_obj_invalidate(s_ui.ram_bar_obj);
+        lv_obj_invalidate(s_ui.vram_bar_obj);
+    }
 
     // 1. Hero dot text & bar
     if (m->fps > 1.0f) {
         const int fps_i = (int)lroundf(m->fps);
-        ui_label_set_text_if_changed(s_ui.hero_cap_l, "FPS // RTSS");
+        ui_label_set_text_if_changed(s_ui.hero_cap_l, "FPS // ETW");
         if (m->fps_1p_low > 1.0f) {
             snprintf(buf, sizeof(buf), "1%% LOW  %d", (int)lroundf(m->fps_1p_low));
         } else {
             snprintf(buf, sizeof(buf), "1%% LOW  --");
         }
         ui_label_set_text_if_changed(s_ui.hero_cap_r, buf);
-        ui_set_text_color_if_changed(s_ui.hero_cap_r, UI_COLOR_RED);
+        ui_set_text_color_if_changed(s_ui.hero_cap_r, accent);
 
         snprintf(buf, sizeof(buf), "%d FPS", fps_i);
         const char *sp = strchr(buf, ' ');
         const int32_t acc = (sp != NULL) ? (int32_t)(sp - buf + 1) : -1;
-        set_dot_text(s_ui.hero_txt_obj, &s_ui.hero_txt, buf, acc);
+        set_dot_text(s_ui.hero_txt_obj, &s_ui.hero_txt, buf, acc, accent);
         set_dot_bar(s_ui.hero_bar_obj, &s_ui.hero_bar, m->fps / 240.0f);
     } else {
         const float tw = m->cpu_power_w + m->gpu_power_w;
@@ -437,7 +476,7 @@ void face_matrix_update(const telemetry_snapshot_t *snap)
         snprintf(buf, sizeof(buf), "%d W", (int)lroundf(tw));
         const char *sp = strchr(buf, ' ');
         const int32_t acc = (sp != NULL) ? (int32_t)(sp - buf + 1) : -1;
-        set_dot_text(s_ui.hero_txt_obj, &s_ui.hero_txt, buf, acc);
+        set_dot_text(s_ui.hero_txt_obj, &s_ui.hero_txt, buf, acc, accent);
         set_dot_bar(s_ui.hero_bar_obj, &s_ui.hero_bar, tw / 400.0f);
     }
 
@@ -446,13 +485,14 @@ void face_matrix_update(const telemetry_snapshot_t *snap)
     ui_label_set_text_if_changed(s_ui.cpu_cap_r, buf);
 
     const int ct = (int)lroundf(m->cpu_temp);
+    const bool cpu_hot = (m->cpu_temp >= (float)snap->cpu_alert_c);
     snprintf(buf, sizeof(buf), "%ddC", ct);
     const char *cd = strchr(buf, 'd');
-    const int32_t cpu_acc = (ct >= 82) ? 0 : ((cd != NULL) ? (int32_t)(cd - buf) : -1);
-    set_dot_text(s_ui.cpu_txt_obj, &s_ui.cpu_txt, buf, cpu_acc);
+    const int32_t cpu_acc = cpu_hot ? 0 : ((cd != NULL) ? (int32_t)(cd - buf) : -1);
+    set_dot_text(s_ui.cpu_txt_obj, &s_ui.cpu_txt, buf, cpu_acc, cpu_hot ? UI_COLOR_RED : accent);
 
     snprintf(buf, sizeof(buf), "LOAD  %d%%\nTCTL  %s",
-             (int)lroundf(m->cpu_usage), (ct >= 82) ? "HOT" : "OK");
+             (int)lroundf(m->cpu_usage), cpu_hot ? "HOT" : "OK");
     ui_label_set_text_if_changed(s_ui.cpu_stats, buf);
 
     // 3. GPU
@@ -460,10 +500,11 @@ void face_matrix_update(const telemetry_snapshot_t *snap)
     ui_label_set_text_if_changed(s_ui.gpu_cap_r, buf);
 
     const int gt = (int)lroundf(m->gpu_temp);
+    const bool gpu_hot = (m->gpu_temp >= (float)snap->gpu_alert_c);
     snprintf(buf, sizeof(buf), "%ddC", gt);
     const char *gd = strchr(buf, 'd');
-    const int32_t gpu_acc = (gt >= 82) ? 0 : ((gd != NULL) ? (int32_t)(gd - buf) : -1);
-    set_dot_text(s_ui.gpu_txt_obj, &s_ui.gpu_txt, buf, gpu_acc);
+    const int32_t gpu_acc = gpu_hot ? 0 : ((gd != NULL) ? (int32_t)(gd - buf) : -1);
+    set_dot_text(s_ui.gpu_txt_obj, &s_ui.gpu_txt, buf, gpu_acc, gpu_hot ? UI_COLOR_RED : accent);
 
     snprintf(buf, sizeof(buf), "LOAD  %d%%\nVRAM  %.1fG",
              (int)lroundf(m->gpu_usage), m->vram_used_gb);

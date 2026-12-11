@@ -13,6 +13,7 @@
 #define CTL_INNER_W (UI_SCREEN_W - CTL_MX * 2) // 376px
 
 typedef struct {
+    lv_obj_t *sec_idx_lbls[4];
     lv_obj_t *bl_val_lbl;
     lv_obj_t *bl_pct_lbl;
     lv_obj_t *bl_slider;
@@ -25,6 +26,9 @@ typedef struct {
     lv_obj_t *link_status_lbl;
     lv_obj_t *link_rx_lbl;
     lv_obj_t *link_lat_lbl;
+    uint8_t last_bl_pct;
+    uint8_t last_face_idx;
+    lv_color_t accent_col;
     page_control_select_face_cb_t on_select_face;
 } control_ui_t;
 
@@ -33,6 +37,7 @@ static const uint8_t s_presets[4] = { 15, 45, 75, 100 };
 
 static void update_bl_visuals(uint8_t pct)
 {
+    s_ui.last_bl_pct = pct;
     char buf[16];
     snprintf(buf, sizeof(buf), "%u", pct);
     if (ui_label_set_text_if_changed(s_ui.bl_val_lbl, buf)) {
@@ -43,7 +48,7 @@ static void update_bl_visuals(uint8_t pct)
     for (int i = 0; i < 4; i++) {
         if (s_ui.preset_btns[i] == NULL) continue;
         const bool match = (pct == s_presets[i]);
-        lv_obj_set_style_border_color(s_ui.preset_btns[i], match ? UI_COLOR_RED : UI_COLOR_RULE, 0);
+        lv_obj_set_style_border_color(s_ui.preset_btns[i], match ? s_ui.accent_col : UI_COLOR_RULE, 0);
         lv_obj_set_style_border_width(s_ui.preset_btns[i], match ? 2 : 1, 0);
         lv_obj_set_style_text_color(s_ui.preset_lbls[i], match ? UI_COLOR_WHITE : UI_COLOR_SILVER, 0);
     }
@@ -92,6 +97,7 @@ static void create_spec_row(lv_obj_t *parent, int32_t y, const char *k, const ch
 void page_control_create(lv_obj_t *parent, page_control_select_face_cb_t on_select_face)
 {
     s_ui.on_select_face = on_select_face;
+    s_ui.accent_col = UI_COLOR_RED;
 
     lv_obj_set_style_bg_color(parent, UI_COLOR_BG, 0);
     lv_obj_set_style_bg_opa(parent, LV_OPA_COVER, 0);
@@ -101,8 +107,8 @@ void page_control_create(lv_obj_t *parent, page_control_select_face_cb_t on_sele
     const uint8_t init_bl = brightness_ctrl_get();
 
     // ======================== 01 BRIGHTNESS (y: 30 .. 440) ========================
-    lv_obj_t *b_idx = ui_create_label(parent, "01", &lv_font_montserrat_14, UI_COLOR_RED, 3);
-    lv_obj_set_pos(b_idx, CTL_MX, 32);
+    s_ui.sec_idx_lbls[0] = ui_create_label(parent, "01", &lv_font_montserrat_14, s_ui.accent_col, 3);
+    lv_obj_set_pos(s_ui.sec_idx_lbls[0], CTL_MX, 32);
     lv_obj_t *b_tit = ui_create_label(parent, "BRIGHTNESS", &lv_font_montserrat_16, UI_COLOR_WHITE, 4);
     lv_obj_set_pos(b_tit, CTL_MX + 34, 30);
     lv_obj_t *b_pwm = ui_create_label(parent, "25KHZ PWM", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
@@ -168,8 +174,8 @@ void page_control_create(lv_obj_t *parent, page_control_select_face_cb_t on_sele
     ui_create_hairline(parent, CTL_MX, 412, CTL_INNER_W, UI_COLOR_RULE);
 
     // ======================== 02 WATCHFACE (y: 446 .. 830) ========================
-    lv_obj_t *f_idx = ui_create_label(parent, "02", &lv_font_montserrat_14, UI_COLOR_RED, 3);
-    lv_obj_set_pos(f_idx, CTL_MX, 448);
+    s_ui.sec_idx_lbls[1] = ui_create_label(parent, "02", &lv_font_montserrat_14, s_ui.accent_col, 3);
+    lv_obj_set_pos(s_ui.sec_idx_lbls[1], CTL_MX, 448);
     lv_obj_t *f_tit = ui_create_label(parent, "WATCHFACE", &lv_font_montserrat_16, UI_COLOR_WHITE, 4);
     lv_obj_set_pos(f_tit, CTL_MX + 34, 446);
     lv_obj_t *f_nvs = ui_create_label(parent, "AUTO NVS", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
@@ -215,8 +221,8 @@ void page_control_create(lv_obj_t *parent, page_control_select_face_cb_t on_sele
     ui_create_hairline(parent, CTL_MX, 774, CTL_INNER_W, UI_COLOR_RULE);
 
     // ======================== 03 TELEMETRY LINK (y: 808 .. 1180) ========================
-    lv_obj_t *l_idx = ui_create_label(parent, "03", &lv_font_montserrat_14, UI_COLOR_RED, 3);
-    lv_obj_set_pos(l_idx, CTL_MX, 810);
+    s_ui.sec_idx_lbls[2] = ui_create_label(parent, "03", &lv_font_montserrat_14, s_ui.accent_col, 3);
+    lv_obj_set_pos(s_ui.sec_idx_lbls[2], CTL_MX, 810);
     lv_obj_t *l_tit = ui_create_label(parent, "TELEMETRY LINK", &lv_font_montserrat_16, UI_COLOR_WHITE, 4);
     lv_obj_set_pos(l_tit, CTL_MX + 34, 808);
 
@@ -254,8 +260,8 @@ void page_control_create(lv_obj_t *parent, page_control_select_face_cb_t on_sele
     ui_create_hairline(parent, CTL_MX, 1114, CTL_INNER_W, UI_COLOR_RULE);
 
     // ======================== 04 SPECIFICATION PLATE (y: 1148 .. 1700) ========================
-    lv_obj_t *s_idx = ui_create_label(parent, "04", &lv_font_montserrat_14, UI_COLOR_RED, 3);
-    lv_obj_set_pos(s_idx, CTL_MX, 1150);
+    s_ui.sec_idx_lbls[3] = ui_create_label(parent, "04", &lv_font_montserrat_14, s_ui.accent_col, 3);
+    lv_obj_set_pos(s_ui.sec_idx_lbls[3], CTL_MX, 1150);
     lv_obj_t *s_tit = ui_create_label(parent, "SPECIFICATION", &lv_font_montserrat_16, UI_COLOR_WHITE, 4);
     lv_obj_set_pos(s_tit, CTL_MX + 34, 1148);
 
@@ -281,14 +287,33 @@ void page_control_sync_brightness(uint8_t percent)
 
 void page_control_sync_active_face(uint8_t face_idx)
 {
+    s_ui.last_face_idx = face_idx;
     for (int i = 0; i < 4; i++) {
         if (s_ui.face_btns[i] == NULL) continue;
         const bool active = ((uint8_t)i == face_idx);
-        lv_obj_set_style_border_color(s_ui.face_btns[i], active ? UI_COLOR_RED : UI_COLOR_RULE, 0);
+        lv_obj_set_style_border_color(s_ui.face_btns[i], active ? s_ui.accent_col : UI_COLOR_RULE, 0);
         lv_obj_set_style_border_width(s_ui.face_btns[i], active ? 2 : 1, 0);
-        lv_obj_set_style_text_color(s_ui.face_idx_lbls[i], active ? UI_COLOR_RED : UI_COLOR_MUTED, 0);
+        lv_obj_set_style_text_color(s_ui.face_idx_lbls[i], active ? s_ui.accent_col : UI_COLOR_MUTED, 0);
         lv_obj_set_style_text_color(s_ui.face_name_lbls[i], active ? UI_COLOR_WHITE : UI_COLOR_SILVER, 0);
     }
+}
+
+void page_control_sync_theme(uint32_t accent_rgb)
+{
+    s_ui.accent_col = ui_accent_color(accent_rgb);
+    for (int i = 0; i < 4; i++) {
+        if (s_ui.sec_idx_lbls[i] != NULL) {
+            ui_set_text_color_if_changed(s_ui.sec_idx_lbls[i], s_ui.accent_col);
+        }
+    }
+    if (s_ui.bl_slider != NULL) {
+        lv_obj_set_style_bg_color(s_ui.bl_slider, s_ui.accent_col, LV_PART_KNOB);
+        update_bl_visuals(s_ui.last_bl_pct);
+    }
+    if (s_ui.demo_sw != NULL) {
+        lv_obj_set_style_bg_color(s_ui.demo_sw, s_ui.accent_col, LV_PART_INDICATOR | LV_STATE_CHECKED);
+    }
+    page_control_sync_active_face(s_ui.last_face_idx);
 }
 
 void page_control_update(const telemetry_snapshot_t *snap)
@@ -299,7 +324,7 @@ void page_control_update(const telemetry_snapshot_t *snap)
 
     if (snap->mode == TELEMETRY_MODE_LIVE) {
         ui_label_set_text_if_changed(s_ui.link_status_lbl, "LIVE / USB");
-        ui_set_text_color_if_changed(s_ui.link_status_lbl, UI_COLOR_RED);
+        ui_set_text_color_if_changed(s_ui.link_status_lbl, s_ui.accent_col);
     } else if (snap->mode == TELEMETRY_MODE_DEMO) {
         ui_label_set_text_if_changed(s_ui.link_status_lbl, "DEMO / LOCAL");
         ui_set_text_color_if_changed(s_ui.link_status_lbl, UI_COLOR_WHITE);

@@ -117,6 +117,7 @@ const CMD_QUIT: usize = 2099;
 pub enum ControlCmd {
     SetPage(u8),
     SetBrightness(u8),
+    SetTheme(u32, u8, u8),
     SetDemo(bool),
     RescanUsb,
     UsbDeviceChanged,

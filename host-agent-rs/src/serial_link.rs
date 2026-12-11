@@ -224,7 +224,9 @@ pub fn list_com_ports() -> Vec<(String, bool)> {
 use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::tray::SharedState;
-use crate::metrics::{encode_page_cmd, encode_brightness_cmd};
+use crate::metrics::{
+    encode_brightness_cmd, encode_nameplates_cmd, encode_page_cmd, encode_theme_cmd,
+};
 
 pub type LeaseRequest = mpsc::Sender<mpsc::Sender<()>>;
 
@@ -233,6 +235,7 @@ struct Outbox {
     frame: Option<(Arc<str>, Instant)>,
     page: Option<u8>,
     brightness: Option<u8>,
+    theme: Option<(u32, u8, u8)>,
     rescan: bool,
     hotplug: bool,
     lease: Option<LeaseRequest>,
@@ -248,7 +251,12 @@ pub struct Link {
 impl Link {
     pub fn start(port: Option<String>, state: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) -> Self {
         let prefs = crate::widget_state::WidgetPrefs::load();
-        let outbox = Arc::new(Mutex::new(Outbox {page:Some(prefs.page),brightness:Some(prefs.brightness),..Default::default()}));
+        let outbox = Arc::new(Mutex::new(Outbox {
+            page: Some(prefs.page),
+            brightness: Some(prefs.brightness),
+            theme: Some((prefs.accent_rgb, prefs.cpu_alert_c, prefs.gpu_alert_c)),
+            ..Default::default()
+        }));
         let (wake, rx) = mpsc::sync_channel(1);
         let shared = outbox.clone();
         let stopping = stop.clone();
@@ -263,6 +271,9 @@ impl Link {
     pub fn publish(&self, frame: Arc<str>, sampled_at: Instant) { self.update(|o| o.frame = Some((frame,sampled_at))); }
     pub fn set_page(&self, p: u8) { self.update(|o| o.page = Some(p)); }
     pub fn set_brightness(&self, b: u8) { self.update(|o| o.brightness = Some(b)); }
+    pub fn set_theme(&self, rgb: u32, cpu_alert_c: u8, gpu_alert_c: u8) {
+        self.update(|o| o.theme = Some((rgb & 0x00FF_FFFF, cpu_alert_c.clamp(60, 100), gpu_alert_c.clamp(60, 100))));
+    }
     pub fn rescan(&self, force: bool) { self.update(|o| { o.hotplug = true; o.rescan |= force; }); }
     pub fn lease(&self, req: LeaseRequest) { self.update(|o| { if o.lease.is_none() { o.lease = Some(req); } }); }
 }
@@ -289,12 +300,14 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
     let mut candidates = Vec::new().into_iter();
     let mut next_probe = Instant::now();
     let mut sent = (None, None);
+    let mut sent_theme: Option<(u32, u8, u8)> = None;
+    let mut sent_names: Option<(Arc<str>, Arc<str>, Arc<str>, Arc<str>)> = None;
     let mut latest = None;
     while !stop.load(Ordering::Acquire) {
-        let (page, brightness, lease, hotplug, reset) = {
+        let (page, brightness, theme, lease, hotplug, reset) = {
             let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(frame) = out.frame.take() { latest = Some(frame); }
-            (out.page, out.brightness, out.lease.take(), std::mem::take(&mut out.hotplug), std::mem::take(&mut out.rescan))
+            (out.page, out.brightness, out.theme, out.lease.take(), std::mem::take(&mut out.hotplug), std::mem::take(&mut out.rescan))
         };
         if reset || lease.is_some() {
             port = None;
@@ -322,13 +335,19 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                     if sp.handshake() {
                         state.lock().unwrap_or_else(|e| e.into_inner()).connected_port = Some(Arc::from(sp.port_name.as_str()));
                         port = Some(sp);
-                        sent = (None,None);
+                        sent = (None, None);
+                        sent_theme = None;
+                        sent_names = None;
                     }
                 }
                 continue;
             }
         }
         if let Some(sp) = &port {
+            let cur_names = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                (st.cpu_short.clone(), st.cpu_full.clone(), st.gpu_short.clone(), st.gpu_full.clone())
+            };
             let result = (|| {
                 if page != sent.0 {
                     if let Some(p) = page { sp.write_all(encode_page_cmd(p).as_bytes())?; }
@@ -337,6 +356,17 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                 if brightness != sent.1 {
                     if let Some(b) = brightness { sp.write_all(encode_brightness_cmd(b).as_bytes())?; }
                     sent.1 = brightness;
+                }
+                if theme != sent_theme {
+                    if let Some((rgb, ca, ga)) = theme {
+                        sp.write_all(encode_theme_cmd(rgb, ca, ga).as_bytes())?;
+                    }
+                    sent_theme = theme;
+                }
+                if sent_names.as_ref() != Some(&cur_names) {
+                    let cmd = encode_nameplates_cmd(&cur_names.0, &cur_names.1, &cur_names.2, &cur_names.3);
+                    sp.write_all(cmd.as_bytes())?;
+                    sent_names = Some(cur_names);
                 }
                 if let Some((frame,sampled_at)) = latest.take() {
                     sp.write_all(frame.as_bytes())?;

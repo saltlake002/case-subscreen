@@ -11,11 +11,13 @@ extern "C" {
 typedef void (*protocol_reply_fn_t)(const char *text, size_t len);
 typedef void (*protocol_page_req_fn_t)(uint8_t page_idx);
 typedef void (*protocol_brightness_req_fn_t)(uint8_t percent);
+typedef void (*protocol_theme_req_fn_t)(void);
 
 typedef struct {
     protocol_reply_fn_t on_reply;
     protocol_page_req_fn_t on_page_req;
     protocol_brightness_req_fn_t on_brightness_req;
+    protocol_theme_req_fn_t on_theme_req;
 } protocol_callbacks_t;
 
 void protocol_init(const protocol_callbacks_t *cbs);

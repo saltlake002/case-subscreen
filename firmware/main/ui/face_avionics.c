@@ -16,11 +16,13 @@ typedef struct {
     int32_t red_y1;
     int32_t red_y2;
     bool node_hot[4];
+    lv_color_t accent;
 } hud_spine_state_t;
 
 typedef struct {
     lv_obj_t *spine_obj;
     hud_spine_state_t spine_st;
+    lv_obj_t *node_idx_lbls[4];
 
     // 01 FPS / Power
     lv_obj_t *n1_tag;
@@ -30,6 +32,7 @@ typedef struct {
     lv_obj_t *n1_bar;
 
     // 02 CPU
+    lv_obj_t *n2_tag;
     lv_obj_t *n2_val;
     lv_obj_t *n2_deg;
     lv_obj_t *n2_meta;
@@ -38,6 +41,7 @@ typedef struct {
     lv_chart_series_t *n2_ser;
 
     // 03 GPU
+    lv_obj_t *n3_tag;
     lv_obj_t *n3_val;
     lv_obj_t *n3_deg;
     lv_obj_t *n3_meta;
@@ -53,6 +57,7 @@ typedef struct {
     lv_obj_t *n4_pwr_lbl;
 
     uint32_t last_hist_ver;
+    uint32_t last_cfg_ver;
 } avionics_ui_t;
 
 static avionics_ui_t s_ui = {0};
@@ -90,11 +95,11 @@ static void on_spine_draw_post(lv_event_t *e)
         lv_draw_line(layer, &ld);
     }
 
-    // 2. 动态徕卡红光轴活动区（右侧 4px 宽实心条）
+    // 2. 动态主题色光轴活动区（右侧 4px 宽实心条）
     if (st->red_y2 > st->red_y1) {
         lv_draw_rect_dsc_t rd;
         lv_draw_rect_dsc_init(&rd);
-        rd.bg_color = UI_COLOR_RED;
+        rd.bg_color = st->accent;
         rd.bg_opa = LV_OPA_COVER;
         rd.radius = 0;
         lv_area_t a = {
@@ -121,10 +126,10 @@ static void on_spine_draw_post(lv_event_t *e)
         ld.p2.x = x0 + HUD_SPINE_W + (hot ? 22 : 18);
         ld.p2.y = ny;
         ld.width = hot ? 2 : 1;
-        ld.color = hot ? UI_COLOR_RED : UI_COLOR_MUTED;
+        ld.color = hot ? st->accent : UI_COLOR_MUTED;
         lv_draw_line(layer, &ld);
 
-        dot.bg_color = hot ? UI_COLOR_RED : UI_COLOR_WHITE;
+        dot.bg_color = hot ? st->accent : UI_COLOR_WHITE;
         lv_area_t da = {
             x0 + HUD_SPINE_W - 4,
             ny - 4,
@@ -167,12 +172,15 @@ static void set_thin_bar(lv_obj_t *bar, int32_t max_w, float pct, lv_color_t col
 }
 
 static void create_node_tag(lv_obj_t *parent, int32_t y, const char *idx_txt, const char *name_txt,
-                            lv_obj_t **out_name)
+                            lv_obj_t **out_idx, lv_obj_t **out_name)
 {
     lv_obj_t *idx = ui_create_label(parent, idx_txt, &lv_font_montserrat_14, UI_COLOR_RED, 3);
     lv_obj_set_pos(idx, HUD_RIGHT_X, y);
     lv_obj_t *nm = ui_create_label(parent, name_txt, &lv_font_montserrat_14, UI_COLOR_MUTED, 3);
     lv_obj_set_pos(nm, HUD_RIGHT_X + 32, y);
+    if (out_idx != NULL) {
+        *out_idx = idx;
+    }
     if (out_name != NULL) {
         *out_name = nm;
     }
@@ -207,6 +215,7 @@ void face_avionics_create(lv_obj_t *parent)
 
     s_ui.spine_st.red_y1 = 960;
     s_ui.spine_st.red_y2 = 1280;
+    s_ui.spine_st.accent = UI_COLOR_RED;
     s_ui.spine_st.node_hot[0] = true;
     s_ui.spine_st.node_hot[1] = false;
     s_ui.spine_st.node_hot[2] = true;
@@ -222,7 +231,7 @@ void face_avionics_create(lv_obj_t *parent)
     lv_obj_add_event_cb(s_ui.spine_obj, on_spine_draw_post, LV_EVENT_DRAW_POST, &s_ui.spine_st);
 
     // ======================== NODE 01: FRAME RATE / POWER ========================
-    create_node_tag(parent, 82, "01", "FRAME RATE", &s_ui.n1_tag);
+    create_node_tag(parent, 82, "01", "FRAME RATE", &s_ui.node_idx_lbls[0], &s_ui.n1_tag);
 
     s_ui.n1_val = ui_create_label(parent, "148", &font_monolith_96, UI_COLOR_WHITE, 0);
     lv_obj_set_style_text_letter_space(s_ui.n1_val, -3, 0);
@@ -231,13 +240,13 @@ void face_avionics_create(lv_obj_t *parent)
     s_ui.n1_unit = ui_create_label(parent, "FPS", &lv_font_montserrat_20, UI_COLOR_MUTED, 2);
     lv_obj_align_to(s_ui.n1_unit, s_ui.n1_val, LV_ALIGN_OUT_RIGHT_BOTTOM, 10, -10);
 
-    s_ui.n1_meta = ui_create_label(parent, "1% LOW 118    RTSS ACTIVE", &lv_font_montserrat_16, UI_COLOR_SILVER, 1);
+    s_ui.n1_meta = ui_create_label(parent, "1% LOW 118    ETW ACTIVE", &lv_font_montserrat_16, UI_COLOR_SILVER, 1);
     lv_obj_set_pos(s_ui.n1_meta, HUD_RIGHT_X, 244);
 
     s_ui.n1_bar = create_thin_bar(parent, HUD_RIGHT_X, 282, HUD_RIGHT_W, UI_COLOR_RED);
 
     // ======================== NODE 02: CPU ========================
-    create_node_tag(parent, 456, "02", "RYZEN 7 9850X3D", NULL);
+    create_node_tag(parent, 456, "02", "RYZEN 7 9850X3D", &s_ui.node_idx_lbls[1], &s_ui.n2_tag);
 
     s_ui.n2_val = ui_create_label(parent, "58", &font_monolith_96, UI_COLOR_WHITE, 0);
     lv_obj_set_style_text_letter_space(s_ui.n2_val, -3, 0);
@@ -255,7 +264,7 @@ void face_avionics_create(lv_obj_t *parent)
                                          UI_COLOR_WHITE, &s_ui.n2_ser);
 
     // ======================== NODE 03: GPU ========================
-    create_node_tag(parent, 968, "03", "RADEON RX 7800 XT", NULL);
+    create_node_tag(parent, 968, "03", "RADEON RX 7800 XT", &s_ui.node_idx_lbls[2], &s_ui.n3_tag);
 
     s_ui.n3_val = ui_create_label(parent, "66", &font_monolith_96, UI_COLOR_WHITE, 0);
     lv_obj_set_style_text_letter_space(s_ui.n3_val, -3, 0);
@@ -273,7 +282,7 @@ void face_avionics_create(lv_obj_t *parent)
                                          UI_COLOR_RED, &s_ui.n3_ser);
 
     // ======================== NODE 04: MEMORY & POWER ========================
-    create_node_tag(parent, 1470, "04", "MEMORY & POWER", NULL);
+    create_node_tag(parent, 1470, "04", "MEMORY & POWER", &s_ui.node_idx_lbls[3], NULL);
 
     s_ui.n4_ram_lbl = ui_create_label(parent, "RAM    16.4 / 32 GB   51%", &lv_font_montserrat_16, UI_COLOR_WHITE, 1);
     lv_obj_set_pos(s_ui.n4_ram_lbl, HUD_RIGHT_X, 1514);
@@ -289,12 +298,28 @@ void face_avionics_create(lv_obj_t *parent)
     lv_obj_align(s_ui.n4_pwr_lbl, LV_ALIGN_TOP_RIGHT, -26, 1646);
 
     s_ui.last_hist_ver = UINT32_MAX;
+    s_ui.last_cfg_ver = UINT32_MAX;
 }
 
 void face_avionics_update(const telemetry_snapshot_t *snap)
 {
     const telemetry_metrics_t *m = &snap->smooth;
+    const lv_color_t accent = ui_accent_color(snap->accent_rgb);
     char buf[64];
+
+    if (snap->config_version != s_ui.last_cfg_ver) {
+        s_ui.last_cfg_ver = snap->config_version;
+        ui_label_set_text_if_changed(s_ui.n2_tag, snap->cpu_full);
+        ui_label_set_text_if_changed(s_ui.n3_tag, snap->gpu_full);
+        for (int i = 0; i < 4; i++) {
+            if (s_ui.node_idx_lbls[i] != NULL) {
+                ui_set_text_color_if_changed(s_ui.node_idx_lbls[i], accent);
+            }
+        }
+        s_ui.spine_st.accent = accent;
+        lv_chart_set_series_color(s_ui.n3_chart, s_ui.n3_ser, accent);
+        lv_obj_invalidate(s_ui.spine_obj);
+    }
 
     // 1. Node 01
     const bool has_fps = (m->fps > 1.0f);
@@ -308,12 +333,12 @@ void face_avionics_update(const telemetry_snapshot_t *snap)
             lv_obj_align_to(s_ui.n1_unit, s_ui.n1_val, LV_ALIGN_OUT_RIGHT_BOTTOM, 10, -10);
         }
         if (m->fps_1p_low > 1.0f) {
-            snprintf(buf, sizeof(buf), "1%% LOW %d   RTSS ACTIVE", (int)lroundf(m->fps_1p_low));
+            snprintf(buf, sizeof(buf), "1%% LOW %d   ETW ACTIVE", (int)lroundf(m->fps_1p_low));
         } else {
-            snprintf(buf, sizeof(buf), "1%% LOW --   RTSS ACTIVE");
+            snprintf(buf, sizeof(buf), "1%% LOW --   ETW ACTIVE");
         }
         ui_label_set_text_if_changed(s_ui.n1_meta, buf);
-        set_thin_bar(s_ui.n1_bar, HUD_RIGHT_W, (m->fps / 240.0f) * 100.0f, UI_COLOR_RED);
+        set_thin_bar(s_ui.n1_bar, HUD_RIGHT_W, (m->fps / 240.0f) * 100.0f, accent);
     } else {
         const float tw = m->cpu_power_w + m->gpu_power_w;
         ui_label_set_text_if_changed(s_ui.n1_tag, "SYSTEM POWER");
@@ -336,13 +361,14 @@ void face_avionics_update(const telemetry_snapshot_t *snap)
         lv_obj_update_layout(s_ui.n2_val);
         lv_obj_align_to(s_ui.n2_deg, s_ui.n2_val, LV_ALIGN_OUT_RIGHT_TOP, 6, 8);
     }
-    ui_set_text_color_if_changed(s_ui.n2_val, ui_temp_color(m->cpu_temp));
+    ui_set_text_color_if_changed(s_ui.n2_val, ui_temp_color_thresh(m->cpu_temp, snap->cpu_alert_c));
 
     snprintf(buf, sizeof(buf), "LOAD %d%%  %.2fGHz  %dW",
              (int)lroundf(m->cpu_usage), m->cpu_clock_mhz / 1000.0f, (int)lroundf(m->cpu_power_w));
     ui_label_set_text_if_changed(s_ui.n2_meta, buf);
-    const bool cpu_hot = (m->cpu_temp >= 82.0f || m->cpu_usage >= 85.0f);
-    set_thin_bar(s_ui.n2_bar, HUD_RIGHT_W, m->cpu_usage, cpu_hot ? UI_COLOR_RED : UI_COLOR_WHITE);
+    const bool cpu_temp_hot = (m->cpu_temp >= (float)snap->cpu_alert_c);
+    const bool cpu_hot = (cpu_temp_hot || m->cpu_usage >= 85.0f);
+    set_thin_bar(s_ui.n2_bar, HUD_RIGHT_W, m->cpu_usage, cpu_temp_hot ? UI_COLOR_RED : (cpu_hot ? accent : UI_COLOR_WHITE));
 
     // 3. Node 03 GPU
     snprintf(buf, sizeof(buf), "%d", (int)lroundf(m->gpu_temp));
@@ -350,24 +376,25 @@ void face_avionics_update(const telemetry_snapshot_t *snap)
         lv_obj_update_layout(s_ui.n3_val);
         lv_obj_align_to(s_ui.n3_deg, s_ui.n3_val, LV_ALIGN_OUT_RIGHT_TOP, 6, 8);
     }
-    ui_set_text_color_if_changed(s_ui.n3_val, ui_temp_color(m->gpu_temp));
+    ui_set_text_color_if_changed(s_ui.n3_val, ui_temp_color_thresh(m->gpu_temp, snap->gpu_alert_c));
 
     snprintf(buf, sizeof(buf), "LOAD %d%%  %dMHz  %dW",
              (int)lroundf(m->gpu_usage), (int)lroundf(m->gpu_clock_mhz), (int)lroundf(m->gpu_power_w));
     ui_label_set_text_if_changed(s_ui.n3_meta, buf);
-    const bool gpu_hot = (m->gpu_temp >= 80.0f || m->gpu_usage >= 75.0f);
-    set_thin_bar(s_ui.n3_bar, HUD_RIGHT_W, m->gpu_usage, gpu_hot ? UI_COLOR_RED : UI_COLOR_WHITE);
+    const bool gpu_temp_hot = (m->gpu_temp >= (float)snap->gpu_alert_c);
+    const bool gpu_hot = (gpu_temp_hot || m->gpu_usage >= 75.0f);
+    set_thin_bar(s_ui.n3_bar, HUD_RIGHT_W, m->gpu_usage, gpu_temp_hot ? UI_COLOR_RED : (gpu_hot ? accent : UI_COLOR_WHITE));
 
     // 4. Node 04 Memory & Power
     const float ram_p = (m->ram_total_gb > 0.1f) ? (m->ram_used_gb / m->ram_total_gb * 100.0f) : 0.0f;
     snprintf(buf, sizeof(buf), "RAM   %.1f/%.0fG  %d%%", m->ram_used_gb, m->ram_total_gb, (int)lroundf(ram_p));
     ui_label_set_text_if_changed(s_ui.n4_ram_lbl, buf);
-    set_thin_bar(s_ui.n4_ram_bar, HUD_RIGHT_W, ram_p, ram_p >= 85.0f ? UI_COLOR_RED : UI_COLOR_WHITE);
+    set_thin_bar(s_ui.n4_ram_bar, HUD_RIGHT_W, ram_p, ram_p >= 85.0f ? accent : UI_COLOR_WHITE);
 
     const float vram_p = (m->vram_total_gb > 0.1f) ? (m->vram_used_gb / m->vram_total_gb * 100.0f) : 0.0f;
     snprintf(buf, sizeof(buf), "VRAM  %.1f/%.0fG  %d%%", m->vram_used_gb, m->vram_total_gb, (int)lroundf(vram_p));
     ui_label_set_text_if_changed(s_ui.n4_vram_lbl, buf);
-    set_thin_bar(s_ui.n4_vram_bar, HUD_RIGHT_W, vram_p, vram_p >= 85.0f ? UI_COLOR_RED : UI_COLOR_WHITE);
+    set_thin_bar(s_ui.n4_vram_bar, HUD_RIGHT_W, vram_p, vram_p >= 85.0f ? accent : UI_COLOR_WHITE);
 
     snprintf(buf, sizeof(buf), "%dW", (int)lroundf(m->cpu_power_w + m->gpu_power_w));
     ui_label_set_text_if_changed(s_ui.n4_pwr_lbl, buf);

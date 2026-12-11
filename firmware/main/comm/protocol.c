@@ -8,13 +8,18 @@
 //      $B,60*XX\n
 //   3. 远程切页（0=SWISS, 1=BRAUN, 2=MATRIX, 3=AVIONICS, 4=CONTROL）：
 //      $P,1*XX\n
-//   4. 设备握手探测：
-//      $PING\n   -> 回复: $PONG,case-subscreen,440x1920,v1.0\n
+//   4. 主题信号色与温控红警阈值同步（6 位 RGB 十六进制 + CPU/GPU 阈值 60..100）：
+//      $C,E52521,82,82*XX\n
+//   5. 硬件铭牌同步：
+//      $N,9850X3D,RYZEN 7 9850X3D,RX 7800 XT,RADEON RX 7800 XT*XX\n
+//   6. 设备握手探测：
+//      $PING\n   -> 回复: $PONG,case-subscreen,440x1920,v1.1\n
 
 #include "protocol.h"
 #include "core/telemetry_store.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -68,17 +73,65 @@ static bool parse_float_fields(const char *s, float *out, int count)
             return false;
         }
         char *end = NULL;
-        out[i] = strtof(p, &end);
-        if (end == p) {
+        const float val = strtof(p, &end);
+        if (end == p || !isfinite(val)) {
             return false;
         }
+        out[i] = val;
         if (i < count - 1) {
             if (*end != ',') {
                 return false;
             }
             p = end + 1;
+        } else if (*end != '\0') {
+            return false;
         }
     }
+    return true;
+}
+
+static bool parse_long_strict(const char *s, long *out)
+{
+    if (s == NULL || *s == '\0') {
+        return false;
+    }
+    char *end = NULL;
+    const long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0') {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static bool parse_theme_cmd(const char *s, uint32_t *out_rgb, uint8_t *out_cpu, uint8_t *out_gpu)
+{
+    uint32_t rgb = 0;
+    for (int i = 0; i < 6; i++) {
+        const int nib = hex_nibble(s[i]);
+        if (nib < 0) {
+            return false;
+        }
+        rgb = (rgb << 4) | (uint32_t)nib;
+    }
+    if (s[6] != ',') {
+        return false;
+    }
+    char *end1 = NULL;
+    const long ca = strtol(s + 7, &end1, 10);
+    if (end1 == s + 7 || *end1 != ',') {
+        return false;
+    }
+    long ga = 0;
+    if (!parse_long_strict(end1 + 1, &ga)) {
+        return false;
+    }
+    if (ca < 60 || ca > 100 || ga < 60 || ga > 100) {
+        return false;
+    }
+    *out_rgb = rgb;
+    *out_cpu = (uint8_t)ca;
+    *out_gpu = (uint8_t)ga;
     return true;
 }
 
@@ -95,7 +148,7 @@ static void handle_line(char *line)
 
     if (strcmp(body, "PING") == 0) {
         if (s_cbs.on_reply != NULL) {
-            static const char pong[] = "$PONG,case-subscreen,440x1920,v1.0\n";
+            static const char pong[] = "$PONG,case-subscreen,440x1920,v1.1\n";
             s_cbs.on_reply(pong, sizeof(pong) - 1);
         }
         return;
@@ -128,18 +181,56 @@ static void handle_line(char *line)
     }
 
     if (body[0] == 'B' && body[1] == ',') {
-        const long pct = strtol(body + 2, NULL, 10);
-        if (pct >= 0 && pct <= 100 && s_cbs.on_brightness_req != NULL) {
+        long pct = 0;
+        if (!parse_long_strict(body + 2, &pct) || pct < 0 || pct > 100) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        if (s_cbs.on_brightness_req != NULL) {
             s_cbs.on_brightness_req((uint8_t)pct);
         }
         return;
     }
 
     if (body[0] == 'P' && body[1] == ',') {
-        const long page = strtol(body + 2, NULL, 10);
-        if (page >= 0 && page <= 4 && s_cbs.on_page_req != NULL) {
+        long page = 0;
+        if (!parse_long_strict(body + 2, &page) || page < 0 || page > 4) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        if (s_cbs.on_page_req != NULL) {
             s_cbs.on_page_req((uint8_t)page);
         }
+        return;
+    }
+
+    if (body[0] == 'C' && body[1] == ',') {
+        uint32_t rgb = 0;
+        uint8_t ca = 0, ga = 0;
+        if (!parse_theme_cmd(body + 2, &rgb, &ca, &ga)) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        telemetry_store_set_theme(rgb, ca, ga);
+        if (s_cbs.on_theme_req != NULL) {
+            s_cbs.on_theme_req();
+        }
+        return;
+    }
+
+    if (body[0] == 'N' && body[1] == ',') {
+        char *f1 = body + 2;
+        char *c1 = strchr(f1, ',');
+        char *c2 = (c1 != NULL) ? strchr(c1 + 1, ',') : NULL;
+        char *c3 = (c2 != NULL) ? strchr(c2 + 1, ',') : NULL;
+        if (c1 == NULL || c2 == NULL || c3 == NULL || strchr(c3 + 1, ',') != NULL) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        *c1 = '\0';
+        *c2 = '\0';
+        *c3 = '\0';
+        telemetry_store_set_nameplates(f1, c1 + 1, c2 + 1, c3 + 1);
         return;
     }
 

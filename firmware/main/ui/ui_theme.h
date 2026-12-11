@@ -39,9 +39,19 @@ LV_FONT_DECLARE(font_monolith_44);
 #define UI_FOOTER_H             76
 #define UI_CONTENT_H            (UI_SCREEN_H - UI_HEADER_H - UI_FOOTER_H) // 1768px
 
+static inline lv_color_t ui_accent_color(uint32_t accent_rgb)
+{
+    return lv_color_hex(accent_rgb & 0x00FFFFFFU);
+}
+
+static inline lv_color_t ui_temp_color_thresh(float temp_c, uint8_t alert_c)
+{
+    return (temp_c >= (float)alert_c) ? UI_COLOR_RED : UI_COLOR_WHITE;
+}
+
 static inline lv_color_t ui_temp_color(float temp_c)
 {
-    return (temp_c >= 82.0f) ? UI_COLOR_RED : UI_COLOR_WHITE;
+    return ui_temp_color_thresh(temp_c, 82U);
 }
 
 static inline lv_obj_t *ui_create_hairline(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, lv_color_t color)

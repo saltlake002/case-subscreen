@@ -441,6 +441,7 @@ fn main() {
             match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(ControlCmd::SetPage(p)) => { worker_widget.set_page(p); link.set_page(p); }
                 Ok(ControlCmd::SetBrightness(b)) => { worker_widget.set_brightness(b); link.set_brightness(b); }
+                Ok(ControlCmd::SetTheme(rgb, ca, ga)) => { link.set_theme(rgb, ca, ga); }
                 Ok(ControlCmd::SetDemo(d)) => {
                     demo = d;
                     if demo { engine = None; }

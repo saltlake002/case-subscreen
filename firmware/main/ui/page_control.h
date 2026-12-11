@@ -16,6 +16,7 @@ void page_control_create(lv_obj_t *parent, page_control_select_face_cb_t on_sele
 void page_control_update(const telemetry_snapshot_t *snap);
 void page_control_sync_brightness(uint8_t percent);
 void page_control_sync_active_face(uint8_t face_idx);
+void page_control_sync_theme(uint32_t accent_rgb);
 
 #ifdef __cplusplus
 }

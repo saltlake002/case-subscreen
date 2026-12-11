@@ -23,6 +23,7 @@ typedef struct {
     lv_obj_t *hero_max_tick;
 
     // 01 CPU
+    lv_obj_t *cpu_chip;
     lv_obj_t *cpu_temp;
     lv_obj_t *cpu_deg;
     lv_obj_t *cpu_load_lbl;
@@ -34,6 +35,7 @@ typedef struct {
     lv_chart_series_t *cpu_ser;
 
     // 02 GPU
+    lv_obj_t *gpu_chip;
     lv_obj_t *gpu_temp;
     lv_obj_t *gpu_deg;
     lv_obj_t *gpu_load_lbl;
@@ -54,6 +56,7 @@ typedef struct {
     lv_obj_t *total_pwr;
 
     uint32_t last_hist_ver;
+    uint32_t last_cfg_ver;
 } swiss_ui_t;
 
 static swiss_ui_t s_ui = {0};
@@ -94,7 +97,7 @@ void face_swiss_create(lv_obj_t *parent)
     s_ui.hero_kicker = ui_create_label(parent, "FRAME RATE", &lv_font_montserrat_14, UI_COLOR_MUTED, 4);
     lv_obj_set_pos(s_ui.hero_kicker, SWISS_MX, 32);
 
-    s_ui.hero_src = ui_create_label(parent, "RTSS", &lv_font_montserrat_14, UI_COLOR_DIM, 3);
+    s_ui.hero_src = ui_create_label(parent, "ETW", &lv_font_montserrat_14, UI_COLOR_DIM, 3);
     lv_obj_align(s_ui.hero_src, LV_ALIGN_TOP_RIGHT, -SWISS_MX, 32);
 
     s_ui.hero_val = ui_create_label(parent, "148", &font_monolith_144, UI_COLOR_WHITE, 0);
@@ -123,8 +126,8 @@ void face_swiss_create(lv_obj_t *parent)
     lv_obj_set_pos(c_idx, SWISS_MX, 388);
     lv_obj_t *c_tit = ui_create_label(parent, "CPU", &lv_font_montserrat_16, UI_COLOR_WHITE, 4);
     lv_obj_set_pos(c_tit, SWISS_MX + 34, 386);
-    lv_obj_t *c_chip = ui_create_label(parent, "9850X3D", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
-    lv_obj_align(c_chip, LV_ALIGN_TOP_RIGHT, -SWISS_MX, 388);
+    s_ui.cpu_chip = ui_create_label(parent, "9850X3D", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    lv_obj_align(s_ui.cpu_chip, LV_ALIGN_TOP_RIGHT, -SWISS_MX, 388);
 
     s_ui.cpu_temp = ui_create_label(parent, "58", &font_monolith_96, UI_COLOR_WHITE, 0);
     lv_obj_set_style_text_letter_space(s_ui.cpu_temp, -3, 0);
@@ -161,8 +164,8 @@ void face_swiss_create(lv_obj_t *parent)
     lv_obj_set_pos(g_idx, SWISS_MX, 866);
     lv_obj_t *g_tit = ui_create_label(parent, "GPU", &lv_font_montserrat_16, UI_COLOR_WHITE, 4);
     lv_obj_set_pos(g_tit, SWISS_MX + 34, 864);
-    lv_obj_t *g_chip = ui_create_label(parent, "RX 7800 XT", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
-    lv_obj_align(g_chip, LV_ALIGN_TOP_RIGHT, -SWISS_MX, 866);
+    s_ui.gpu_chip = ui_create_label(parent, "RX 7800 XT", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    lv_obj_align(s_ui.gpu_chip, LV_ALIGN_TOP_RIGHT, -SWISS_MX, 866);
 
     s_ui.gpu_temp = ui_create_label(parent, "66", &font_monolith_96, UI_COLOR_WHITE, 0);
     lv_obj_set_style_text_letter_space(s_ui.gpu_temp, -3, 0);
@@ -236,21 +239,30 @@ void face_swiss_create(lv_obj_t *parent)
     lv_obj_align(s_ui.total_pwr, LV_ALIGN_TOP_RIGHT, -SWISS_MX, 1606);
 
     s_ui.last_hist_ver = UINT32_MAX;
+    s_ui.last_cfg_ver = UINT32_MAX;
 }
 
 void face_swiss_update(const telemetry_snapshot_t *snap)
 {
     const telemetry_metrics_t *m = &snap->smooth;
+    const lv_color_t accent = ui_accent_color(snap->accent_rgb);
     char buf[48];
+
+    if (snap->config_version != s_ui.last_cfg_ver) {
+        s_ui.last_cfg_ver = snap->config_version;
+        ui_label_set_text_if_changed(s_ui.cpu_chip, snap->cpu_short);
+        ui_label_set_text_if_changed(s_ui.gpu_chip, snap->gpu_short);
+        lv_chart_set_series_color(s_ui.gpu_chart, s_ui.gpu_ser, accent);
+    }
 
     // 1. Hero
     if (m->fps > 1.0f) {
         ui_label_set_text_if_changed(s_ui.hero_kicker, "FRAME RATE");
-        ui_label_set_text_if_changed(s_ui.hero_src, "RTSS");
+        ui_label_set_text_if_changed(s_ui.hero_src, "ETW");
         snprintf(buf, sizeof(buf), "%d", (int)lroundf(m->fps));
         ui_label_set_text_if_changed(s_ui.hero_val, buf);
         ui_label_set_text_if_changed(s_ui.hero_unit, "FPS");
-        ui_set_text_color_if_changed(s_ui.hero_unit, UI_COLOR_RED);
+        ui_set_text_color_if_changed(s_ui.hero_unit, accent);
         if (m->fps_1p_low > 1.0f) {
             snprintf(buf, sizeof(buf), "1%% LOW  %d", (int)lroundf(m->fps_1p_low));
         } else {
@@ -259,7 +271,7 @@ void face_swiss_update(const telemetry_snapshot_t *snap)
         ui_label_set_text_if_changed(s_ui.hero_sub, buf);
         ui_label_set_text_if_changed(s_ui.hero_mid_tick, "120");
         ui_label_set_text_if_changed(s_ui.hero_max_tick, "240");
-        set_rule_fill(s_ui.hero_bar, SWISS_INNER_W, (m->fps / 240.0f) * 100.0f, UI_COLOR_RED);
+        set_rule_fill(s_ui.hero_bar, SWISS_INNER_W, (m->fps / 240.0f) * 100.0f, accent);
     } else {
         const float total_w = m->cpu_power_w + m->gpu_power_w;
         ui_label_set_text_if_changed(s_ui.hero_kicker, "SYSTEM POWER");
@@ -282,7 +294,7 @@ void face_swiss_update(const telemetry_snapshot_t *snap)
         lv_obj_update_layout(s_ui.cpu_temp);
         lv_obj_align_to(s_ui.cpu_deg, s_ui.cpu_temp, LV_ALIGN_OUT_RIGHT_TOP, 6, 6);
     }
-    ui_set_text_color_if_changed(s_ui.cpu_temp, ui_temp_color(m->cpu_temp));
+    ui_set_text_color_if_changed(s_ui.cpu_temp, ui_temp_color_thresh(m->cpu_temp, snap->cpu_alert_c));
 
     snprintf(buf, sizeof(buf), "LOAD  %d%%", (int)lroundf(m->cpu_usage));
     ui_label_set_text_if_changed(s_ui.cpu_load_lbl, buf);
@@ -291,8 +303,9 @@ void face_swiss_update(const telemetry_snapshot_t *snap)
     snprintf(buf, sizeof(buf), "PWR  %dW", (int)lroundf(m->cpu_power_w));
     ui_label_set_text_if_changed(s_ui.cpu_pwr_lbl, buf);
 
-    const bool cpu_hot = (m->cpu_temp >= 82.0f || m->cpu_usage >= 88.0f);
-    set_rule_fill(s_ui.cpu_bar, SWISS_INNER_W, m->cpu_usage, cpu_hot ? UI_COLOR_RED : UI_COLOR_WHITE);
+    const bool cpu_hot = (m->cpu_temp >= (float)snap->cpu_alert_c);
+    const lv_color_t cpu_bar_col = cpu_hot ? UI_COLOR_RED : (m->cpu_usage >= 88.0f ? accent : UI_COLOR_WHITE);
+    set_rule_fill(s_ui.cpu_bar, SWISS_INNER_W, m->cpu_usage, cpu_bar_col);
     snprintf(buf, sizeof(buf), "LOAD %d%%", (int)lroundf(m->cpu_usage));
     ui_label_set_text_if_changed(s_ui.cpu_bar_mid, buf);
 
@@ -302,7 +315,7 @@ void face_swiss_update(const telemetry_snapshot_t *snap)
         lv_obj_update_layout(s_ui.gpu_temp);
         lv_obj_align_to(s_ui.gpu_deg, s_ui.gpu_temp, LV_ALIGN_OUT_RIGHT_TOP, 6, 6);
     }
-    ui_set_text_color_if_changed(s_ui.gpu_temp, ui_temp_color(m->gpu_temp));
+    ui_set_text_color_if_changed(s_ui.gpu_temp, ui_temp_color_thresh(m->gpu_temp, snap->gpu_alert_c));
 
     snprintf(buf, sizeof(buf), "LOAD  %d%%", (int)lroundf(m->gpu_usage));
     ui_label_set_text_if_changed(s_ui.gpu_load_lbl, buf);
@@ -311,8 +324,9 @@ void face_swiss_update(const telemetry_snapshot_t *snap)
     snprintf(buf, sizeof(buf), "PWR  %dW", (int)lroundf(m->gpu_power_w));
     ui_label_set_text_if_changed(s_ui.gpu_pwr_lbl, buf);
 
-    const bool gpu_hot = (m->gpu_temp >= 80.0f || m->gpu_usage >= 75.0f);
-    set_rule_fill(s_ui.gpu_bar, SWISS_INNER_W, m->gpu_usage, gpu_hot ? UI_COLOR_RED : UI_COLOR_WHITE);
+    const bool gpu_hot = (m->gpu_temp >= (float)snap->gpu_alert_c);
+    const lv_color_t gpu_bar_col = gpu_hot ? UI_COLOR_RED : (m->gpu_usage >= 75.0f ? accent : UI_COLOR_WHITE);
+    set_rule_fill(s_ui.gpu_bar, SWISS_INNER_W, m->gpu_usage, gpu_bar_col);
     snprintf(buf, sizeof(buf), "LOAD %d%%", (int)lroundf(m->gpu_usage));
     ui_label_set_text_if_changed(s_ui.gpu_bar_mid, buf);
 
@@ -322,14 +336,14 @@ void face_swiss_update(const telemetry_snapshot_t *snap)
     ui_label_set_text_if_changed(s_ui.ram_pct, buf);
     snprintf(buf, sizeof(buf), "%.1f / %.0f GB", m->ram_used_gb, m->ram_total_gb);
     ui_label_set_text_if_changed(s_ui.ram_sub, buf);
-    set_rule_fill(s_ui.ram_bar, 172, ram_p, ram_p >= 85.0f ? UI_COLOR_RED : UI_COLOR_WHITE);
+    set_rule_fill(s_ui.ram_bar, 172, ram_p, ram_p >= 85.0f ? accent : UI_COLOR_WHITE);
 
     const float vram_p = (m->vram_total_gb > 0.1f) ? (m->vram_used_gb / m->vram_total_gb * 100.0f) : 0.0f;
     snprintf(buf, sizeof(buf), "%d%%", (int)lroundf(vram_p));
     ui_label_set_text_if_changed(s_ui.vram_pct, buf);
     snprintf(buf, sizeof(buf), "%.1f / %.0f GB", m->vram_used_gb, m->vram_total_gb);
     ui_label_set_text_if_changed(s_ui.vram_sub, buf);
-    set_rule_fill(s_ui.vram_bar, 172, vram_p, vram_p >= 85.0f ? UI_COLOR_RED : UI_COLOR_WHITE);
+    set_rule_fill(s_ui.vram_bar, 172, vram_p, vram_p >= 85.0f ? accent : UI_COLOR_WHITE);
 
     snprintf(buf, sizeof(buf), "%dW", (int)lroundf(m->cpu_power_w + m->gpu_power_w));
     ui_label_set_text_if_changed(s_ui.total_pwr, buf);

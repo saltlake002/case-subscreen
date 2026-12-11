@@ -16,8 +16,22 @@ static telemetry_snapshot_t s_snap = {0};
 static int64_t s_last_live_us = 0;
 static int64_t s_last_hist_us = 0;
 static bool s_has_ever_received_live = false;
+static bool s_live_history_seeded = false;
 static bool s_smooth_seeded = false;
 static float s_demo_phase = 0.0f;
+
+static void copy_name_field(char *dst, size_t dst_sz, const char *src)
+{
+    if (dst_sz == 0 || src == NULL || src[0] == '\0') {
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= dst_sz) {
+        n = dst_sz - 1;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
 
 static inline float clampf(float v, float lo, float hi)
 {
@@ -86,8 +100,18 @@ void telemetry_store_init(void)
     s_last_live_us = 0;
     s_last_hist_us = esp_timer_get_time();
     s_has_ever_received_live = false;
+    s_live_history_seeded = false;
     s_smooth_seeded = false;
     s_demo_phase = 0.0f;
+
+    s_snap.accent_rgb = TELEMETRY_DEFAULT_ACCENT;
+    s_snap.cpu_alert_c = TELEMETRY_DEFAULT_ALERT;
+    s_snap.gpu_alert_c = TELEMETRY_DEFAULT_ALERT;
+    copy_name_field(s_snap.cpu_short, sizeof(s_snap.cpu_short), "9850X3D");
+    copy_name_field(s_snap.cpu_full, sizeof(s_snap.cpu_full), "RYZEN 7 9850X3D");
+    copy_name_field(s_snap.gpu_short, sizeof(s_snap.gpu_short), "RX 7800 XT");
+    copy_name_field(s_snap.gpu_full, sizeof(s_snap.gpu_full), "RADEON RX 7800 XT");
+    s_snap.config_version = 1;
 
     // 预填充 60 秒柔和初始历史，避免开机曲线一片空白
     for (int i = 0; i < TELEMETRY_HISTORY_LEN; i++) {
@@ -109,15 +133,16 @@ void telemetry_store_push_live(const telemetry_metrics_t *metrics)
     }
     const int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&s_lock);
-    const bool first_live = !s_has_ever_received_live;
+    const bool was_offline = (s_snap.mode == TELEMETRY_MODE_OFFLINE);
     s_has_ever_received_live = true;
     s_last_live_us = now;
     s_snap.rx_packets++;
     if (!s_snap.demo_forced) {
         s_snap.mode = TELEMETRY_MODE_LIVE;
         s_snap.raw = *metrics;
-        if (first_live) {
-            // 首次切入真实数据时清空演示历史，快速贴合真实值
+        if (!s_live_history_seeded || was_offline) {
+            // 首次切入真实数据或离线重连后重置平滑与演示历史，快速贴合真实值
+            s_live_history_seeded = true;
             s_snap.smooth = *metrics;
             s_smooth_seeded = true;
             for (int i = 0; i < TELEMETRY_HISTORY_LEN; i++) {
@@ -145,6 +170,9 @@ void telemetry_store_set_demo_forced(bool enable)
     s_snap.demo_forced = enable;
     if (enable) {
         s_snap.mode = TELEMETRY_MODE_DEMO;
+    } else {
+        // 退回实时模式时在下一包真数据到达后重新初始化实时历史
+        s_live_history_seeded = false;
     }
     portEXIT_CRITICAL(&s_lock);
 }
@@ -213,5 +241,47 @@ void telemetry_store_get_snapshot(telemetry_snapshot_t *out_snap)
     }
     portENTER_CRITICAL(&s_lock);
     *out_snap = s_snap;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+void telemetry_store_set_theme(uint32_t accent_rgb, uint8_t cpu_alert_c, uint8_t gpu_alert_c)
+{
+    const uint32_t col = accent_rgb & 0x00FFFFFFU;
+    const uint8_t ca = cpu_alert_c < 60 ? 60 : (cpu_alert_c > 100 ? 100 : cpu_alert_c);
+    const uint8_t ga = gpu_alert_c < 60 ? 60 : (gpu_alert_c > 100 ? 100 : gpu_alert_c);
+    portENTER_CRITICAL(&s_lock);
+    if (s_snap.accent_rgb != col || s_snap.cpu_alert_c != ca || s_snap.gpu_alert_c != ga) {
+        s_snap.accent_rgb = col;
+        s_snap.cpu_alert_c = ca;
+        s_snap.gpu_alert_c = ga;
+        s_snap.config_version++;
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
+
+void telemetry_store_set_nameplates(const char *cpu_short, const char *cpu_full,
+                                    const char *gpu_short, const char *gpu_full)
+{
+    portENTER_CRITICAL(&s_lock);
+    bool changed = false;
+    if (cpu_short != NULL && cpu_short[0] != '\0' && strncmp(s_snap.cpu_short, cpu_short, sizeof(s_snap.cpu_short) - 1) != 0) {
+        copy_name_field(s_snap.cpu_short, sizeof(s_snap.cpu_short), cpu_short);
+        changed = true;
+    }
+    if (cpu_full != NULL && cpu_full[0] != '\0' && strncmp(s_snap.cpu_full, cpu_full, sizeof(s_snap.cpu_full) - 1) != 0) {
+        copy_name_field(s_snap.cpu_full, sizeof(s_snap.cpu_full), cpu_full);
+        changed = true;
+    }
+    if (gpu_short != NULL && gpu_short[0] != '\0' && strncmp(s_snap.gpu_short, gpu_short, sizeof(s_snap.gpu_short) - 1) != 0) {
+        copy_name_field(s_snap.gpu_short, sizeof(s_snap.gpu_short), gpu_short);
+        changed = true;
+    }
+    if (gpu_full != NULL && gpu_full[0] != '\0' && strncmp(s_snap.gpu_full, gpu_full, sizeof(s_snap.gpu_full) - 1) != 0) {
+        copy_name_field(s_snap.gpu_full, sizeof(s_snap.gpu_full), gpu_full);
+        changed = true;
+    }
+    if (changed) {
+        s_snap.config_version++;
+    }
     portEXIT_CRITICAL(&s_lock);
 }

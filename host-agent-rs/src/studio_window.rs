@@ -1917,6 +1917,7 @@ impl StudioRuntime {
                 if next_cpu != st.cpu_alert_c {
                     self.state.lock().unwrap_or_else(|e| e.into_inner()).cpu_alert_c = next_cpu;
                     self.widget.set_alerts(next_cpu, st.gpu_alert_c);
+                    let _ = self.tx.send(ControlCmd::SetTheme(st.accent_rgb, next_cpu, st.gpu_alert_c));
                     self.taskbar.refresh();
                 }
             }
@@ -1926,6 +1927,7 @@ impl StudioRuntime {
                 if next_gpu != st.gpu_alert_c {
                     self.state.lock().unwrap_or_else(|e| e.into_inner()).gpu_alert_c = next_gpu;
                     self.widget.set_alerts(st.cpu_alert_c, next_gpu);
+                    let _ = self.tx.send(ControlCmd::SetTheme(st.accent_rgb, st.cpu_alert_c, next_gpu));
                     self.taskbar.refresh();
                 }
             }
@@ -1994,6 +1996,7 @@ impl StudioRuntime {
                     if accent_rect(i).contains(lx, ly) {
                         self.state.lock().unwrap_or_else(|e| e.into_inner()).accent_rgb = *rgb;
                         self.widget.set_accent(*rgb);
+                        let _ = self.tx.send(ControlCmd::SetTheme(*rgb, st.cpu_alert_c, st.gpu_alert_c));
                         self.taskbar.refresh();
                         act.invalidate = true;
                         return act;

@@ -178,6 +178,39 @@ pub fn encode_page_cmd(page: u8) -> String {
     wrap_frame(&body)
 }
 
+pub fn encode_theme_cmd(accent_rgb: u32, cpu_alert_c: u8, gpu_alert_c: u8) -> String {
+    let body = format!(
+        "C,{:06X},{},{}",
+        accent_rgb & 0x00FF_FFFF,
+        cpu_alert_c.clamp(60, 100),
+        gpu_alert_c.clamp(60, 100)
+    );
+    wrap_frame(&body)
+}
+
+fn sanitize_wire_label(s: &str, max_len: usize, fallback: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .filter(|&c| c.is_ascii() && !c.is_ascii_control() && c != ',' && c != '*' && c != '$')
+        .take(max_len)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn encode_nameplates_cmd(cpu_short: &str, cpu_full: &str, gpu_short: &str, gpu_full: &str) -> String {
+    let cs = sanitize_wire_label(cpu_short, 23, "CPU");
+    let cf = sanitize_wire_label(cpu_full, 35, "CPU");
+    let gs = sanitize_wire_label(gpu_short, 23, "GPU");
+    let gf = sanitize_wire_label(gpu_full, 35, "GPU");
+    let body = format!("N,{cs},{cf},{gs},{gf}");
+    wrap_frame(&body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +232,16 @@ mod tests {
         let (body,checksum)=frame.trim().trim_start_matches('$').split_once('*').unwrap();
         assert_eq!(body.split(',').count(),15);
         assert_eq!(xor_checksum(body),u8::from_str_radix(checksum,16).unwrap());
+
+        let theme = encode_theme_cmd(0xFF38BDF8, 50, 120);
+        let (tbody, tchk) = theme.trim().trim_start_matches('$').split_once('*').unwrap();
+        assert_eq!(tbody, "C,38BDF8,60,100");
+        assert_eq!(xor_checksum(tbody), u8::from_str_radix(tchk, 16).unwrap());
+
+        let names = encode_nameplates_cmd("9850,X3D*", "RYZEN$7\n 9850X3D", "", "RADEON RX 7800 XT");
+        let (nbody, nchk) = names.trim().trim_start_matches('$').split_once('*').unwrap();
+        assert_eq!(nbody, "N,9850X3D,RYZEN7 9850X3D,GPU,RADEON RX 7800 XT");
+        assert_eq!(xor_checksum(nbody), u8::from_str_radix(nchk, 16).unwrap());
     }
 }
 

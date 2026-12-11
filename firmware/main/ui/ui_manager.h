@@ -26,6 +26,11 @@ void ui_manager_request_page(uint8_t page_idx);
  */
 void ui_manager_request_brightness(uint8_t percent);
 
+/**
+ * @brief 外部线程安全通知主题色/温控预警阈值已更新，安排防抖写入 NVS。
+ */
+void ui_manager_notify_theme_changed(void);
+
 #ifdef __cplusplus
 }
 #endif
