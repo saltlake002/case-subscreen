@@ -348,6 +348,9 @@ fn main() {
         if !windows_process::wait_for_parent(parent) { return; }
     }
     let Some(singleton_mutex) = acquire_single_instance_mutex(cfg.relaunch) else {
+        if !cfg.relaunch {
+            tray::notify_existing_open_studio();
+        }
         return;
     };
 

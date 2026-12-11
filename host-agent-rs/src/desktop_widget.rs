@@ -15,18 +15,18 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, IsWindow, KillTimer, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, GWL_EXSTYLE, HTCAPTION,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_TOPALIGN, WM_APP, WM_CAPTURECHANGED,
-    WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, IsWindow, KillTimer, LoadCursorW, MoveWindow,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, ASFW_ANY, GWL_EXSTYLE, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
+    LWA_ALPHA, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
+    TPM_TOPALIGN, WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT,
+    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const TIMER_RENDER_ID: usize = 2001;
@@ -471,6 +471,7 @@ impl WidgetRuntime {
         self.prefs.x = x;
         self.prefs.y = y;
         self.prefs.width = w;
+        self.prefs.has_saved_pos = true;
         self.mark_dirty_save();
 
         WinAction {
@@ -622,7 +623,7 @@ unsafe fn show_context_menu(hwnd: HWND, page: u8, topmost: bool, opacity: u8) {
 
     let top_flag = if topmost { MF_STRING | MF_CHECKED } else { MF_STRING };
     let _ = AppendMenuW(menu, top_flag, WCMD_TOPMOST, windows::core::PCWSTR(to_wide("始终置顶 (Always on Top)").as_ptr()));
-    let _ = AppendMenuW(menu, MF_STRING, WCMD_CLICKTHROUGH, windows::core::PCWSTR(to_wide("开启鼠标穿透（右键托盘可解锁）").as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, WCMD_CLICKTHROUGH, windows::core::PCWSTR(to_wide("开启鼠标穿透（可在控制中心或右键托盘解锁）").as_ptr()));
 
     if let Ok(opa_menu) = CreatePopupMenu() {
         let o_flag = |v: u8| if opacity == v { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -641,6 +642,7 @@ unsafe fn show_context_menu(hwnd: HWND, page: u8, topmost: bool, opacity: u8) {
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);
     let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd, None);
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
 }
 
@@ -721,6 +723,7 @@ unsafe extern "system" fn widget_wnd_proc(
                             if let Some(rt) = guard.as_mut() {
                                 rt.prefs.x = rc.left;
                                 rt.prefs.y = rc.top;
+                                rt.prefs.has_saved_pos = true;
                                 rt.prefs.save();
                             }
                         }
@@ -878,6 +881,7 @@ unsafe extern "system" fn widget_wnd_proc(
                             }
                             WCMD_CLICKTHROUGH => {
                                 rt.prefs.click_through = true;
+                                WidgetPrefs::update(|p| p.click_through = true);
                                 rt.sync_shared_flags();
                                 WinAction {
                                     click_through: Some(true),
@@ -910,6 +914,7 @@ unsafe extern "system" fn widget_wnd_proc(
                             }
                             WCMD_RESET_SIZE => rt.plan_resize(216),
                             WCMD_OPEN_STUDIO => {
+                                let _ = AllowSetForegroundWindow(ASFW_ANY);
                                 let _ = rt.tx.send(ControlCmd::OpenStudio);
                                 WinAction::default()
                             }
@@ -951,6 +956,7 @@ unsafe extern "system" fn widget_wnd_proc(
                             WM_W_SET_CLICKTHROUGH => {
                                 let on = wparam.0 != 0;
                                 rt.prefs.click_through = on;
+                                WidgetPrefs::update(|p| p.click_through = on);
                                 rt.sync_shared_flags();
                                 WinAction {
                                     click_through: Some(on),

@@ -30,11 +30,14 @@ case-subscreen-agent.exe [选项]
   --console       强制开启控制台日志窗口
 ```
 
-## 构建与自启
+## 构建、一键热部署与自启
 
 ```powershell
-# 编译 Release 单文件（已开启 opt-level="z" + LTO + strip）
-cargo build --release
+# 一键测试 + 编译 Release + SHA-256 原子部署到 Program Files + 无缝热重启（推荐日常迭代使用）
+.\scripts\deploy.ps1
+
+# 仅编译 Release 单文件（已开启 opt-level="z" + LTO + strip）
+cargo build --release --locked --offline
 
 # 注册当前用户登录时的最高权限自启（也可在 Studio 中一键操作）
 .\scripts\install_autostart.ps1
@@ -43,4 +46,4 @@ cargo build --release
 .\scripts\uninstall_autostart.ps1
 ```
 
-安装脚本通过 UAC 将经过 SHA-256 核对的程序复制到 `%ProgramFiles%\CaseSubscreen`，并将任务的启动路径和工作目录指向该受保护目录。迁移现有任务后，新程序在下次登录时启动。使用 `.\scripts\install_autostart.ps1 -Mode Check` 可检查注册状态。
+安装脚本通过 UAC 将经过 SHA-256 核对的程序复制到 `%ProgramFiles%\CaseSubscreen`，并将任务的启动路径和工作目录指向该受保护目录。使用 `.\scripts\deploy.ps1` 或在 Monolith Studio `04 · AUTOSTART & DEPLOY` 中点击 **UPDATE & RESTART**，可自动完成哈希校验、原子替换并无缝热重启至安装目录最新版本；使用 `.\scripts\install_autostart.ps1 -Mode Check` 可检查注册状态。

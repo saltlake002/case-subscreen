@@ -5,7 +5,10 @@ use crate::desktop_widget::WidgetHandle;
 use crate::serial_link::list_com_ports;
 use crate::sys_info::is_elevated;
 use crate::taskbar_pixel::{TaskbarHandle, TASKBAR_STYLE_NAMES};
-use crate::tray::{relaunch_elevated_async, run_autostart_script, ControlCmd, SharedState};
+use crate::tray::{
+    relaunch_elevated_async, run_autostart_script, run_deploy_update_script, ControlCmd,
+    SharedState,
+};
 use crate::widget_state::ACCENT_PRESETS;
 use std::cell::RefCell;
 use std::fs;
@@ -41,20 +44,25 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, IsWindow, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage,
-    HICON, HTCAPTION, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG,
-    SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_MINIMIZEBOX, WS_POPUP,
+    AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetMessageW, GetSystemMetrics, IsIconic, IsWindow,
+    LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, ASFW_ANY, HICON, HTCAPTION,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG, SM_CXICON,
+    SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN, SM_CYSMICON, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOW, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETICON, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_MINIMIZEBOX, WS_POPUP,
 };
 
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
 const STUDIO_W: f32 = 960.0;
-const STUDIO_H: f32 = 640.0;
+const STUDIO_H: f32 = 688.0;
 const TOP_H: f32 = 48.0;
 const RAIL_W: f32 = 212.0;
 
@@ -63,6 +71,7 @@ const WM_S_QUIT: u32 = WM_APP + 40;
 const WM_S_REFRESH: u32 = WM_APP + 43;
 const WM_S_FOCUS: u32 = WM_APP + 41;
 const WM_S_INVENTORY_READY: u32 = WM_APP + 42;
+const WM_S_STATUS: u32 = WM_APP + 44;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const DEFAULT_ESP_IDF_PYTHON: &str =
@@ -171,26 +180,29 @@ const TAB_RECTS: [RectF; 3] = [
     RectF::new(0.0, 196.0, RAIL_W, 64.0),
 ];
 
-// Tab 0 (APPEARANCE) geometry
+// Tab 0 (APPEARANCE) geometry — strict Swiss grid: 240..576 | 18px gutter | 594..930 (total 690px)
 fn face_rect(i: usize) -> RectF {
-    RectF::new(240.0 + (i as f32) * 175.0, 96.0, 165.0, 74.0)
+    RectF::new(240.0 + (i as f32) * 175.5, 98.0, 163.5, 72.0)
 }
 fn accent_rect(i: usize) -> RectF {
-    RectF::new(240.0 + (i as f32) * 140.0, 210.0, 130.0, 48.0)
+    RectF::new(240.0 + (i as f32) * 140.0, 220.0, 130.0, 44.0)
 }
-const SLIDER_CPU_ALERT: RectF = RectF::new(240.0, 316.0, 326.0, 26.0);
-const SLIDER_GPU_ALERT: RectF = RectF::new(240.0, 372.0, 326.0, 26.0);
-const SLIDER_BRIGHTNESS: RectF = RectF::new(602.0, 316.0, 328.0, 26.0);
+const SLIDER_CPU_ALERT: RectF = RectF::new(240.0, 334.0, 336.0, 24.0);
+const SLIDER_GPU_ALERT: RectF = RectF::new(240.0, 392.0, 336.0, 24.0);
+const SLIDER_BRIGHTNESS: RectF = RectF::new(594.0, 334.0, 336.0, 24.0);
 fn opacity_rect(i: usize) -> RectF {
-    RectF::new(602.0 + (i as f32) * 84.0, 370.0, 76.0, 30.0)
+    RectF::new(594.0 + (i as f32) * 86.0, 390.0, 78.0, 28.0)
 }
-const TOGGLE_TASKBAR: RectF = RectF::new(240.0, 438.0, 222.0, 38.0);
-const TOGGLE_TASKBAR_FS: RectF = RectF::new(472.0, 438.0, 222.0, 38.0);
-const BTN_TASKBAR_STYLE: RectF = RectF::new(704.0, 438.0, 226.0, 38.0);
-const TOGGLE_STRIP: RectF = RectF::new(240.0, 482.0, 336.0, 38.0);
-const TOGGLE_TOPMOST: RectF = RectF::new(594.0, 482.0, 336.0, 38.0);
-const TOGGLE_CLICKTHROUGH: RectF = RectF::new(240.0, 526.0, 336.0, 38.0);
-const TOGGLE_DEMO: RectF = RectF::new(594.0, 526.0, 336.0, 38.0);
+// Twin symmetrical 3-row module cards (y = 470..628)
+const CARD_TASKBAR: RectF = RectF::new(240.0, 470.0, 336.0, 158.0);
+const CARD_STRIP: RectF = RectF::new(594.0, 470.0, 336.0, 158.0);
+const TOGGLE_TASKBAR: RectF = RectF::new(241.0, 496.0, 334.0, 44.0);
+const TOGGLE_TASKBAR_FS: RectF = RectF::new(241.0, 540.0, 334.0, 44.0);
+const BTN_TASKBAR_STYLE: RectF = RectF::new(241.0, 584.0, 334.0, 43.0);
+const TOGGLE_STRIP: RectF = RectF::new(595.0, 496.0, 334.0, 44.0);
+const TOGGLE_TOPMOST: RectF = RectF::new(595.0, 540.0, 334.0, 44.0);
+const TOGGLE_CLICKTHROUGH: RectF = RectF::new(595.0, 584.0, 334.0, 43.0);
+const TOGGLE_DEMO: RectF = RectF::new(766.0, 646.0, 164.0, 28.0);
 
 // Tab 1 (DEVICE & LINK) geometry
 const BTN_RESCAN_USB: RectF = RectF::new(636.0, 356.0, 294.0, 38.0);
@@ -204,8 +216,9 @@ fn port_pill_rect(i: usize) -> RectF {
 const BTN_BACKUP_FLASH: RectF = RectF::new(240.0, 240.0, 336.0, 42.0);
 const BTN_RESTORE_FLASH: RectF = RectF::new(594.0, 240.0, 336.0, 42.0);
 const BTN_FLASH_MONOLITH: RectF = RectF::new(240.0, 384.0, 690.0, 44.0);
-const BTN_AUTOSTART_ON: RectF = RectF::new(240.0, 520.0, 336.0, 40.0);
-const BTN_AUTOSTART_OFF: RectF = RectF::new(594.0, 520.0, 336.0, 40.0);
+const BTN_UPDATE_INSTALL: RectF = RectF::new(240.0, 544.0, 222.0, 40.0);
+const BTN_AUTOSTART_ON: RectF = RectF::new(474.0, 544.0, 222.0, 40.0);
+const BTN_AUTOSTART_OFF: RectF = RectF::new(708.0, 544.0, 222.0, 40.0);
 
 #[derive(Clone)]
 pub struct StudioHandle {
@@ -237,6 +250,9 @@ impl StudioHandle {
     /// On-demand launch: posts async focus message to existing Studio window (never blocks caller thread)
     /// or spawns a fresh native Direct2D thread.
     pub fn open_or_focus(&self) {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
         let raw = self.hwnd_raw.load(Ordering::Acquire);
         if raw != 0 {
             let hwnd = HWND(raw as *mut _);
@@ -465,7 +481,7 @@ impl StudioRenderer {
         let Some(b) = self.brush.clone() else { return };
 
         let accent = hex_color(st.accent_rgb, 1.0);
-        let accent_soft = hex_color(st.accent_rgb, 0.16);
+        let accent_soft = hex_color(st.accent_rgb, 0.09);
         let hover = rt_state.hover;
 
         unsafe {
@@ -535,9 +551,19 @@ impl StudioRenderer {
 
         let m = st.metrics;
         let quick = if m.fps > 0.5 {
-            format!("CPU {:.0}°C  ·  GPU {:.0}°C  ·  {:.0} FPS", m.cpu_temp, m.gpu_temp, m.reading(crate::metrics::FPS,m.fps))
+            format!(
+                "CPU {:.0}°C  ·  GPU {:.0}°C  ·  {:.0} FPS",
+                m.reading(crate::metrics::CPU_TEMP, m.cpu_temp),
+                m.reading(crate::metrics::GPU_TEMP, m.gpu_temp),
+                m.reading(crate::metrics::FPS, m.fps)
+            )
         } else {
-            format!("CPU {:.0}°C  ·  GPU {:.0}°C  ·  {:.0}W", m.cpu_temp, m.gpu_temp, m.total_power())
+            format!(
+                "CPU {:.0}°C  ·  GPU {:.0}°C  ·  {:.0}W",
+                m.reading(crate::metrics::CPU_TEMP, m.cpu_temp),
+                m.reading(crate::metrics::GPU_TEMP, m.gpu_temp),
+                m.total_power()
+            )
         };
         self.text(
             &rt,
@@ -615,13 +641,13 @@ impl StudioRenderer {
         }
 
         // Left rail bottom hardware plate
-        self.line(&rt, &b, 16.0, 488.0, RAIL_W - 16.0, 488.0, COL_RULE, 1.0);
+        self.line(&rt, &b, 16.0, 534.0, RAIL_W - 16.0, 534.0, COL_RULE, 1.0);
         self.text(
             &rt,
             &b,
             &self.fonts.section,
             "HARDWARE",
-            RectF::new(20.0, 498.0, 170.0, 18.0),
+            RectF::new(20.0, 544.0, 170.0, 18.0),
             COL_MUTED,
             Align::Left,
             true,
@@ -637,7 +663,7 @@ impl StudioRenderer {
             ("CORE", "NATIVE D2D", COL_MUTED),
         ];
         for (idx, (k, v, vc)) in rows.iter().enumerate() {
-            let y = 524.0 + (idx as f32) * 24.0;
+            let y = 570.0 + (idx as f32) * 24.0;
             self.text(&rt, &b, &self.fonts.mono_sm, k, RectF::new(20.0, y, 48.0, 20.0), COL_MUTED, Align::Left, true);
             self.text(&rt, &b, &self.fonts.mono_sm, v, RectF::new(68.0, y, 128.0, 20.0), *vc, Align::Right, true);
         }
@@ -715,16 +741,57 @@ impl StudioRenderer {
 
         let cy = rect.y + rect.h * 0.5;
         let fill_w = (rect.w * frac.clamp(0.0, 1.0)).max(2.0);
-        self.fill_rect(rt, b, RectF::new(rect.x, cy - 2.0, rect.w, 4.0), COL_TRACK);
-        self.fill_rect(rt, b, RectF::new(rect.x, cy - 2.0, fill_w, 4.0), accent);
+        self.fill_rect(rt, b, RectF::new(rect.x, cy - 1.5, rect.w, 3.0), COL_TRACK);
+        self.fill_rect(rt, b, RectF::new(rect.x, cy - 1.5, fill_w, 3.0), accent);
 
-        // Crisp rectangular Braun thumb
-        let tx = (rect.x + fill_w - 5.0).clamp(rect.x, rect.x + rect.w - 10.0);
-        self.fill_rect(rt, b, RectF::new(tx, cy - 9.0, 10.0, 18.0), COL_WHITE);
-        self.stroke_rect(rt, b, RectF::new(tx, cy - 9.0, 10.0, 18.0), COL_BG, 1.0);
+        // Sleek machined Braun slider cap
+        let tx = (rect.x + fill_w - 3.5).clamp(rect.x, rect.x + rect.w - 7.0);
+        self.fill_rect(rt, b, RectF::new(tx, cy - 8.0, 7.0, 16.0), COL_WHITE);
+        self.stroke_rect(rt, b, RectF::new(tx, cy - 8.0, 7.0, 16.0), COL_BG, 1.0);
     }
 
-    fn draw_toggle(
+    fn draw_rocker(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        b: &ID2D1SolidColorBrush,
+        x: f32,
+        y: f32,
+        on: bool,
+        dimmed: bool,
+        accent: D2D1_COLOR_F,
+    ) {
+        let track = RectF::new(x, y, 36.0, 18.0);
+        let on_col = if dimmed {
+            D2D1_COLOR_F {
+                r: accent.r,
+                g: accent.g,
+                b: accent.b,
+                a: 0.34,
+            }
+        } else {
+            accent
+        };
+        self.fill_rect(rt, b, track, if on { on_col } else { COL_TRACK });
+        if !on {
+            self.stroke_rect(rt, b, track, if dimmed { COL_RULE_DIM } else { COL_RULE }, 1.0);
+        }
+        let thumb_x = if on { x + 21.0 } else { x + 3.0 };
+        let thumb_col = if on {
+            if dimmed { COL_SILVER } else { COL_WHITE }
+        } else if dimmed {
+            COL_DIM
+        } else {
+            COL_MUTED
+        };
+        self.fill_rect(
+            rt,
+            b,
+            RectF::new(thumb_x, y + 3.0, 12.0, 12.0),
+            thumb_col,
+        );
+    }
+
+    fn draw_panel_row_toggle(
         &self,
         rt: &ID2D1HwndRenderTarget,
         b: &ID2D1SolidColorBrush,
@@ -733,18 +800,27 @@ impl StudioRenderer {
         sub: &str,
         on: bool,
         hov: bool,
+        dimmed: bool,
         accent: D2D1_COLOR_F,
     ) {
-        let bg = if hov { COL_HOVER } else { COL_SURFACE };
-        self.fill_rect(rt, b, r, bg);
-        self.stroke_rect(rt, b, r, if on { accent } else { COL_RULE }, 1.0);
+        if hov {
+            self.fill_rect(rt, b, r, COL_HOVER);
+        }
+        let title_col = if dimmed {
+            if hov { COL_SILVER } else { COL_MUTED }
+        } else if on || hov {
+            COL_WHITE
+        } else {
+            COL_SILVER
+        };
+        let sub_col = if dimmed { COL_DIM } else { COL_MUTED };
         self.text(
             rt,
             b,
             &self.fonts.body_semi,
             title,
-            RectF::new(r.x + 12.0, r.y + 3.0, r.w - 92.0, 17.0),
-            COL_WHITE,
+            RectF::new(r.x + 14.0, r.y + 6.0, r.w - 72.0, 17.0),
+            title_col,
             Align::Left,
             true,
         );
@@ -753,25 +829,12 @@ impl StudioRenderer {
             b,
             &self.fonts.small,
             sub,
-            RectF::new(r.x + 12.0, r.y + 19.0, r.w - 92.0, 16.0),
-            COL_MUTED,
+            RectF::new(r.x + 14.0, r.y + 23.0, r.w - 72.0, 16.0),
+            sub_col,
             Align::Left,
             true,
         );
-
-        // Sharp geometric ON/OFF pill
-        let sw = RectF::new(r.x + r.w - 64.0, r.y + (r.h - 22.0) * 0.5, 52.0, 22.0);
-        self.fill_rect(rt, b, sw, if on { accent } else { COL_TRACK });
-        self.text(
-            rt,
-            b,
-            &self.fonts.mono_sm,
-            if on { "ON" } else { "OFF" },
-            sw,
-            if on { COL_BG } else { COL_MUTED },
-            Align::Center,
-            true,
-        );
+        self.draw_rocker(rt, b, r.x + r.w - 50.0, r.y + (r.h - 18.0) * 0.5, on, dimmed, accent);
     }
 
     fn draw_button(
@@ -842,31 +905,31 @@ impl StudioRenderer {
             let active = st.widget_active_face as usize == i;
             let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
             self.fill_rect(rt, b, r, if active { accent_soft } else if hov { COL_HOVER } else { COL_SURFACE });
-            self.stroke_rect(rt, b, r, if active { accent } else { COL_RULE }, 1.0);
+            self.stroke_rect(rt, b, r, if active { COL_SILVER } else { COL_RULE }, 1.0);
             if active {
-                self.fill_rect(rt, b, RectF::new(r.x, r.y, r.w, 3.0), accent);
+                self.fill_rect(rt, b, RectF::new(r.x, r.y, r.w, 2.5), accent);
             }
-            self.text(rt, b, &self.fonts.mono_sm, num, RectF::new(r.x + 12.0, r.y + 12.0, 28.0, 16.0), if active { accent } else { COL_MUTED }, Align::Left, true);
-            self.text(rt, b, &self.fonts.body_semi, name, RectF::new(r.x + 12.0, r.y + 28.0, r.w - 24.0, 20.0), COL_WHITE, Align::Left, true);
-            self.text(rt, b, &self.fonts.small, desc, RectF::new(r.x + 12.0, r.y + 49.0, r.w - 24.0, 16.0), COL_MUTED, Align::Left, true);
+            self.text(rt, b, &self.fonts.mono_sm, num, RectF::new(r.x + 12.0, r.y + 11.0, 28.0, 16.0), if active { accent } else { COL_MUTED }, Align::Left, true);
+            self.text(rt, b, &self.fonts.body_semi, name, RectF::new(r.x + 12.0, r.y + 27.0, r.w - 24.0, 20.0), COL_WHITE, Align::Left, true);
+            self.text(rt, b, &self.fonts.small, desc, RectF::new(r.x + 12.0, r.y + 47.0, r.w - 24.0, 16.0), COL_MUTED, Align::Left, true);
         }
 
         // 02 ACCENT PALETTE
-        self.draw_section_header(rt, b, 182.0, "02 · SIGNAL ACCENT / 主题信号色", "SAVED TO WIDGET.INI");
+        self.draw_section_header(rt, b, 188.0, "02 · SIGNAL ACCENT / 主题信号色", "SAVED TO WIDGET.INI");
         for (i, (rgb, name)) in ACCENT_PRESETS.iter().enumerate() {
             let r = accent_rect(i);
             let active = (st.accent_rgb & 0x00FF_FFFF) == *rgb;
             let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
             let sw_col = hex_color(*rgb, 1.0);
             self.fill_rect(rt, b, r, if active { COL_ACTIVE } else if hov { COL_HOVER } else { COL_SURFACE });
-            self.stroke_rect(rt, b, r, if active { sw_col } else { COL_RULE }, 1.0);
-            self.fill_rect(rt, b, RectF::new(r.x + 12.0, r.y + 17.0, 14.0, 14.0), sw_col);
+            self.stroke_rect(rt, b, r, if active { COL_SILVER } else { COL_RULE }, 1.0);
+            self.fill_rect(rt, b, RectF::new(r.x + 12.0, r.y + 16.0, 12.0, 12.0), sw_col);
             self.text(
                 rt,
                 b,
                 &self.fonts.mono_sm,
                 name,
-                RectF::new(r.x + 34.0, r.y, r.w - 40.0, r.h),
+                RectF::new(r.x + 32.0, r.y, r.w - 38.0, r.h),
                 if active { COL_WHITE } else { COL_SILVER },
                 Align::Left,
                 true,
@@ -876,8 +939,8 @@ impl StudioRenderer {
             }
         }
 
-        // 03 THERMAL ALERTS & BRIGHTNESS
-        self.draw_section_header(rt, b, 270.0, "03 · THERMAL ALERTS & LUMINANCE / 温控预警与亮度", "DRAG SLIDERS");
+        // 03 THERMAL ALERTS & BRIGHTNESS (exact same 240..576 | 594..930 grid)
+        self.draw_section_header(rt, b, 282.0, "03 · THERMAL & LUMINANCE / 温控预警与亮度", "DRAG SLIDERS");
         let cpu_t = st.cpu_alert_c.clamp(60, 100);
         let gpu_t = st.gpu_alert_c.clamp(60, 100);
         let br = st.widget_brightness.clamp(15, 100);
@@ -914,7 +977,7 @@ impl StudioRenderer {
             b,
             &self.fonts.small,
             "桌面悬浮副屏不透明度",
-            RectF::new(602.0, 350.0, 220.0, 18.0),
+            RectF::new(594.0, 371.0, 220.0, 18.0),
             COL_SILVER,
             Align::Left,
             true,
@@ -924,8 +987,11 @@ impl StudioRenderer {
             let r = opacity_rect(i);
             let active = st.widget_opacity == *pct;
             let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
-            self.fill_rect(rt, b, r, if active { accent_soft } else if hov { COL_HOVER } else { COL_SURFACE });
-            self.stroke_rect(rt, b, r, if active { accent } else { COL_RULE }, 1.0);
+            self.fill_rect(rt, b, r, if active { COL_ACTIVE } else if hov { COL_HOVER } else { COL_SURFACE });
+            self.stroke_rect(rt, b, r, if active { COL_SILVER } else { COL_RULE }, 1.0);
+            if active {
+                self.fill_rect(rt, b, RectF::new(r.x, r.y + r.h - 2.0, r.w, 2.0), accent);
+            }
             self.text(
                 rt,
                 b,
@@ -938,112 +1004,150 @@ impl StudioRenderer {
             );
         }
 
-        // 04 DESKTOP & TASKBAR CONTROLS
+        // 04 DISPLAY MODULES — Twin symmetrical 3-row panels (Taskbar Pixel Bar | Desktop Strip)
         let fs_hint = if st.taskbar_hide_fullscreen {
             "FULLSCREEN: AUTO-HIDE"
         } else {
             "FULLSCREEN: GAME HUD (CLICK-THROUGH)"
         };
-        self.draw_section_header(rt, b, 410.0, "04 · TASKBAR PIXEL BAR & DESKTOP STRIP / 任务栏像素条与竖屏浮窗", fs_hint);
-        self.draw_toggle(
-            rt,
-            b,
-            TOGGLE_TASKBAR,
-            "任务栏像素条",
-            "底部任务栏左侧",
+        self.draw_section_header(rt, b, 438.0, "04 · DISPLAY MODULES / 桌面显示模块", fs_hint);
+
+        // Left Panel: Taskbar Pixel Bar
+        self.fill_rect(rt, b, CARD_TASKBAR, COL_SURFACE);
+        self.fill_rect(rt, b, RectF::new(CARD_TASKBAR.x, CARD_TASKBAR.y, CARD_TASKBAR.w, 26.0), COL_RAIL);
+        self.line(rt, b, CARD_TASKBAR.x, CARD_TASKBAR.y + 26.0, CARD_TASKBAR.x + CARD_TASKBAR.w, CARD_TASKBAR.y + 26.0, COL_RULE_DIM, 1.0);
+        self.fill_rect(rt, b, RectF::new(CARD_TASKBAR.x + 14.0, CARD_TASKBAR.y + 10.0, 5.0, 5.0), if st.taskbar_visible { COL_GREEN } else { COL_DIM });
+        self.text(rt, b, &self.fonts.mono_sm, "TASKBAR PIXEL BAR · 任务栏像素条", RectF::new(CARD_TASKBAR.x + 26.0, CARD_TASKBAR.y, CARD_TASKBAR.w - 36.0, 26.0), COL_SILVER, Align::Left, true);
+
+        let tb_dim = !st.taskbar_visible;
+        self.draw_panel_row_toggle(
+            rt, b, TOGGLE_TASKBAR,
+            "任务栏像素条", "底部任务栏左侧常驻显示",
             st.taskbar_visible,
             hover.map(|(x, y)| TOGGLE_TASKBAR.contains(x, y)).unwrap_or(false),
+            false,
             accent,
         );
-        self.draw_toggle(
-            rt,
-            b,
-            TOGGLE_TASKBAR_FS,
-            "全屏保持显示",
-            "游戏内自动防误触穿透",
+        self.line(rt, b, CARD_TASKBAR.x + 14.0, 540.0, CARD_TASKBAR.x + CARD_TASKBAR.w - 14.0, 540.0, COL_RULE_DIM, 1.0);
+        self.draw_panel_row_toggle(
+            rt, b, TOGGLE_TASKBAR_FS,
+            "全屏游戏保持显示", "进入全屏自动防误触鼠标穿透",
             !st.taskbar_hide_fullscreen,
             hover.map(|(x, y)| TOGGLE_TASKBAR_FS.contains(x, y)).unwrap_or(false),
+            tb_dim,
             accent,
         );
-        // Taskbar background style cycler tile
+        self.line(rt, b, CARD_TASKBAR.x + 14.0, 584.0, CARD_TASKBAR.x + CARD_TASKBAR.w - 14.0, 584.0, COL_RULE_DIM, 1.0);
         {
             let r = BTN_TASKBAR_STYLE;
             let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
             let style_idx = (st.taskbar_style as usize).min(2);
-            self.fill_rect(rt, b, r, if hov { COL_HOVER } else { COL_SURFACE });
-            self.stroke_rect(rt, b, r, if hov { accent } else { COL_RULE }, 1.0);
-            self.text(rt, b, &self.fonts.body_semi, "像素底衬", RectF::new(r.x + 10.0, r.y + 3.0, r.w - 118.0, 17.0), COL_WHITE, Align::Left, true);
-            self.text(rt, b, &self.fonts.small, "点击切换风格", RectF::new(r.x + 10.0, r.y + 19.0, r.w - 118.0, 16.0), COL_MUTED, Align::Left, true);
-            let pill = RectF::new(r.x + r.w - 106.0, r.y + 8.0, 96.0, 22.0);
-            self.fill_rect(rt, b, pill, COL_ACTIVE);
-            self.stroke_rect(rt, b, pill, accent, 1.0);
-            self.text(rt, b, &self.fonts.mono_sm, TASKBAR_STYLE_NAMES[style_idx], pill, COL_WHITE, Align::Center, true);
+            if hov {
+                self.fill_rect(rt, b, r, COL_HOVER);
+            }
+            self.text(
+                rt,
+                b,
+                &self.fonts.body_semi,
+                "像素底衬风格",
+                RectF::new(r.x + 14.0, r.y + 6.0, r.w - 140.0, 17.0),
+                if tb_dim { if hov { COL_SILVER } else { COL_MUTED } } else { COL_WHITE },
+                Align::Left,
+                true,
+            );
+            self.text(
+                rt,
+                b,
+                &self.fonts.small,
+                "点击循环切换 3 种风格",
+                RectF::new(r.x + 14.0, r.y + 23.0, r.w - 140.0, 16.0),
+                if tb_dim { COL_DIM } else { COL_MUTED },
+                Align::Left,
+                true,
+            );
+            let pill = RectF::new(r.x + r.w - 118.0, r.y + 10.0, 104.0, 22.0);
+            self.fill_rect(rt, b, pill, if tb_dim { COL_RAIL } else { COL_ACTIVE });
+            self.stroke_rect(rt, b, pill, if hov { COL_SILVER } else if tb_dim { COL_RULE_DIM } else { COL_RULE }, 1.0);
+            self.text(
+                rt,
+                b,
+                &self.fonts.mono_sm,
+                &format!("{} ›", TASKBAR_STYLE_NAMES[style_idx]),
+                pill,
+                if tb_dim { COL_MUTED } else { COL_WHITE },
+                Align::Center,
+                true,
+            );
         }
-        self.draw_toggle(
-            rt,
-            b,
-            TOGGLE_STRIP,
-            "竖屏桌面悬浮副屏",
-            "440:1920 无框 Direct2D 副屏预览",
+        self.stroke_rect(rt, b, CARD_TASKBAR, COL_RULE, 1.0);
+
+        // Right Panel: Desktop Strip
+        self.fill_rect(rt, b, CARD_STRIP, COL_SURFACE);
+        self.fill_rect(rt, b, RectF::new(CARD_STRIP.x, CARD_STRIP.y, CARD_STRIP.w, 26.0), COL_RAIL);
+        self.line(rt, b, CARD_STRIP.x, CARD_STRIP.y + 26.0, CARD_STRIP.x + CARD_STRIP.w, CARD_STRIP.y + 26.0, COL_RULE_DIM, 1.0);
+        self.fill_rect(rt, b, RectF::new(CARD_STRIP.x + 14.0, CARD_STRIP.y + 10.0, 5.0, 5.0), if st.widget_visible { COL_GREEN } else { COL_DIM });
+        self.text(rt, b, &self.fonts.mono_sm, "DESKTOP STRIP · 440:1920 竖屏浮窗", RectF::new(CARD_STRIP.x + 26.0, CARD_STRIP.y, CARD_STRIP.w - 36.0, 26.0), COL_SILVER, Align::Left, true);
+
+        let strip_dim = !st.widget_visible;
+        self.draw_panel_row_toggle(
+            rt, b, TOGGLE_STRIP,
+            "竖屏桌面悬浮副屏", "无框 Direct2D 1:1 实时预览",
             st.widget_visible,
             hover.map(|(x, y)| TOGGLE_STRIP.contains(x, y)).unwrap_or(false),
+            false,
             accent,
         );
-        self.draw_toggle(
-            rt,
-            b,
-            TOGGLE_TOPMOST,
-            "竖屏副屏始终置顶",
-            "固定于普通应用窗口上方",
+        self.line(rt, b, CARD_STRIP.x + 14.0, 540.0, CARD_STRIP.x + CARD_STRIP.w - 14.0, 540.0, COL_RULE_DIM, 1.0);
+        self.draw_panel_row_toggle(
+            rt, b, TOGGLE_TOPMOST,
+            "始终置顶", "固定显示于普通应用窗口上方",
             st.widget_topmost,
             hover.map(|(x, y)| TOGGLE_TOPMOST.contains(x, y)).unwrap_or(false),
+            strip_dim,
             accent,
         );
-        self.draw_toggle(
-            rt,
-            b,
-            TOGGLE_CLICKTHROUGH,
-            "竖屏鼠标穿透（防误触）",
-            "点击直接穿透至底层窗口",
+        self.line(rt, b, CARD_STRIP.x + 14.0, 584.0, CARD_STRIP.x + CARD_STRIP.w - 14.0, 584.0, COL_RULE_DIM, 1.0);
+        self.draw_panel_row_toggle(
+            rt, b, TOGGLE_CLICKTHROUGH,
+            "鼠标穿透（防误触）", "点击直接穿透至底层窗口",
             st.widget_click_through,
             hover.map(|(x, y)| TOGGLE_CLICKTHROUGH.contains(x, y)).unwrap_or(false),
+            strip_dim,
             accent,
         );
-        self.draw_toggle(
-            rt,
-            b,
-            TOGGLE_DEMO,
-            "模拟演示模式 (DEMO)",
-            "输出平滑模拟曲线用于视觉预览",
-            st.demo_mode,
-            hover.map(|(x, y)| TOGGLE_DEMO.contains(x, y)).unwrap_or(false),
-            accent,
-        );
+        self.stroke_rect(rt, b, CARD_STRIP, COL_RULE, 1.0);
 
-        // 05 AUTO-DETECTED HARDWARE NAMEPLATE STRIP
-        self.line(rt, b, 240.0, 574.0, 930.0, 574.0, COL_RULE, 1.0);
+        // Footer utility strip: Hardware Nameplate + inline DEMO switch
+        self.line(rt, b, 240.0, 638.0, 930.0, 638.0, COL_RULE_DIM, 1.0);
         let cpu_full = if st.cpu_full.is_empty() { "AUTO-DETECTING..." } else { &st.cpu_full };
         let gpu_full = if st.gpu_full.is_empty() { "AUTO-DETECTING..." } else { &st.gpu_full };
         self.text(
             rt,
             b,
             &self.fonts.mono_sm,
-            &format!("AUTO NAMEPLATE  ·  CPU: {}   |   GPU: {}", cpu_full, gpu_full),
-            RectF::new(240.0, 582.0, 690.0, 20.0),
+            &format!("{}  ·  {}", cpu_full, gpu_full),
+            RectF::new(240.0, 648.0, 514.0, 22.0),
             COL_MUTED,
             Align::Left,
             true,
         );
-        self.text(
-            rt,
-            b,
-            &self.fonts.small,
-            "关闭控制中心即释放 Direct2D 渲染资源（任务栏像素条 & 采集守护常驻内存极低）",
-            RectF::new(240.0, 604.0, 690.0, 18.0),
-            COL_DIM,
-            Align::Left,
-            true,
-        );
+        {
+            let r = TOGGLE_DEMO;
+            let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+            self.fill_rect(rt, b, r, if hov { COL_HOVER } else { COL_SURFACE });
+            self.stroke_rect(rt, b, r, if hov { COL_SILVER } else { COL_RULE }, 1.0);
+            self.text(
+                rt,
+                b,
+                &self.fonts.mono_sm,
+                "DEMO 演示",
+                RectF::new(r.x + 12.0, r.y, r.w - 58.0, r.h),
+                if st.demo_mode || hov { COL_WHITE } else { COL_SILVER },
+                Align::Left,
+                true,
+            );
+            self.draw_rocker(rt, b, r.x + r.w - 44.0, r.y + (r.h - 18.0) * 0.5, st.demo_mode, false, accent);
+        }
     }
 
     fn draw_tab_device(
@@ -1203,8 +1307,8 @@ impl StudioRenderer {
         );
 
         // 03 LIVE PROTOCOL FRAME
-        self.draw_section_header(rt, b, 466.0, "03 · LIVE TELEMETRY FRAME / 实时下行协议帧 ($M)", "115200 8N1 · XOR CHECKSUM");
-        let frame_box = RectF::new(240.0, 498.0, 690.0, 74.0);
+        self.draw_section_header(rt, b, 474.0, "03 · LIVE TELEMETRY FRAME / 实时下行协议帧 ($M)", "115200 8N1 · XOR CHECKSUM");
+        let frame_box = RectF::new(240.0, 508.0, 690.0, 92.0);
         self.fill_rect(rt, b, frame_box, COL_RAIL);
         self.stroke_rect(rt, b, frame_box, COL_RULE, 1.0);
         let mut latency = {
@@ -1222,23 +1326,25 @@ impl StudioRenderer {
             b,
             &self.fonts.mono,
             frame_txt,
-            RectF::new(254.0, 501.0, 662.0, 47.0),
+            RectF::new(254.0, 514.0, 662.0, 44.0),
             COL_WHITE,
             Align::Left,
             true,
         );
+        self.line(rt, b, 254.0, 566.0, 916.0, 566.0, COL_RULE_DIM, 1.0);
+        self.text(rt, b, &self.fonts.mono_sm, &latency, RectF::new(254.0, 574.0, 662.0, 18.0), COL_SILVER, Align::Left, true);
 
+        self.line(rt, b, 240.0, 638.0, 930.0, 638.0, COL_RULE_DIM, 1.0);
         self.text(
             rt,
             b,
             &self.fonts.mono_sm,
             &rt_state.status_msg,
-            RectF::new(240.0, 586.0, 690.0, 22.0),
+            RectF::new(240.0, 648.0, 690.0, 22.0),
             accent,
             Align::Left,
             true,
         );
-        self.text(rt, b, &self.fonts.mono_sm, &latency, RectF::new(248.0, 551.0, 676.0, 16.0), COL_SILVER, Align::Left, true);
 
     }
 
@@ -1357,54 +1463,197 @@ impl StudioRenderer {
             Some(accent),
         );
 
-        // 04 WINDOWS AUTOSTART
-        self.draw_section_header(rt, b, 452.0, "04 · WINDOWS AUTOSTART / 开机最高权限静默自启", "TASK SCHEDULER");
+        // 04 WINDOWS AUTOSTART & DEPLOY
+        self.draw_section_header(
+            rt,
+            b,
+            462.0,
+            "04 · AUTOSTART & DEPLOY / 开机自启与安装件更新",
+            "PROGRAM FILES · SHA-256",
+        );
         let auto_txt = if rt_state.autostart_enabled {
-            "当前状态: 已启用 (CaseSubscreenAgent · 最高权限无 UAC 弹窗)"
+            "自启任务: 已启用 (CaseSubscreenAgent · 最高权限无 UAC)"
         } else {
-            "当前状态: 未启用（开机不会自动启动后台监控守护）"
+            "自启任务: 未启用（开机不会自动启动后台监控守护）"
         };
         self.text(
             rt,
             b,
             &self.fonts.small,
             auto_txt,
-            RectF::new(240.0, 484.0, 690.0, 22.0),
+            RectF::new(240.0, 492.0, 690.0, 20.0),
             if rt_state.autostart_enabled { COL_GREEN } else { COL_SILVER },
             Align::Left,
             true,
+        );
+        let deploy = rt_state.install_status;
+        let update_ready = deploy.update_available();
+        let (deploy_txt, deploy_col) = deploy.summary_line();
+        self.text(
+            rt,
+            b,
+            &self.fonts.mono_sm,
+            &deploy_txt,
+            RectF::new(240.0, 515.0, 690.0, 18.0),
+            deploy_col,
+            Align::Left,
+            true,
+        );
+        let update_lbl = if update_ready {
+            if deploy.installed_hash.is_none() {
+                "INSTALL TO PROGRAM FILES".to_string()
+            } else {
+                format!(
+                    "UPDATE & RESTART ({})",
+                    short_hash(deploy.candidate_hash.as_deref())
+                )
+            }
+        } else {
+            "UP TO DATE / 已是最新".to_string()
+        };
+        self.draw_button(
+            rt,
+            b,
+            BTN_UPDATE_INSTALL,
+            &update_lbl,
+            hover.map(|(x, y)| BTN_UPDATE_INSTALL.contains(x, y)).unwrap_or(false),
+            update_ready,
+            if update_ready { Some(accent) } else { None },
         );
         self.draw_button(
             rt,
             b,
             BTN_AUTOSTART_ON,
-            "ENABLE AUTOSTART / 启用开机静默自启",
+            if rt_state.autostart_enabled {
+                "AUTOSTART ON / 已启用自启"
+            } else {
+                "ENABLE AUTOSTART / 启用自启"
+            },
             hover.map(|(x, y)| BTN_AUTOSTART_ON.contains(x, y)).unwrap_or(false),
-            true,
-            if !rt_state.autostart_enabled { Some(accent) } else { None },
+            !rt_state.autostart_enabled,
+            if !rt_state.autostart_enabled && !update_ready { Some(accent) } else { None },
         );
         self.draw_button(
             rt,
             b,
             BTN_AUTOSTART_OFF,
-            "DISABLE AUTOSTART / 取消开机自启",
+            "DISABLE / 取消自启",
             hover.map(|(x, y)| BTN_AUTOSTART_OFF.contains(x, y)).unwrap_or(false),
             rt_state.autostart_enabled,
             None,
         );
 
         // Status line at bottom
-        self.line(rt, b, 240.0, 578.0, 930.0, 578.0, COL_RULE_DIM, 1.0);
+        self.line(rt, b, 240.0, 638.0, 930.0, 638.0, COL_RULE_DIM, 1.0);
         self.text(
             rt,
             b,
             &self.fonts.mono_sm,
             &rt_state.status_msg,
-            RectF::new(240.0, 588.0, 690.0, 24.0),
+            RectF::new(240.0, 648.0, 690.0, 22.0),
             accent,
             Align::Left,
             true,
         );
+    }
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+struct InstallStatus {
+    running_in_install_dir: bool,
+    running_hash: Option<String>,
+    installed_hash: Option<String>,
+    candidate_path: Option<PathBuf>,
+    candidate_hash: Option<String>,
+}
+
+fn short_hash(h: Option<&str>) -> &str {
+    match h {
+        Some(s) if s.len() >= 8 => &s[..8],
+        Some(s) => s,
+        None => "--------",
+    }
+}
+
+impl InstallStatus {
+    fn from_paths(
+        running_path: Option<PathBuf>,
+        installed_path: Option<PathBuf>,
+        dev_release_path: Option<PathBuf>,
+        hash_fn: impl Fn(&Path) -> Option<String>,
+    ) -> Self {
+        let running_hash = running_path.as_deref().and_then(&hash_fn);
+        let installed_hash = installed_path.as_deref().and_then(&hash_fn);
+        let running_in_install_dir = match (&running_path, &installed_path) {
+            (Some(r), Some(i)) => {
+                r.to_string_lossy().eq_ignore_ascii_case(&i.to_string_lossy())
+            }
+            _ => false,
+        };
+        let (candidate_path, candidate_hash) = if !running_in_install_dir {
+            (running_path, running_hash.clone())
+        } else if let Some(dev) = dev_release_path {
+            let h = hash_fn(&dev);
+            if h.is_some() {
+                (Some(dev), h)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        Self {
+            running_in_install_dir,
+            running_hash,
+            installed_hash,
+            candidate_path,
+            candidate_hash,
+        }
+    }
+
+    fn update_available(&self) -> bool {
+        self.candidate_path.is_some()
+            && self.candidate_hash.is_some()
+            && self.candidate_hash != self.installed_hash
+    }
+
+    fn summary_line(&self) -> (String, D2D1_COLOR_F) {
+        let cur = short_hash(self.running_hash.as_deref());
+        let inst = short_hash(self.installed_hash.as_deref());
+        let cand = short_hash(self.candidate_hash.as_deref());
+        if self.update_available() {
+            if self.installed_hash.is_none() {
+                (
+                    format!("安装目录尚无副本 · 可部署当前/新构建 ({cand}) 到 Program Files 并热重启"),
+                    COL_AMBER,
+                )
+            } else if self.running_in_install_dir {
+                (
+                    format!("发现本地新构建 {cand}（当前安装件 {inst}）· 点击左侧原子替换并热重启"),
+                    COL_AMBER,
+                )
+            } else {
+                (
+                    format!("当前正从开发目录运行 ({cur})，与安装件 ({inst}) 不同 · 点击左侧更新"),
+                    COL_AMBER,
+                )
+            }
+        } else if self.installed_hash.is_some() {
+            let loc = if self.running_in_install_dir {
+                "Program Files"
+            } else {
+                "开发目录（已同步）"
+            };
+            (
+                format!("安装件已是最新 · SHA256: {inst} · 运行位置: {loc}"),
+                COL_MUTED,
+            )
+        } else {
+            (
+                format!("尚未部署到 Program Files · 当前运行 SHA256: {cur}"),
+                COL_MUTED,
+            )
+        }
     }
 }
 
@@ -1416,6 +1665,7 @@ struct InventorySnapshot {
     latest_backup_path: Option<PathBuf>,
     firmware_kb: Option<f64>,
     autostart_enabled: bool,
+    install_status: InstallStatus,
 }
 
 struct StudioRuntime {
@@ -1428,6 +1678,7 @@ struct StudioRuntime {
     renderer: StudioRenderer,
     tab: usize,
     hover: Option<(f32, f32)>,
+    tracking_leave: bool,
     last_hover_inv: Instant,
     dragging: DragSlider,
     is_admin: bool,
@@ -1439,8 +1690,10 @@ struct StudioRuntime {
     latest_backup_path: Option<PathBuf>,
     firmware_kb: Option<f64>,
     autostart_enabled: bool,
+    install_status: InstallStatus,
     inv_box: Arc<Mutex<InventorySnapshot>>,
     inv_busy: Arc<AtomicBool>,
+    pending_status: Arc<Mutex<Option<String>>>,
     status_msg: String,
     last_sample: u64,
 }
@@ -1514,6 +1767,19 @@ fn collect_inventory_blocking(project_root: &Path) -> InventorySnapshot {
         .ok()
         .map(|m| (m.len() as f64) / 1024.0);
     let autostart_enabled = check_autostart_enabled();
+    let installed_exe = crate::program_files()
+        .map(|p| p.join("CaseSubscreen").join("case-subscreen-agent.exe"));
+    let dev_release = project_root
+        .join("host-agent-rs")
+        .join("target")
+        .join("release")
+        .join("case-subscreen-agent.exe");
+    let install_status = InstallStatus::from_paths(
+        std::env::current_exe().ok(),
+        installed_exe,
+        Some(dev_release),
+        crate::windows_process::sha256_file_hex,
+    );
 
     InventorySnapshot {
         com_ports,
@@ -1522,6 +1788,7 @@ fn collect_inventory_blocking(project_root: &Path) -> InventorySnapshot {
         latest_backup_path,
         firmware_kb,
         autostart_enabled,
+        install_status,
     }
 }
 
@@ -1587,11 +1854,47 @@ impl StudioRuntime {
         self.latest_backup_path = snap.latest_backup_path;
         self.firmware_kb = snap.firmware_kb;
         self.autostart_enabled = snap.autostart_enabled;
+        self.install_status = snap.install_status;
 
         if let Some(ref sel) = self.selected_port {
             if !self.com_ports.iter().any(|(p, _)| p == sel) {
                 self.selected_port = None;
             }
+        }
+        if self.selected_port.is_none() {
+            let linked = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .connected_port
+                .clone();
+            if let Some(ref lp) = linked {
+                if self.com_ports.iter().any(|(p, _)| p == lp.as_ref()) {
+                    self.selected_port = Some(lp.to_string());
+                }
+            }
+            if self.selected_port.is_none() {
+                let usb_ports: Vec<&String> = self
+                    .com_ports
+                    .iter()
+                    .filter(|(_, is_usb)| *is_usb)
+                    .map(|(p, _)| p)
+                    .collect();
+                if usb_ports.len() == 1 {
+                    self.selected_port = Some(usb_ports[0].clone());
+                } else if self.com_ports.len() == 1 {
+                    self.selected_port = Some(self.com_ports[0].0.clone());
+                }
+            }
+        }
+        if self.status_msg.starts_with("正在后台刷新")
+            || self.status_msg.starts_with("已触发后台 USB")
+        {
+            self.status_msg = if self.com_ports.is_empty() {
+                "刷新完成 · 暂未检测到可用 COM 串口".to_string()
+            } else {
+                format!("刷新完成 · 检测到 {} 个可用 COM 串口", self.com_ports.len())
+            };
         }
     }
 
@@ -1786,8 +2089,8 @@ impl StudioRuntime {
                     return act;
                 }
                 if BTN_ELEVATE_ADMIN.contains(lx, ly) && !self.is_admin {
-                    relaunch_elevated_async(self.tx.clone());
-                    self.status_msg = "已弹出 UAC 提权确认（同意后自动以管理员重启，取消则继续运行）".to_string();
+                    relaunch_elevated_async(self.tx.clone(), true);
+                    self.status_msg = "已弹出 UAC 提权确认（同意后自动以管理员重启并恢复控制中心）".to_string();
                     act.invalidate = true;
                     return act;
                 }
@@ -1857,6 +2160,8 @@ impl StudioRuntime {
                         } else {
                             self.status_msg = format!("未找到恢复脚本: {}", script.display());
                         }
+                    } else {
+                        self.status_msg = "请先连接 ESP32-P4 并选择一个 COM 串口".to_string();
                     }
                     act.invalidate = true;
                     return act;
@@ -1894,7 +2199,47 @@ impl StudioRuntime {
                     act.invalidate = true;
                     return act;
                 }
-                if BTN_AUTOSTART_ON.contains(lx, ly) {
+                if BTN_UPDATE_INSTALL.contains(lx, ly) && self.install_status.update_available() {
+                    if let (Some(src), Some(hash)) = (
+                        self.install_status.candidate_path.clone(),
+                        self.install_status.candidate_hash.clone(),
+                    ) {
+                        let old_short = short_hash(self.install_status.installed_hash.as_deref()).to_string();
+                        let new_short = short_hash(Some(&hash)).to_string();
+                        let enable_auto = self.autostart_enabled;
+                        let pending = Arc::clone(&self.pending_status);
+                        let hwnd_raw = self.hwnd.0 as isize;
+                        thread::spawn(move || {
+                            let prompt = format!(
+                                "确认将新构建原子部署到 Program Files 并热重启？\n\n源文件: {}\n目标: C:\\Program Files\\CaseSubscreen\\case-subscreen-agent.exe\n版本变更: {} -> {}\nSHA-256: {}",
+                                src.display(),
+                                old_short,
+                                new_short,
+                                hash
+                            );
+                            if crate::windows_process::confirm(&prompt) {
+                                run_deploy_update_script(src, hash, enable_auto, true);
+                            } else {
+                                *pending.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some("已取消安装件更新".to_string());
+                                let hwnd = HWND(hwnd_raw as *mut _);
+                                unsafe {
+                                    if IsWindow(hwnd).as_bool() {
+                                        let _ = PostMessageW(hwnd, WM_S_STATUS, WPARAM(0), LPARAM(0));
+                                    }
+                                }
+                            }
+                        });
+                        self.status_msg = format!(
+                            "等待确认更新安装件 ({} -> {})，确认后将校验哈希并无缝热重启",
+                            short_hash(self.install_status.installed_hash.as_deref()),
+                            short_hash(self.install_status.candidate_hash.as_deref())
+                        );
+                    }
+                    act.invalidate = true;
+                    return act;
+                }
+                if BTN_AUTOSTART_ON.contains(lx, ly) && !self.autostart_enabled {
                     run_autostart_script(true);
                     self.status_msg = "已请求注册开机静默自启任务（若弹出 UAC 请允许，约 2 秒后自动刷新）".to_string();
                     act.invalidate = true;
@@ -1930,6 +2275,7 @@ struct StudioView<'a> {
     latest_backup: Option<(&'a str, f64)>,
     firmware_kb: Option<f64>,
     autostart_enabled: bool,
+    install_status: &'a InstallStatus,
     status_msg: &'a str,
 }
 
@@ -1988,6 +2334,7 @@ unsafe extern "system" fn studio_wnd_proc(
                             latest_backup: rt.latest_backup.as_ref().map(|(n, m)| (n.as_str(), *m)),
                             firmware_kb: rt.firmware_kb,
                             autostart_enabled: rt.autostart_enabled,
+                            install_status: &rt.install_status,
                             status_msg: &rt.status_msg,
                         };
                         rt.renderer.draw_view(rt.hwnd, w, h, &view, &st);
@@ -2016,7 +2363,7 @@ unsafe extern "system" fn studio_wnd_proc(
                             let seq = rt.state.lock().unwrap_or_else(|e| e.into_inner()).sample_count;
                             let changed = seq != rt.last_sample;
                             rt.last_sample = seq;
-                            Some(changed && rt.tab != 2)
+                            Some(changed)
                         })
                         .unwrap_or(false)
                 });
@@ -2041,8 +2388,26 @@ unsafe extern "system" fn studio_wnd_proc(
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
+        WM_S_STATUS => {
+            STUDIO_RT.with(|cell| {
+                if let Ok(mut g) = cell.try_borrow_mut() {
+                    if let Some(rt) = g.as_mut() {
+                        if let Some(msg) = rt.pending_status.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                            rt.status_msg = msg;
+                        }
+                    }
+                }
+            });
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_S_FOCUS => {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
@@ -2062,11 +2427,13 @@ unsafe extern "system" fn studio_wnd_proc(
         WM_MOUSEMOVE => {
             let mx = (lparam.0 & 0xFFFF) as i16 as i32;
             let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let act = STUDIO_RT.with(|cell| {
+            let (need_track, act) = STUDIO_RT.with(|cell| {
                 cell.try_borrow_mut()
                     .ok()
                     .and_then(|mut g| {
                         let rt = g.as_mut()?;
+                        let need_track = !rt.tracking_leave;
+                        rt.tracking_leave = true;
                         let (lx, ly) = rt.client_to_logical(mx, my);
                         rt.hover = Some((lx, ly));
                         let is_drag = rt.dragging != DragSlider::None;
@@ -2080,14 +2447,42 @@ unsafe extern "system" fn studio_wnd_proc(
                         if should_inv {
                             rt.last_hover_inv = Instant::now();
                         }
-                        Some(StudioWinAction {
-                            invalidate: should_inv,
-                            ..Default::default()
-                        })
+                        Some((
+                            need_track,
+                            StudioWinAction {
+                                invalidate: should_inv,
+                                ..Default::default()
+                            },
+                        ))
                     })
-                    .unwrap_or_default()
+                    .unwrap_or((false, StudioWinAction::default()))
             });
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
             apply_studio_action(hwnd, act);
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let had_hover = STUDIO_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        let rt = g.as_mut()?;
+                        rt.tracking_leave = false;
+                        Some(rt.hover.take().is_some())
+                    })
+                    .unwrap_or(false)
+            });
+            if had_hover {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -2292,6 +2687,7 @@ fn run_studio_thread(
         renderer,
         tab: 0,
         hover: None,
+        tracking_leave: false,
         last_hover_inv: Instant::now(),
         dragging: DragSlider::None,
         is_admin: is_elevated(),
@@ -2303,8 +2699,10 @@ fn run_studio_thread(
         latest_backup_path: None,
         firmware_kb: None,
         autostart_enabled: false,
+        install_status: InstallStatus::default(),
         inv_box: Arc::new(Mutex::new(InventorySnapshot::default())),
         inv_busy: Arc::new(AtomicBool::new(false)),
+        pending_status: Arc::new(Mutex::new(None)),
         status_msg: "READY · 所有更改均实时生效并持久化保存".to_string(),
         last_sample: 0,
     };
@@ -2339,4 +2737,44 @@ fn run_studio_thread(
         }
     });
     unsafe { CoUninitialize() };
+}
+
+#[cfg(test)]
+mod deploy_tests {
+    use super::*;
+
+    #[test]
+    fn install_status_detects_dev_and_installed_updates() {
+        let pf = PathBuf::from(r"C:\Program Files\CaseSubscreen\case-subscreen-agent.exe");
+        let dev = PathBuf::from(r"D:\Project\case-subscreen\host-agent-rs\target\release\case-subscreen-agent.exe");
+
+        // 1. Running from Program Files, newer dev build exists
+        let st = InstallStatus::from_paths(Some(pf.clone()), Some(pf.clone()), Some(dev.clone()), |p| {
+            if p == pf { Some("AAAA1111".into()) } else { Some("BBBB2222".into()) }
+        });
+        assert!(st.running_in_install_dir);
+        assert!(st.update_available());
+        assert_eq!(st.candidate_path.as_deref(), Some(dev.as_path()));
+
+        // 2. Running from Program Files, already matches dev build
+        let st = InstallStatus::from_paths(Some(pf.clone()), Some(pf.clone()), Some(dev.clone()), |_| {
+            Some("BBBB2222".into())
+        });
+        assert!(st.running_in_install_dir);
+        assert!(!st.update_available());
+
+        // 3. Running directly from dev build, Program Files has older build
+        let st = InstallStatus::from_paths(Some(dev.clone()), Some(pf.clone()), Some(dev.clone()), |p| {
+            if p == pf { Some("AAAA1111".into()) } else { Some("CCCC3333".into()) }
+        });
+        assert!(!st.running_in_install_dir);
+        assert!(st.update_available());
+        assert_eq!(st.candidate_path.as_deref(), Some(dev.as_path()));
+
+        // 4. Program Files not installed yet
+        let st = InstallStatus::from_paths(Some(dev.clone()), Some(pf.clone()), Some(dev.clone()), |p| {
+            if p == pf { None } else { Some("CCCC3333".into()) }
+        });
+        assert!(st.update_available());
+    }
 }

@@ -14,17 +14,18 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
-    SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA, WM_APP,
-    WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, IsIconic,
+    IsWindowVisible, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, UpdateLayeredWindow, ASFW_ANY, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST,
+    IDC_ARROW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, ULW_ALPHA, WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const LOGICAL_W_FULL: usize = 604;
@@ -746,6 +747,8 @@ struct TaskbarRuntime {
     last_sample_count: u64,
     last_render_key: Option<RenderKey>,
     dragging: bool,
+    drag_moved: bool,
+    drag_start_x: i32,
     in_menu: bool,
     drag_offset_x: i32,
     cur_x: i32,
@@ -1221,6 +1224,7 @@ unsafe fn show_taskbar_menu(
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);
     let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
 }
 
@@ -1253,6 +1257,8 @@ unsafe extern "system" fn taskbar_wnd_proc(
                         let rt = g.as_mut()?;
                         if !rt.prefs.taskbar_locked {
                             rt.dragging = true;
+                            rt.drag_moved = false;
+                            rt.drag_start_x = pt.x;
                             rt.drag_offset_x = pt.x - rt.cur_x;
                             Some(TbWinAction {
                                 capture: Some(true),
@@ -1276,6 +1282,10 @@ unsafe extern "system" fn taskbar_wnd_proc(
                     .and_then(|mut g| {
                         let rt = g.as_mut()?;
                         if rt.dragging {
+                            if !rt.drag_moved && (pt.x - rt.drag_start_x).abs() < 4 {
+                                return None;
+                            }
+                            rt.drag_moved = true;
                             let (tb_l, tb_r) = if let Some((_, rc)) = query_taskbar_rect() {
                                 (rc.left, rc.right)
                             } else {
@@ -1302,9 +1312,13 @@ unsafe extern "system" fn taskbar_wnd_proc(
                     .and_then(|mut g| {
                         let rt = g.as_mut()?;
                         if rt.dragging {
+                            let moved = rt.drag_moved;
                             rt.dragging = false;
-                            rt.prefs.taskbar_x = rt.cur_x;
-                            rt.prefs.save_taskbar_fields();
+                            rt.drag_moved = false;
+                            if moved {
+                                rt.prefs.taskbar_x = rt.cur_x;
+                                rt.prefs.save_taskbar_fields();
+                            }
                             Some(TbWinAction {
                                 capture: Some(false),
                                 ..Default::default()
@@ -1323,12 +1337,14 @@ unsafe extern "system" fn taskbar_wnd_proc(
                 if let Ok(mut g) = cell.try_borrow_mut() {
                     if let Some(rt) = g.as_mut() {
                         rt.dragging = false;
+                        rt.drag_moved = false;
                     }
                 }
             });
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
             TB_RT.with(|cell| {
                 if let Ok(g) = cell.try_borrow() {
                     if let Some(rt) = g.as_ref() {
@@ -1417,6 +1433,7 @@ unsafe extern "system" fn taskbar_wnd_proc(
                                 a.render_now = true;
                             }
                             TCMD_OPEN_STUDIO => {
+                                let _ = AllowSetForegroundWindow(ASFW_ANY);
                                 let _ = rt.tx.send(ControlCmd::OpenStudio);
                             }
                             TCMD_HIDE => {
@@ -1631,6 +1648,8 @@ fn run_taskbar_thread(
         history_clock:std::time::Instant::now(),
         last_render_key: None,
         dragging: false,
+        drag_moved: false,
+        drag_start_x: 0,
         in_menu: false,
         drag_offset_x: 0,
         cur_x: 18,
