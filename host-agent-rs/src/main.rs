@@ -14,14 +14,17 @@ mod sys_info;
 mod taskbar_pixel;
 mod tray;
 mod widget_state;
+mod windows_process;
+mod ui_threads;
+mod collector;
 
 use amd_adl::AmdAdlReader;
 use amd_pawnio::AmdPawnIoReader;
 use desktop_widget::WidgetHandle;
 use etw_fps::EtwFpsMonitor;
-use metrics::{encode_brightness_cmd, encode_page_cmd, Metrics};
+use metrics::Metrics;
 use nvml::NvmlReader;
-use serial_link::{probe_device_port, SerialPort};
+use serial_link::Link;
 use std::env;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +54,7 @@ struct Config {
     studio: bool,
     taskbar: bool,
     relaunch: bool,
+    parent: Option<u32>,
     show_help: bool,
 }
 
@@ -66,6 +70,7 @@ fn parse_args() -> Config {
         studio: false,
         taskbar: false,
         relaunch: false,
+        parent: None,
         show_help: false,
     };
 
@@ -79,7 +84,7 @@ fn parse_args() -> Config {
             }
             "--hz" if i + 1 < args.len() => {
                 if let Ok(v) = args[i + 1].parse::<f64>() {
-                    cfg.hz = v.clamp(0.2, 10.0);
+                    if v.is_finite() { cfg.hz = v.clamp(0.2, 10.0); }
                 }
                 i += 1;
             }
@@ -94,6 +99,10 @@ fn parse_args() -> Config {
             "--studio" => cfg.studio = true,
             "--taskbar" => cfg.taskbar = true,
             "--relaunch" => cfg.relaunch = true,
+            "--handoff-from" if i + 1 < args.len() => {
+                cfg.parent = args[i+1].parse().ok();
+                i += 1;
+            }
             "--help" | "-h" => cfg.show_help = true,
             _ => {}
         }
@@ -125,110 +134,123 @@ fn print_help() {
     println!("  --taskbar       强制启用 Windows 底部任务栏像素风监控条");
 }
 
-struct TelemetryEngine {
-    sys: SysInfoReader,
-    amd_cpu: AmdPawnIoReader,
-    amd_gpu: AmdAdlReader,
-    nv_gpu: Option<NvmlReader>,
-    etw: EtwFpsMonitor,
-    start: Instant,
-    pub cpu_source: String,
-    pub gpu_source: String,
-    pub fps_source: String,
+enum GpuReader {
+    Radeon(AmdAdlReader),
+    Nvidia(NvmlReader),
+}
+impl GpuReader {
+    fn detect() -> Option<Self> {
+        let amd = AmdAdlReader::new();
+        let mut first = Metrics::missing();
+        amd.read(&mut first);
+        let amd_ok = amd.available && (first.gpu_usage.is_finite() || first.gpu_temp.is_finite() || first.gpu_clock_mhz.is_finite());
+        if amd_ok && amd.discrete { return Some(Self::Radeon(amd)) }
+        let nv = NvmlReader::new();
+        let mut first = Metrics::missing();
+        nv.read(&mut first);
+        if nv.available && (first.gpu_usage.is_finite() || first.gpu_temp.is_finite() || first.gpu_clock_mhz.is_finite()) {
+            Some(Self::Nvidia(nv))
+        } else if amd_ok { Some(Self::Radeon(amd)) } else { None }
+    }
+    fn read(&self, m: &mut Metrics) {
+        match self { Self::Radeon(a)=>a.read(m), Self::Nvidia(n)=>n.read(m) }
+    }
+    fn name(&self) -> &str {
+        match self { Self::Radeon(a)=>&a.gpu_name, Self::Nvidia(n)=>&n.gpu_name }
+    }
+    fn source(&self) -> String {
+        format!("{} ({})",match self {Self::Radeon(_)=>"AMD ADL2", Self::Nvidia(_)=>"NVML"},self.name())
+    }
 }
 
-impl TelemetryEngine {
-    fn new() -> Self {
-        let sys = SysInfoReader::new();
-        let amd_cpu = AmdPawnIoReader::new();
-        let amd_gpu = AmdAdlReader::new();
-        let nv_gpu = if !amd_gpu.available {
-            let nv = NvmlReader::new();
-            if nv.available { Some(nv) } else { None }
-        } else {
-            None
-        };
-        let etw = EtwFpsMonitor::new();
+struct DeviceReaders {
+    amd_cpu: AmdPawnIoReader,
+    gpu: Option<GpuReader>,
+    etw: EtwFpsMonitor,
+    next_hardware: Instant,
+    retry_gpu: Instant,
+    devices_changed: bool,
+    last_enum: Instant,
+    retry_cpu: Instant,
+    gpu_source: String,
+}
 
-        let cpu_source = amd_cpu.status.clone();
-        let gpu_source = if amd_gpu.available {
-            format!("AMD ADL2 ({})", amd_gpu.gpu_name)
-        } else if let Some(ref nv) = nv_gpu {
-            format!("NVML ({})", nv.gpu_name)
-        } else {
-            "未检测到独立 GPU".to_string()
-        };
-        let fps_source = if etw.available {
-            "Native ETW (DXGI/D3D9)".to_string()
-        } else {
-            "Native ETW 不可用（需管理员权限）".to_string()
-        };
-
+impl DeviceReaders {
+    fn new(diagnostic: bool) -> Self {
+        let gpu = GpuReader::detect();
+        let gpu_source = gpu.as_ref().map(GpuReader::source).unwrap_or_else(||"GPU unavailable".into());
+        let now=Instant::now();
         Self {
-            sys,
-            amd_cpu,
-            amd_gpu,
-            nv_gpu,
-            etw,
-            start: Instant::now(),
-            cpu_source,
-            gpu_source,
-            fps_source,
+            amd_cpu: AmdPawnIoReader::new(), gpu, gpu_source,
+            etw:EtwFpsMonitor::new(diagnostic),
+            devices_changed:false, last_enum:now, next_hardware: now, retry_gpu: now + Duration::from_secs(30), retry_cpu: now + Duration::from_secs(30),
         }
     }
 
-    fn sample(&mut self, demo: bool) -> Metrics {
-        if demo {
-            return Metrics::demo(self.start.elapsed().as_secs_f32());
+    fn sample(&mut self) -> Metrics {
+        let now=Instant::now();
+        let mut m=Metrics::missing();
+
+        if now >= self.next_hardware {
+            self.next_hardware = now + Duration::from_millis(950);
+            let hw=self.amd_cpu.sample();
+            (m.cpu_temp,m.cpu_power_w,m.cpu_clock_mhz)=(hw.temp_c,hw.power_w,hw.clock_mhz);
+            if hw.temp_c.is_finite() || hw.power_w.is_finite() {
+                self.retry_cpu=now+Duration::from_secs(30);
+            } else if now>=self.retry_cpu && !self.amd_cpu.status.starts_with("非 AMD") && self.amd_cpu.status != "PawnIO 需要管理员权限" {
+                self.amd_cpu=AmdPawnIoReader::new();
+                self.retry_cpu=now+Duration::from_secs(30);
+            }
+            if now>=self.retry_gpu || (self.devices_changed && now.duration_since(self.last_enum)>=Duration::from_secs(10)) {
+                self.devices_changed=false;
+                self.last_enum=now;
+                self.gpu=None; // Destroy the old driver context before allocating a replacement.
+                self.gpu=GpuReader::detect();
+                self.gpu_source=self.gpu.as_ref().map(GpuReader::source).unwrap_or_else(||"GPU unavailable".into());
+
+                self.retry_gpu=now+Duration::from_secs(30);
+            }
+            if let Some(g)=&self.gpu { g.read(&mut m); }
+            if m.gpu_usage.is_finite() || m.gpu_temp.is_finite() || m.gpu_clock_mhz.is_finite() {
+                self.retry_gpu=now+Duration::from_secs(30);
+            }
         }
-        let mut m = Metrics::default();
-        m.cpu_usage = self.sys.read_cpu_usage();
-        let (ram_u, ram_t) = self.sys.read_ram_gb();
-        m.ram_used_gb = ram_u;
-        m.ram_total_gb = ram_t;
-
-        let cpu_hw = self.amd_cpu.sample();
-        m.cpu_temp = cpu_hw.temp_c;
-        m.cpu_power_w = cpu_hw.power_w;
-        m.cpu_clock_mhz = cpu_hw.clock_mhz;
-
-        if self.amd_gpu.available {
-            self.amd_gpu.read(&mut m);
-        } else if let Some(ref nv) = self.nv_gpu {
-            nv.read(&mut m);
-        }
-
-        // Zero-injection native ETW (frame-by-frame accurate up to 1000+ FPS)
-        let (fps, low_1p) = self.etw.sample_fps();
-        m.fps = fps;
-        m.fps_1p_low = low_1p;
+        (m.fps,m.fps_1p_low)=self.etw.sample_fps();
         m
     }
 }
 
 fn run_dry_run(cfg: &Config) {
     attach_cli_console(cfg.console);
-    let mut engine = TelemetryEngine::new();
-    println!("[CaseSubscreen-RS] CPU 源: {}", engine.cpu_source);
-    println!("[CaseSubscreen-RS] GPU 源: {}", engine.gpu_source);
-    println!("[CaseSubscreen-RS] FPS 源: {}", engine.fps_source);
+    let start = Instant::now();
+    let mut engine = (!cfg.demo).then(|| collector::Client::new(true,Duration::from_secs_f64(1.0/cfg.hz)));
+    let mut sample = || engine.as_mut().map(|e| e.sample()).unwrap_or_else(|| Metrics::demo(start.elapsed().as_secs_f32()));
     println!("[CaseSubscreen-RS] 权限: {}", if sys_info::is_elevated() { "管理员" } else { "普通用户" });
 
     let interval = Duration::from_secs_f64(1.0 / cfg.hz);
     // Warm up delta counters (CPU usage, RAPL energy, APERF/MPERF)
-    let _ = engine.sample(cfg.demo);
-    thread::sleep(Duration::from_millis(600));
+    let _ = sample();
+    thread::sleep(Duration::from_millis(if cfg.demo { 0 } else { 1200 }));
 
     let count = if cfg.once { 1 } else { usize::MAX };
     for _ in 0..count {
-        let m = engine.sample(cfg.demo);
+        let m = sample();
         println!(
             "CPU {:4.1}% | {:4.1}C | {:4.0}MHz | {:5.1}W || GPU {:4.1}% | {:4.1}C | {:4.0}MHz | {:5.1}W | VRAM {:.2}/{:.0}G || RAM {:.1}/{:.0}G || FPS {:.0}/{:.0}",
-            m.cpu_usage, m.cpu_temp, m.cpu_clock_mhz, m.cpu_power_w,
-            m.gpu_usage, m.gpu_temp, m.gpu_clock_mhz, m.gpu_power_w,
-            m.vram_used_gb, m.vram_total_gb,
-            m.ram_used_gb, m.ram_total_gb,
-            m.fps, m.fps_1p_low,
+m.reading(metrics::CPU_USAGE,m.cpu_usage),
+            m.reading(metrics::CPU_TEMP,m.cpu_temp),
+            m.reading(metrics::CPU_CLOCK_MHZ,m.cpu_clock_mhz),
+            m.reading(metrics::CPU_POWER_W,m.cpu_power_w),
+            m.reading(metrics::GPU_USAGE,m.gpu_usage),
+            m.reading(metrics::GPU_TEMP,m.gpu_temp),
+            m.reading(metrics::GPU_CLOCK_MHZ,m.gpu_clock_mhz),
+            m.reading(metrics::GPU_POWER_W,m.gpu_power_w),
+            m.reading(metrics::VRAM_USED_GB,m.vram_used_gb),
+            m.reading(metrics::VRAM_TOTAL_GB,m.vram_total_gb),
+            m.reading(metrics::RAM_USED_GB,m.ram_used_gb),
+            m.reading(metrics::RAM_TOTAL_GB,m.ram_total_gb),
+            m.reading(metrics::FPS,m.fps),
+            m.reading(metrics::FPS_1P_LOW,m.fps_1p_low)
         );
         println!("FRAME: {}", m.encode_frame().trim_end());
         if cfg.once {
@@ -242,7 +264,7 @@ fn acquire_single_instance_mutex(wait_for_handoff: bool) -> Option<windows_sys::
     let name: Vec<u16> = "Local\\CaseSubscreenAgentRustSingleton\0"
         .encode_utf16()
         .collect();
-    let max_tries = if wait_for_handoff { 25 } else { 1 };
+    let max_tries = if wait_for_handoff { 100 } else { 1 };
     for attempt in 0..max_tries {
         unsafe {
             let h = CreateMutexW(ptr::null(), 0, name.as_ptr());
@@ -302,6 +324,10 @@ fn main() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
+    if std::env::args().nth(1).as_deref()==Some("--collector-worker") {
+        collector::serve();
+        return;
+    }
     let cfg = parse_args();
     if cfg.show_help {
         attach_cli_console(false);
@@ -318,12 +344,16 @@ fn main() {
         attach_cli_console(true);
     }
 
+    if let Some(parent) = cfg.parent {
+        if !windows_process::wait_for_parent(parent) { return; }
+    }
     let Some(singleton_mutex) = acquire_single_instance_mutex(cfg.relaunch) else {
         return;
     };
 
     let state = Arc::new(Mutex::new(SharedState {
         demo_mode: cfg.demo,
+        sample_hz: cfg.hz,
         ..Default::default()
     }));
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -363,237 +393,103 @@ fn main() {
     let worker_taskbar = taskbar.clone();
     let explicit_port = cfg.port.clone();
     let sample_interval = Duration::from_secs_f64(1.0 / cfg.hz);
-    let console_log = cfg.console;
-
     let worker = thread::spawn(move || {
-        let mut engine = TelemetryEngine::new();
-        let (cpu_short, cpu_full) = format_cpu_nameplates(&engine.amd_cpu.cpu_brand);
-        let raw_gpu_name = if engine.amd_gpu.available {
-            engine.amd_gpu.gpu_name.as_str()
-        } else if let Some(ref nv) = engine.nv_gpu {
-            nv.gpu_name.as_str()
-        } else {
-            ""
-        };
-        let (gpu_short, gpu_full) = format_gpu_nameplates(raw_gpu_name);
-        {
-            let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.cpu_source = Arc::from(engine.cpu_source.as_str());
-            st.gpu_source = Arc::from(engine.gpu_source.as_str());
-            st.fps_source = Arc::from(engine.fps_source.as_str());
-            st.cpu_short = Arc::from(cpu_short);
-            st.cpu_full = Arc::from(cpu_full);
-            st.gpu_short = Arc::from(gpu_short);
-            st.gpu_full = Arc::from(gpu_full);
-        }
-        if console_log {
-            println!(
-                "[启动] CPU: {} | GPU: {} | FPS: {}",
-                engine.cpu_source, engine.gpu_source, engine.fps_source
-            );
-        }
-
-        let mut serial: Option<SerialPort> = None;
-        let mut demo_mode = cfg.demo;
-        let mut last_send: Option<Instant> = None;
-        let mut last_probe: Option<Instant> = None;
-        let mut usb_paused_until: Option<Instant> = None;
-        let mut pending_cmds: Vec<String> = Vec::new();
-
-        while !worker_stop.load(Ordering::Relaxed) {
-            // Handle tray / desktop-widget / studio control commands immediately
-            while let Ok(cmd) = rx.try_recv() {
-                match cmd {
-                    ControlCmd::SetPage(p) => {
-                        worker_widget.set_page(p);
-                        pending_cmds.push(encode_page_cmd(p));
-                    }
-                    ControlCmd::SetBrightness(b) => {
-                        worker_widget.set_brightness(b);
-                        pending_cmds.push(encode_brightness_cmd(b));
-                    }
-                    ControlCmd::SetDemo(d) => {
-                        demo_mode = d;
-                        worker_state.lock().unwrap_or_else(|e| e.into_inner()).demo_mode = d;
-                    }
-                    ControlCmd::RescanUsb => {
-                        usb_paused_until = None;
-                        serial = None;
-                        last_probe = None;
-                        worker_state.lock().unwrap_or_else(|e| e.into_inner()).connected_port = None;
-                    }
-                    ControlCmd::UsbDeviceChanged => {
-                        // Instant USB hotplug probe when Windows broadcasts WM_DEVICECHANGE
-                        if serial.is_none() {
-                            last_probe = None;
-                        }
-                    }
-                    ControlCmd::PauseUsb(secs) => {
-                        usb_paused_until = Some(Instant::now() + Duration::from_secs(secs));
-                        serial = None;
-                        worker_state.lock().unwrap_or_else(|e| e.into_inner()).connected_port = None;
-                    }
-                    ControlCmd::OpenStudio => {
-                        worker_studio.open_or_focus();
-                    }
-                    ControlCmd::Quit => {
-                        worker_stop.store(true, Ordering::SeqCst);
-                        engine.etw.stop();
-                        worker_studio.quit();
-                        worker_taskbar.quit();
-                        worker_widget.quit();
-                        tray::request_tray_quit();
-                        return;
-                    }
-                }
-            }
-
-            let usb_paused = usb_paused_until
-                .map(|until| Instant::now() < until)
-                .unwrap_or(false);
-
-            // Event-driven hotplug via WM_DEVICECHANGE + gentle 10s fallback probe
-            if !usb_paused
-                && serial.is_none()
-                && last_probe
-                    .map(|t| t.elapsed() >= Duration::from_secs(10))
-                    .unwrap_or(true)
-            {
-                last_probe = Some(Instant::now());
-                if let Some(sp) = probe_device_port(explicit_port.as_deref()) {
-                    if console_log {
-                        println!("[USB] 已连接副屏：{}", sp.port_name);
-                    }
-                    worker_state.lock().unwrap_or_else(|e| e.into_inner()).connected_port =
-                        Some(Arc::from(sp.port_name.as_str()));
-                    serial = Some(sp);
-                }
-            }
-
-            // Flush any instant tray/studio commands ($B / $P)
-            if !pending_cmds.is_empty() {
-                if let Some(ref sp) = serial {
-                    let mut failed = false;
-                    for cmd_frame in pending_cmds.drain(..) {
-                        if sp.write_all(cmd_frame.as_bytes()).is_err() {
-                            failed = true;
-                            break;
-                        }
-                    }
-                    if failed {
-                        serial = None;
-                        let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.connected_port = None;
-                        st.tx_errors = st.tx_errors.wrapping_add(1);
-                    }
+        let link = Link::start(explicit_port, worker_state.clone(), worker_stop.clone());
+        let mut demo = cfg.demo;
+        let start = Instant::now();
+        let mut next = start;
+        let mut engine = None;
+        while !worker_stop.load(Ordering::Acquire) {
+            if Instant::now() >= next {
+                let sampled_at = Instant::now();
+                let m = if demo {
+                    Metrics::demo(start.elapsed().as_secs_f32())
                 } else {
-                    pending_cmds.clear();
-                }
-            }
-
-            // Periodic hardware sample + USB frame push
-            if last_send
-                .map(|t| t.elapsed() >= sample_interval)
-                .unwrap_or(true)
-            {
-                last_send = Some(Instant::now());
-                let m = engine.sample(demo_mode);
-                let frame = m.encode_frame();
-                {
+                    let e = engine.get_or_insert_with(|| collector::Client::new(false,sample_interval));
+                    e.sample()
+                };
+                let frame: Arc<str> = Arc::from(m.encode_frame());
+                let taskbar_enabled = {
                     let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
                     st.metrics = m;
+                    if let Some(prev)=st.sampled_at {st.actual_period_ms=(sampled_at-prev).as_secs_f64()*1000.0;}
+                    st.sampled_at = Some(sampled_at);
+                    st.timings.lock().unwrap_or_else(|e|e.into_inner()).collection.push(sampled_at.elapsed());
                     st.sample_count = st.sample_count.wrapping_add(1);
-                    st.last_frame = Arc::from(frame.trim());
-                }
-                // Event-driven wake for taskbar bar & desktop widget (zero sub-second polling lag)
-                worker_taskbar.notify_sample();
-                worker_widget.notify_sample();
-
-                if let Some(ref sp) = serial {
-                    if sp.write_all(frame.as_bytes()).is_err() {
-                        if console_log {
-                            println!("[USB] 连接断开，等待自动重连...");
-                        }
-                        serial = None;
-                        let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.connected_port = None;
-                        st.tx_errors = st.tx_errors.wrapping_add(1);
-                    } else {
-                        let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.tx_packets = st.tx_packets.wrapping_add(1);
+                    st.last_frame = frame.clone();
+                    if let Some(e) = &engine { e.publish_sources(&mut st); }
+                    else if st.fps_source.as_ref() != "DEMO" {
+                        st.fps_source = Arc::from("DEMO"); st.gpu_source = Arc::from("DEMO"); st.cpu_source = Arc::from("DEMO");
                     }
+                    st.taskbar_visible
+                };
+                if taskbar_enabled { worker_taskbar.notify_sample(); }
+                worker_widget.notify_sample();
+                link.publish(frame, sampled_at);
+                next += sample_interval;
+                let now = Instant::now();
+                if next <= now {
+                    let skipped = ((now - next).as_nanos() / sample_interval.as_nanos() + 1).min(u32::MAX as u128) as u32;
+                    next += sample_interval * skipped;
+                    let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.missed_ticks = st.missed_ticks.saturating_add(skipped as u64);
                 }
             }
-
-            // Pure event-driven sleep via recv_timeout:
-            // - Instant (<1ms) wakeup on any tray/Studio/USB hotplug command
-            // - 1 Hz (1000ms) cadence even during 500+ FPS gaming (ETW batches frames in kernel)
-            let wait_dur = last_send
-                .map(|t| sample_interval.saturating_sub(t.elapsed()))
-                .unwrap_or(Duration::ZERO)
-                .max(Duration::from_millis(5));
-            if let Ok(cmd) = rx.recv_timeout(wait_dur) {
-                match cmd {
-                    ControlCmd::SetPage(p) => {
-                        worker_widget.set_page(p);
-                        pending_cmds.push(encode_page_cmd(p));
-                    }
-                    ControlCmd::SetBrightness(b) => {
-                        worker_widget.set_brightness(b);
-                        pending_cmds.push(encode_brightness_cmd(b));
-                    }
-                    ControlCmd::SetDemo(d) => {
-                        demo_mode = d;
-                        worker_state.lock().unwrap_or_else(|e| e.into_inner()).demo_mode = d;
-                    }
-                    ControlCmd::RescanUsb => {
-                        usb_paused_until = None;
-                        serial = None;
-                        last_probe = None;
-                        worker_state.lock().unwrap_or_else(|e| e.into_inner()).connected_port = None;
-                    }
-                    ControlCmd::UsbDeviceChanged => {
-                        if serial.is_none() {
-                            last_probe = None;
-                        }
-                    }
-                    ControlCmd::PauseUsb(secs) => {
-                        usb_paused_until = Some(Instant::now() + Duration::from_secs(secs));
-                        serial = None;
-                        worker_state.lock().unwrap_or_else(|e| e.into_inner()).connected_port = None;
-                    }
-                    ControlCmd::OpenStudio => {
-                        worker_studio.open_or_focus();
-                    }
-                    ControlCmd::Quit => {
-                        worker_stop.store(true, Ordering::SeqCst);
-                        engine.etw.stop();
-                        worker_studio.quit();
-                        worker_taskbar.quit();
-                        worker_widget.quit();
-                        tray::request_tray_quit();
-                        return;
-                    }
+            match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                Ok(ControlCmd::SetPage(p)) => { worker_widget.set_page(p); link.set_page(p); }
+                Ok(ControlCmd::SetBrightness(b)) => { worker_widget.set_brightness(b); link.set_brightness(b); }
+                Ok(ControlCmd::SetDemo(d)) => {
+                    demo = d;
+                    if demo { engine = None; }
+                    worker_state.lock().unwrap_or_else(|e| e.into_inner()).demo_mode = d;
+                    next = Instant::now();
                 }
+                Ok(ControlCmd::RescanUsb) => link.rescan(true),
+                Ok(ControlCmd::UsbDeviceChanged) => {
+                    link.rescan(false);
+                    // GPU recovery is driven by display changes or failed telemetry.
+                },
+                Ok(ControlCmd::RefreshInventory) => worker_studio.refresh_inventory(),
+                Ok(ControlCmd::DisplayChanged) => { if let Some(e)=engine.as_mut(){e.display_changed();} },
+                Ok(ControlCmd::LeaseUsb(req)) => link.lease(req),
+                Ok(ControlCmd::OpenStudio) => worker_studio.open_or_focus(),
+                Ok(ControlCmd::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    worker_stop.store(true,Ordering::Release);
+                    tray::request_tray_quit();
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
-        engine.etw.stop();
     });
 
     tray::run_tray_loop(
         state,
         tx,
-        stop_flag,
+        stop_flag.clone(),
         widget.clone(),
         studio.clone(),
         taskbar.clone(),
     );
+    stop_flag.store(true, Ordering::Release);
+    ui_threads::begin_shutdown();
     studio.quit();
     taskbar.quit();
     widget.quit();
     let _ = worker.join();
+    ui_threads::join();
+    widget_state::flush_on_exit();
 
     unsafe {
         CloseHandle(singleton_mutex);
     }
+}
+
+fn program_files() -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::UI::Shell::{SHGetFolderPathW, CSIDL_PROGRAM_FILES};
+    use std::os::windows::ffi::OsStringExt;
+    let mut buffer = [0u16; 260];
+    let hr = unsafe { SHGetFolderPathW(ptr::null_mut(), CSIDL_PROGRAM_FILES as i32, ptr::null_mut(), 0, buffer.as_mut_ptr()) };
+    let end = buffer.iter().position(|c| *c == 0)?;
+    (hr >= 0 && end > 0).then(|| std::ffi::OsString::from_wide(&buffer[..end]).into())
 }

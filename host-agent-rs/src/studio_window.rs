@@ -1,5 +1,5 @@
 use crate::d2d_loader::{
-    create_d2d_factory_single_threaded, create_dwrite_factory_shared, trim_process_working_set,
+    create_d2d_factory_single_threaded, create_dwrite_factory_shared,
 };
 use crate::desktop_widget::WidgetHandle;
 use crate::serial_link::list_com_ports;
@@ -60,6 +60,7 @@ const RAIL_W: f32 = 212.0;
 
 const TIMER_REFRESH_ID: usize = 3001;
 const WM_S_QUIT: u32 = WM_APP + 40;
+const WM_S_REFRESH: u32 = WM_APP + 43;
 const WM_S_FOCUS: u32 = WM_APP + 41;
 const WM_S_INVENTORY_READY: u32 = WM_APP + 42;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -245,7 +246,7 @@ impl StudioHandle {
                     return;
                 }
             }
-            self.hwnd_raw.store(0, Ordering::Release);
+            let _ = self.hwnd_raw.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
         }
 
         if self
@@ -263,9 +264,14 @@ impl StudioHandle {
         let widget = self.widget.clone();
         let taskbar = self.taskbar.clone();
 
-        thread::spawn(move || {
+        crate::ui_threads::spawn(move || {
             run_studio_thread(hwnd_slot, spawning_slot, state, tx, widget, taskbar);
         });
+    }
+
+    pub fn refresh_inventory(&self) {
+        let raw = self.hwnd_raw.load(Ordering::Acquire);
+        if raw != 0 { unsafe { let _ = PostMessageW(HWND(raw as _), WM_S_REFRESH, WPARAM(0), LPARAM(0)); } }
     }
 
     pub fn quit(&self) {
@@ -290,6 +296,7 @@ struct StudioFonts {
 }
 
 struct StudioRenderer {
+    text_buffer: std::cell::RefCell<crate::d2d_loader::TextBuffer>,
     d2d: ID2D1Factory,
     #[allow(dead_code)]
     dw: IDWriteFactory,
@@ -330,7 +337,8 @@ impl StudioRenderer {
             };
 
             Ok(Self {
-                d2d,
+                text_buffer: Default::default(),
+            d2d,
                 dw,
                 rt: None,
                 brush: None,
@@ -345,7 +353,7 @@ impl StudioRenderer {
         if let Some(rt) = &self.rt {
             let cur = unsafe { rt.GetPixelSize() };
             if cur.width != w || cur.height != h {
-                let _ = unsafe { rt.Resize(&D2D_SIZE_U { width: w, height: h }) };
+                if unsafe { rt.Resize(&D2D_SIZE_U { width: w, height: h }) }.is_err() {self.discard_target(); return false}
             }
             return true;
         }
@@ -371,9 +379,9 @@ impl StudioRenderer {
                 Ok(rt) => {
                     rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                    let brush = rt.CreateSolidColorBrush(&COL_WHITE, None).ok();
+                    let Ok(brush) = rt.CreateSolidColorBrush(&COL_WHITE, None) else { return false };
                     self.rt = Some(rt);
-                    self.brush = brush;
+                    self.brush = Some(brush);
                     true
                 }
                 Err(_) => false,
@@ -424,7 +432,8 @@ impl StudioRenderer {
         align: Align,
         v_center: bool,
     ) {
-        let wide: Vec<u16> = s.encode_utf16().collect();
+        let mut buffer = self.text_buffer.borrow_mut();
+        let wide = buffer.encode(s);
         unsafe {
             let _ = fmt.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -438,7 +447,7 @@ impl StudioRenderer {
             });
             b.SetColor(&c);
             rt.DrawText(
-                &wide,
+                wide,
                 fmt,
                 &r.d2d(),
                 b,
@@ -526,9 +535,9 @@ impl StudioRenderer {
 
         let m = st.metrics;
         let quick = if m.fps > 0.5 {
-            format!("CPU {:.0}°C  ·  GPU {:.0}°C  ·  {:.0} FPS", m.cpu_temp, m.gpu_temp, m.fps)
+            format!("CPU {:.0}°C  ·  GPU {:.0}°C  ·  {:.0} FPS", m.cpu_temp, m.gpu_temp, m.reading(crate::metrics::FPS,m.fps))
         } else {
-            format!("CPU {:.0}°C  ·  GPU {:.0}°C  ·  {:.0}W", m.cpu_temp, m.gpu_temp, m.cpu_power_w + m.gpu_power_w)
+            format!("CPU {:.0}°C  ·  GPU {:.0}°C  ·  {:.0}W", m.cpu_temp, m.gpu_temp, m.total_power())
         };
         self.text(
             &rt,
@@ -1055,7 +1064,7 @@ impl StudioRenderer {
             b,
             66.0,
             "01 · LIVE TELEMETRY MATRIX / 实时硬件传感器",
-            &format!("SAMPLE #{} · 1 HZ", st.sample_count),
+            &format!("#{} · {:.1} Hz · {:.0} ms · age {:.0} ms",st.sample_count,st.sample_hz,st.actual_period_ms,st.sampled_at.map_or(0.0,|t| t.elapsed().as_secs_f64()*1000.0)),
         );
 
         let cols = [240.0, 415.0, 590.0, 765.0];
@@ -1067,27 +1076,27 @@ impl StudioRenderer {
         // Col 0: CPU
         let cpu_hot = m.cpu_temp >= st.cpu_alert_c as f32;
         self.text(rt, b, &self.fonts.mono_sm, "CPU TEMP", RectF::new(cols[0], 98.0, col_w, 16.0), COL_MUTED, Align::Left, true);
-        self.text(rt, b, &self.fonts.metric_lg, &format!("{:.1}°", m.cpu_temp), RectF::new(cols[0], 116.0, col_w, 40.0), if cpu_hot { COL_RED } else { COL_WHITE }, Align::Left, true);
-        self.text(rt, b, &self.fonts.mono_sm, &format!("LOAD  {:.0}%", m.cpu_usage), RectF::new(cols[0], 162.0, col_w, 16.0), COL_SILVER, Align::Left, true);
-        self.text(rt, b, &self.fonts.mono_sm, &format!("{:.0} MHz · {:.1} W", m.cpu_clock_mhz, m.cpu_power_w), RectF::new(cols[0], 182.0, col_w, 16.0), COL_MUTED, Align::Left, true);
+        self.text(rt, b, &self.fonts.metric_lg, &if m.valid & crate::metrics::CPU_TEMP != 0 { format!("{:.1}°",m.cpu_temp) } else { "--".into() }, RectF::new(cols[0], 116.0, col_w, 40.0), if cpu_hot { COL_RED } else { COL_WHITE }, Align::Left, true);
+        self.text(rt, b, &self.fonts.mono_sm, &format!("LOAD  {:.0}%", m.reading(crate::metrics::CPU_USAGE,m.cpu_usage)), RectF::new(cols[0], 162.0, col_w, 16.0), COL_SILVER, Align::Left, true);
+        self.text(rt, b, &self.fonts.mono_sm, &format!("{:.0} MHz · {:.1} W", m.reading(crate::metrics::CPU_CLOCK_MHZ,m.cpu_clock_mhz), m.reading(crate::metrics::CPU_POWER_W,m.cpu_power_w)), RectF::new(cols[0], 182.0, col_w, 16.0), COL_MUTED, Align::Left, true);
 
         // Col 1: GPU
         let gpu_hot = m.gpu_temp >= st.gpu_alert_c as f32;
         self.text(rt, b, &self.fonts.mono_sm, "GPU TEMP", RectF::new(cols[1], 98.0, col_w, 16.0), COL_MUTED, Align::Left, true);
-        self.text(rt, b, &self.fonts.metric_lg, &format!("{:.1}°", m.gpu_temp), RectF::new(cols[1], 116.0, col_w, 40.0), if gpu_hot { COL_RED } else { COL_WHITE }, Align::Left, true);
-        self.text(rt, b, &self.fonts.mono_sm, &format!("LOAD  {:.0}%", m.gpu_usage), RectF::new(cols[1], 162.0, col_w, 16.0), COL_SILVER, Align::Left, true);
-        self.text(rt, b, &self.fonts.mono_sm, &format!("{:.0} MHz · {:.1} W", m.gpu_clock_mhz, m.gpu_power_w), RectF::new(cols[1], 182.0, col_w, 16.0), COL_MUTED, Align::Left, true);
+        self.text(rt, b, &self.fonts.metric_lg, &if m.valid & crate::metrics::GPU_TEMP != 0 { format!("{:.1}°",m.gpu_temp) } else { "--".into() }, RectF::new(cols[1], 116.0, col_w, 40.0), if gpu_hot { COL_RED } else { COL_WHITE }, Align::Left, true);
+        self.text(rt, b, &self.fonts.mono_sm, &format!("LOAD  {:.0}%", m.reading(crate::metrics::GPU_USAGE,m.gpu_usage)), RectF::new(cols[1], 162.0, col_w, 16.0), COL_SILVER, Align::Left, true);
+        self.text(rt, b, &self.fonts.mono_sm, &format!("{:.0} MHz · {:.1} W", m.reading(crate::metrics::GPU_CLOCK_MHZ,m.gpu_clock_mhz), m.reading(crate::metrics::GPU_POWER_W,m.gpu_power_w)), RectF::new(cols[1], 182.0, col_w, 16.0), COL_MUTED, Align::Left, true);
 
         // Col 2: MEM & FPS
         self.text(rt, b, &self.fonts.mono_sm, "FRAME RATE (ETW)", RectF::new(cols[2], 98.0, col_w, 16.0), COL_MUTED, Align::Left, true);
-        let fps_txt = if m.fps > 0.5 { format!("{:.0}", m.fps) } else { "--".to_string() };
+        let fps_txt = if m.fps > 0.5 { format!("{:.0}", m.reading(crate::metrics::FPS,m.fps)) } else { "--".to_string() };
         self.text(rt, b, &self.fonts.metric_lg, &fps_txt, RectF::new(cols[2], 116.0, col_w, 40.0), if m.fps > 0.5 { accent } else { COL_DIM }, Align::Left, true);
-        self.text(rt, b, &self.fonts.mono_sm, &format!("RAM   {:.1}/{:.0} GB", m.ram_used_gb, m.ram_total_gb), RectF::new(cols[2], 162.0, col_w, 16.0), COL_SILVER, Align::Left, true);
-        self.text(rt, b, &self.fonts.mono_sm, &format!("VRAM  {:.1}/{:.0} GB", m.vram_used_gb, m.vram_total_gb), RectF::new(cols[2], 182.0, col_w, 16.0), COL_MUTED, Align::Left, true);
+        self.text(rt, b, &self.fonts.mono_sm, &format!("RAM   {:.1}/{:.0} GB", m.reading(crate::metrics::RAM_USED_GB,m.ram_used_gb), m.reading(crate::metrics::RAM_TOTAL_GB,m.ram_total_gb)), RectF::new(cols[2], 162.0, col_w, 16.0), COL_SILVER, Align::Left, true);
+        self.text(rt, b, &self.fonts.mono_sm, &format!("VRAM  {:.1}/{:.0} GB", m.reading(crate::metrics::VRAM_USED_GB,m.vram_used_gb), m.reading(crate::metrics::VRAM_TOTAL_GB,m.vram_total_gb)), RectF::new(cols[2], 182.0, col_w, 16.0), COL_MUTED, Align::Left, true);
 
         // Col 3: POWER & TX
         self.text(rt, b, &self.fonts.mono_sm, "TOTAL DRAW", RectF::new(cols[3], 98.0, col_w, 16.0), COL_MUTED, Align::Left, true);
-        self.text(rt, b, &self.fonts.metric_lg, &format!("{:.0}W", m.cpu_power_w + m.gpu_power_w), RectF::new(cols[3], 116.0, col_w, 40.0), COL_WHITE, Align::Left, true);
+        self.text(rt, b, &self.fonts.metric_lg, &format!("{:.0}W", m.total_power()), RectF::new(cols[3], 116.0, col_w, 40.0), COL_WHITE, Align::Left, true);
         self.text(rt, b, &self.fonts.mono_sm, &format!("TX OK   {}", st.tx_packets), RectF::new(cols[3], 162.0, col_w, 16.0), COL_SILVER, Align::Left, true);
         self.text(rt, b, &self.fonts.mono_sm, &format!("TX ERR  {}", st.tx_errors), RectF::new(cols[3], 182.0, col_w, 16.0), if st.tx_errors > 0 { COL_AMBER } else { COL_MUTED }, Align::Left, true);
 
@@ -1105,7 +1114,7 @@ impl StudioRenderer {
         );
 
         // 02 SERIAL PORTS & LINK DIAGNOSTICS
-        self.draw_section_header(rt, b, 258.0, "02 · SERIAL PORTS & LINK DIAGNOSTICS / 串口与链路诊断", "AUTO-PROBE 2S · RTS=0 SAFE");
+        self.draw_section_header(rt, b, 258.0, "02 · SERIAL PORTS & LINK DIAGNOSTICS / 串口与链路诊断", "AUTO-PROBE 10S · RTS=0 SAFE");
 
         // Left port list box
         let port_box = RectF::new(240.0, 290.0, 376.0, 152.0);
@@ -1198,17 +1207,22 @@ impl StudioRenderer {
         let frame_box = RectF::new(240.0, 498.0, 690.0, 74.0);
         self.fill_rect(rt, b, frame_box, COL_RAIL);
         self.stroke_rect(rt, b, frame_box, COL_RULE, 1.0);
+        let mut latency = {
+            let t=st.timings.lock().unwrap_or_else(|e|e.into_inner());
+            format!("ms P50/95/99 (n)  SAMPLE {}  USB {}  UI {}  SKIP {}", t.collection.summary(),t.sent.summary(),t.painted.summary(),st.missed_ticks)
+        };
+        if crate::widget_state::SAVE_FAILED.load(Ordering::Acquire) {latency.push_str(" · 配置保存失败");}
         let frame_txt = if st.last_frame.is_empty() {
             "Waiting for first telemetry sample..."
         } else {
-            st.last_frame.as_ref()
+            st.last_frame.trim_end()
         };
         self.text(
             rt,
             b,
             &self.fonts.mono,
             frame_txt,
-            RectF::new(254.0, 508.0, 662.0, 54.0),
+            RectF::new(254.0, 501.0, 662.0, 47.0),
             COL_WHITE,
             Align::Left,
             true,
@@ -1224,6 +1238,8 @@ impl StudioRenderer {
             Align::Left,
             true,
         );
+        self.text(rt, b, &self.fonts.mono_sm, &latency, RectF::new(248.0, 551.0, 676.0, 16.0), COL_SILVER, Align::Left, true);
+
     }
 
     fn draw_tab_firmware(
@@ -1305,9 +1321,9 @@ impl StudioRenderer {
             rt,
             b,
             BTN_RESTORE_FLASH,
-            "RESTORE LATEST BACKUP / 恢复原厂固件",
+            "SELECT BACKUP / 选择备份恢复",
             hover.map(|(x, y)| BTN_RESTORE_FLASH.contains(x, y)).unwrap_or(false),
-            rt_state.selected_port.is_some() && rt_state.latest_backup.is_some(),
+            rt_state.selected_port.is_some(),
             None,
         );
 
@@ -1426,7 +1442,7 @@ struct StudioRuntime {
     inv_box: Arc<Mutex<InventorySnapshot>>,
     inv_busy: Arc<AtomicBool>,
     status_msg: String,
-    tick_counter: u32,
+    last_sample: u64,
 }
 
 #[derive(Default)]
@@ -1446,34 +1462,14 @@ fn detect_project_root() -> PathBuf {
             }
         }
     }
-    PathBuf::from(r"D:\Project\case-subscreen")
+    if let Some(root)=std::env::var_os("CASE_SUBSCREEN_PROJECT_DIR") {return PathBuf::from(root)}
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned()
 }
 
 fn check_autostart_enabled() -> bool {
-    Command::new("schtasks")
-        .args(["/Query", "/TN", "CaseSubscreenAgent"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn launch_ps_console(command_body: &str, workdir: Option<&Path>) -> Result<(), String> {
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoLogo",
-        "-NoExit",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        command_body,
-    ]);
-    if let Some(dir) = workdir {
-        cmd.current_dir(dir);
-    }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("无法启动 PowerShell: {}", e))
+    let Some((ps, cmd)) = crate::tray::autostart_command("Check") else { return false };
+    Command::new(ps).args(["-NoProfile", "-Command", &cmd]).creation_flags(CREATE_NO_WINDOW)
+        .output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "enabled")
 }
 
 fn collect_inventory_blocking(project_root: &Path) -> InventorySnapshot {
@@ -1489,6 +1485,7 @@ fn collect_inventory_blocking(project_root: &Path) -> InventorySnapshot {
                 .map(|s| s.eq_ignore_ascii_case("bin"))
                 .unwrap_or(false)
             {
+                if !p.with_extension("bin.sha256").is_file() || !p.with_extension("bin.txt").is_file() { continue }
                 if let Ok(meta) = entry.metadata() {
                     let mt = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                     bins.push((p, mt, meta.len()));
@@ -1529,6 +1526,32 @@ fn collect_inventory_blocking(project_root: &Path) -> InventorySnapshot {
 }
 
 impl StudioRuntime {
+    fn launch_maintenance(&self, command: &str, directory: &Path) -> Result<(), String> {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        if BUSY.swap(true, Ordering::AcqRel) { return Err("已有设备操作正在进行".into()); }
+        let (ack, ready) = mpsc::channel();
+        if self.tx.send(ControlCmd::LeaseUsb(ack)).is_err() {
+            BUSY.store(false, Ordering::Release);
+            return Err("采集线程不可用".into());
+        }
+        let command = command.to_owned();
+        let directory = directory.to_path_buf();
+        let tx=self.tx.clone();
+        thread::spawn(move || {
+            let result = ready.recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|_| "等候串口释放超时".to_string())
+                .and_then(|lease| {
+                    let result = crate::windows_process::maintenance(&command, &directory);
+                    drop(lease);
+                    result
+                });
+            BUSY.store(false, Ordering::Release);
+            let _=tx.send(ControlCmd::RefreshInventory);
+            if let Err(reason) = result { crate::windows_process::notice(&reason); }
+        });
+        Ok(())
+    }
+
     /// Non-blocking inventory refresh: executes COM scan, backup folder scan, and `schtasks /Query`
     /// on a background thread so Studio's Win32 UI thread NEVER blocks (`AppHangB1`-proof).
     fn request_async_inventory(&self) {
@@ -1565,21 +1588,10 @@ impl StudioRuntime {
         self.firmware_kb = snap.firmware_kb;
         self.autostart_enabled = snap.autostart_enabled;
 
-        let linked = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .connected_port
-            .clone();
         if let Some(ref sel) = self.selected_port {
             if !self.com_ports.iter().any(|(p, _)| p == sel) {
                 self.selected_port = None;
             }
-        }
-        if self.selected_port.is_none() {
-            self.selected_port = linked
-                .map(|p| p.to_string())
-                .or_else(|| self.com_ports.first().map(|(p, _)| p.clone()));
         }
     }
 
@@ -1799,16 +1811,15 @@ impl StudioRuntime {
                     if let Some(port) = self.selected_port.clone() {
                         let script = self.project_root.join("tools").join("backup_factory_flash.ps1");
                         if script.exists() {
-                            let _ = self.tx.send(ControlCmd::PauseUsb(90));
                             let cmd = format!(
                                 "& '{}' -Port '{}'",
                                 script.display().to_string().replace('\'', "''"),
                                 port
                             );
-                            match launch_ps_console(&cmd, Some(&self.project_root)) {
+                            match self.launch_maintenance(&cmd, &self.project_root) {
                                 Ok(()) => {
                                     self.status_msg = format!(
-                                        "已暂停监控占用并启动原厂备份 ({}) — 请在弹出的终端中查看进度",
+                                        "正在交接串口并启动原厂备份 ({}) — 请在弹出的终端中查看进度",
                                         port
                                     );
                                 }
@@ -1824,22 +1835,20 @@ impl StudioRuntime {
                     return act;
                 }
                 if BTN_RESTORE_FLASH.contains(lx, ly) {
-                    if let (Some(port), Some(bin_path)) =
-                        (self.selected_port.clone(), self.latest_backup_path.clone())
+                    if let Some(port) = self.selected_port.clone()
                     {
                         let script = self.project_root.join("tools").join("restore_factory_flash.ps1");
                         if script.exists() {
-                            let _ = self.tx.send(ControlCmd::PauseUsb(90));
-                            let cmd = format!(
-                                "& '{}' -Port '{}' -BackupFile '{}'",
-                                script.display().to_string().replace('\'', "''"),
-                                port,
-                                bin_path.display().to_string().replace('\'', "''")
-                            );
-                            match launch_ps_console(&cmd, Some(&self.project_root)) {
+                            let cmd=format!(
+                                "Add-Type -AssemblyName System.Windows.Forms; $picker=New-Object Windows.Forms.OpenFileDialog; \
+                                 $picker.Filter='Flash backup (*.bin)|*.bin'; $picker.InitialDirectory='{}'; \
+                                 if($picker.ShowDialog() -eq 'OK') {{ & '{}' -Port '{}' -BackupFile $picker.FileName }}",
+                                self.project_root.join("backups").display().to_string().replace('\'',"''"),
+                                script.display().to_string().replace('\'',"''"),port);
+                            match self.launch_maintenance(&cmd, &self.project_root) {
                                 Ok(()) => {
                                     self.status_msg = format!(
-                                        "已启动原厂固件恢复 ({}) — 请在终端中确认",
+                                        "正在交接串口并准备恢复 ({}) — 请在终端中确认",
                                         port
                                     );
                                 }
@@ -1857,20 +1866,20 @@ impl StudioRuntime {
                         let build_dir = self.project_root.join("firmware").join("build");
                         let flash_args = build_dir.join("flash_args");
                         if flash_args.exists() {
-                            let _ = self.tx.send(ControlCmd::PauseUsb(90));
                             let py_exe = resolve_esptool_python();
                             let cmd = format!(
                                 "Write-Host '=== CaseSubscreen Monolith Firmware Flash ({}) ===' -ForegroundColor Cyan; \
-                                 & '{}' -m esptool --chip esp32p4 -p '{}' -b 460800 --before default-reset --after hard-reset write-flash '@flash_args'; \
-                                 Write-Host '`n烧录流程结束。如成功，拔插或等待自动重启即可生效。' -ForegroundColor Green",
+                                 . '{}'; Invoke-WithPortLease '{}' {{ & '{}' -m esptool --chip esp32p4 -p '{}' -b 460800 --before default-reset --after hard-reset write-flash '@flash_args'; \
+                                 if ($LASTEXITCODE -ne 0) {{ throw '刷写失败' }} }}; Write-Host '`n烧录流程结束。如成功，拔插或等待自动重启即可生效。' -ForegroundColor Green",
                                 port,
+                                self.project_root.join("tools/with_port_lease.ps1").display().to_string().replace('\'',"''"), port,
                                 py_exe.replace('\'', "''"),
                                 port
                             );
-                            match launch_ps_console(&cmd, Some(&build_dir)) {
+                            match self.launch_maintenance(&cmd, &build_dir) {
                                 Ok(()) => {
                                     self.status_msg = format!(
-                                        "已暂停监控占用并启动 Monolith 刷机 ({}) — 请在终端查看进度",
+                                        "正在交接串口并启动 Monolith 刷机 ({}) — 请在终端查看进度",
                                         port
                                     );
                                 }
@@ -1989,6 +1998,11 @@ unsafe extern "system" fn studio_wnd_proc(
             LRESULT(0)
         }
         WM_SIZE => {
+            if wparam.0 == 1 {
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_REFRESH_ID);
+            } else {
+                SetTimer(hwnd, TIMER_REFRESH_ID, 500, None);
+            }
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -1999,12 +2013,10 @@ unsafe extern "system" fn studio_wnd_proc(
                         .ok()
                         .and_then(|mut g| {
                             let rt = g.as_mut()?;
-                            rt.tick_counter = rt.tick_counter.wrapping_add(1);
-                            // Trigger non-blocking background refresh every ~3s on Tab 1/2
-                            if rt.tick_counter % 12 == 0 && rt.tab >= 1 {
-                                rt.request_async_inventory();
-                            }
-                            Some(true)
+                            let seq = rt.state.lock().unwrap_or_else(|e| e.into_inner()).sample_count;
+                            let changed = seq != rt.last_sample;
+                            rt.last_sample = seq;
+                            Some(changed && rt.tab != 2)
                         })
                         .unwrap_or(false)
                 });
@@ -2012,6 +2024,10 @@ unsafe extern "system" fn studio_wnd_proc(
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
+            LRESULT(0)
+        }
+        WM_S_REFRESH => {
+            STUDIO_RT.with(|cell| { if let Ok(g) = cell.try_borrow() { if let Some(rt) = g.as_ref() { rt.request_async_inventory(); } } });
             LRESULT(0)
         }
         WM_S_INVENTORY_READY => {
@@ -2290,7 +2306,7 @@ fn run_studio_thread(
         inv_box: Arc::new(Mutex::new(InventorySnapshot::default())),
         inv_busy: Arc::new(AtomicBool::new(false)),
         status_msg: "READY · 所有更改均实时生效并持久化保存".to_string(),
-        tick_counter: 0,
+        last_sample: 0,
     };
     rt.request_async_inventory();
 
@@ -2305,9 +2321,10 @@ fn run_studio_thread(
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
-        let _ = SetTimer(hwnd, TIMER_REFRESH_ID, 250, None);
+        let _ = SetTimer(hwnd, TIMER_REFRESH_ID, 500, None);
 
         let mut msg = MSG::default();
+        if crate::ui_threads::closing() { let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)); }
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -2315,12 +2332,11 @@ fn run_studio_thread(
     }
 
     // Complete resource release on window close
-    hwnd_slot.store(0, Ordering::Release);
+    let _ = hwnd_slot.compare_exchange(hwnd.0 as isize, 0, Ordering::AcqRel, Ordering::Acquire);
     STUDIO_RT.with(|cell| {
         if let Ok(mut g) = cell.try_borrow_mut() {
             *g = None;
         }
     });
     unsafe { CoUninitialize() };
-    trim_process_working_set();
 }

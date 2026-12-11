@@ -1,6 +1,6 @@
 # CaseSubscreen Host Agent (Pure Native Rust)
 
-极致轻量的纯原生 Windows 硬件监控后台托盘程序、任务栏像素条、竖屏浮窗与按需中控台（单文件 `.exe` 约 **672 KB**，零浏览器内核、零显存占用、零外部 DLL 打包依赖）。
+纯原生 Windows 硬件监控后台托盘程序、任务栏像素条、竖屏浮窗与按需中控台（单文件可执行程序，硬件采集按需使用系统和驱动提供的 DLL）。
 
 ## 功能模块
 
@@ -36,9 +36,11 @@ case-subscreen-agent.exe [选项]
 # 编译 Release 单文件（已开启 opt-level="z" + LTO + strip）
 cargo build --release
 
-# 注册开机最高权限静默自启（也可在 Studio 中一键操作）
+# 注册当前用户登录时的最高权限自启（也可在 Studio 中一键操作）
 .\scripts\install_autostart.ps1
 
-# 取消开机自启
+# 取消登录自启
 .\scripts\uninstall_autostart.ps1
 ```
+
+安装脚本通过 UAC 将经过 SHA-256 核对的程序复制到 `%ProgramFiles%\CaseSubscreen`，并将任务的启动路径和工作目录指向该受保护目录。迁移现有任务后，新程序在下次登录时启动。使用 `.\scripts\install_autostart.ps1 -Mode Check` 可检查注册状态。

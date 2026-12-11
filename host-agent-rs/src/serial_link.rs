@@ -6,21 +6,39 @@ use windows_sys::Win32::Devices::Communication::{
 };
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
 };
 
+// Ownership is thread-affine. The kernel releases it on process death.
+struct PortLease(HANDLE);
+impl PortLease {
+    fn acquire(port:&str)->Result<Self,String>{
+        use windows_sys::Win32::System::Threading::{CreateMutexW,WaitForSingleObject};
+        let port=port.trim_start_matches(r"\\.\").to_ascii_uppercase();
+        if !port.strip_prefix("COM").is_some_and(|n| !n.is_empty() && n.bytes().all(|b|b.is_ascii_digit())) {return Err("无效串口".into())}
+        let name:Vec<u16>=format!(r"Global\CaseSubscreen.Port.{port}").encode_utf16().chain(Some(0)).collect();
+        let h=unsafe{CreateMutexW(ptr::null(),0,name.as_ptr())};
+        if h.is_null(){return Err(std::io::Error::last_os_error().to_string())}
+        if matches!(unsafe{WaitForSingleObject(h,0)},0|0x80){Ok(Self(h))}else{unsafe{CloseHandle(h)};Err("串口维护中".into())}
+    }
+}
+impl Drop for PortLease {
+    fn drop(&mut self){unsafe{windows_sys::Win32::System::Threading::ReleaseMutex(self.0); CloseHandle(self.0);}}
+}
 pub struct SerialPort {
+    _lease:PortLease,
     handle: HANDLE,
     pub port_name: String,
 }
 
-unsafe impl Send for SerialPort {}
+
 
 impl SerialPort {
     pub fn open(port_name: &str, read_timeout_ms: u32) -> Result<Self, String> {
+        let lease=PortLease::acquire(port_name)?;
         let dev_path = if port_name.starts_with(r"\\.\") {
             port_name.to_string()
         } else {
@@ -80,7 +98,7 @@ impl SerialPort {
         }
 
         Ok(Self {
-            handle,
+            _lease:lease,handle,
             port_name: port_name.to_string(),
         })
     }
@@ -99,33 +117,33 @@ impl SerialPort {
         if ok == 0 || written as usize != data.len() {
             return Err("串口写入失败".to_string());
         }
-        unsafe {
-            FlushFileBuffers(self.handle);
-        }
         Ok(())
     }
 
-    pub fn read_line_deadline(&self, max_len: usize, deadline: Instant) -> String {
-        let mut buf = Vec::with_capacity(max_len);
-        let mut byte = [0u8; 1];
-        for _ in 0..max_len {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let mut n = 0u32;
-            let ok = unsafe { ReadFile(self.handle, byte.as_mut_ptr(), 1, &mut n, ptr::null_mut()) };
-            if ok == 0 || n == 0 {
-                break;
-            }
-            if byte[0] == b'\n' {
-                break;
-            }
-            if byte[0] != b'\r' {
-                buf.push(byte[0]);
+    fn handshake(&self) -> bool {
+        if self.write_all(b"$PING\n").is_err() { return false }
+        let end = Instant::now() + Duration::from_millis(250);
+        let mut line = Vec::with_capacity(128);
+        let mut buf = [0u8; 64];
+        while Instant::now() < end {
+            let mut count = 0;
+            if unsafe { ReadFile(self.handle, buf.as_mut_ptr(), buf.len() as u32, &mut count, ptr::null_mut()) } == 0 { break }
+            for &byte in &buf[..count as usize] {
+                match byte {
+                    b'$' => { line.clear(); line.push(byte); }
+                    b'\n' => {
+                        if line == b"$PONG,case-subscreen" || line.starts_with(b"$PONG,case-subscreen,") { return true }
+                        line.clear();
+                    }
+                    b'\r' => {}
+                    _ if line.len() < 128 => line.push(byte),
+                    _ => line.clear(),
+                }
             }
         }
-        String::from_utf8_lossy(&buf).trim().to_string()
+        false
     }
+
 }
 
 impl Drop for SerialPort {
@@ -180,7 +198,7 @@ pub fn list_com_ports() -> Vec<(String, bool)> {
                     .trim_end_matches('\0')
                     .trim()
                     .to_string();
-                if !port.is_empty() {
+                if port.strip_prefix("COM").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
                     let up = dev_name.to_ascii_uppercase();
                     // Skip Windows Bluetooth SPP virtual ports (opening them blocks kernel for 5~15s)
                     if up.contains("BTHMODEM") {
@@ -202,31 +220,160 @@ pub fn list_com_ports() -> Vec<(String, bool)> {
     ports
 }
 
-/// Probes serial ports with `$PING\n` until CaseSubscreen responds with `$PONG,case-subscreen`.
-pub fn probe_device_port(explicit_port: Option<&str>) -> Option<SerialPort> {
-    if let Some(p) = explicit_port {
-        return SerialPort::open(p, 200).ok();
+
+use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use crate::tray::SharedState;
+use crate::metrics::{encode_page_cmd, encode_brightness_cmd};
+
+pub type LeaseRequest = mpsc::Sender<mpsc::Sender<()>>;
+
+#[derive(Default)]
+struct Outbox {
+    frame: Option<(Arc<str>, Instant)>,
+    page: Option<u8>,
+    brightness: Option<u8>,
+    rescan: bool,
+    hotplug: bool,
+    lease: Option<LeaseRequest>,
+}
+
+pub struct Link {
+    outbox: Arc<Mutex<Outbox>>,
+    wake: mpsc::SyncSender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Link {
+    pub fn start(port: Option<String>, state: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) -> Self {
+        let prefs = crate::widget_state::WidgetPrefs::load();
+        let outbox = Arc::new(Mutex::new(Outbox {page:Some(prefs.page),brightness:Some(prefs.brightness),..Default::default()}));
+        let (wake, rx) = mpsc::sync_channel(1);
+        let shared = outbox.clone();
+        let stopping = stop.clone();
+        let worker = std::thread::spawn(move || run_link(port, state, shared, rx, stopping));
+        Self {outbox, wake, worker: Some(worker), stop}
     }
 
-    for (port_name, is_usb) in list_com_ports() {
-        // Only auto-probe USB serial adapters; never blindly open legacy motherboard/virtual COM ports.
-        if !is_usb {
-            continue;
-        }
-        if let Ok(sp) = SerialPort::open(&port_name, 80) {
-            if sp.write_all(b"$PING\n").is_ok() {
-                let deadline = Instant::now() + Duration::from_millis(220);
-                for _ in 0..3 {
-                    let reply = sp.read_line_deadline(96, deadline);
-                    if reply.contains("$PONG,case-subscreen") {
-                        return Some(sp);
-                    }
-                    if reply.is_empty() || Instant::now() >= deadline {
-                        break;
-                    }
-                }
+    fn update(&self, f: impl FnOnce(&mut Outbox)) {
+        f(&mut self.outbox.lock().unwrap_or_else(|e| e.into_inner()));
+        let _ = self.wake.try_send(());
+    }
+    pub fn publish(&self, frame: Arc<str>, sampled_at: Instant) { self.update(|o| o.frame = Some((frame,sampled_at))); }
+    pub fn set_page(&self, p: u8) { self.update(|o| o.page = Some(p)); }
+    pub fn set_brightness(&self, b: u8) { self.update(|o| o.brightness = Some(b)); }
+    pub fn rescan(&self, force: bool) { self.update(|o| { o.hotplug = true; o.rescan |= force; }); }
+    pub fn lease(&self, req: LeaseRequest) { self.update(|o| { if o.lease.is_none() { o.lease = Some(req); } }); }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        self.stop.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
+        if let Some(thread) = self.worker.take() {
+            let until = Instant::now() + Duration::from_secs(1);
+            while !thread.is_finished() && Instant::now() < until {
+                unsafe { windows_sys::Win32::System::IO::CancelSynchronousIo(thread.as_raw_handle()); }
+                std::thread::sleep(Duration::from_millis(10));
             }
+            if thread.is_finished() { let _ = thread.join(); }
         }
     }
-    None
+}
+
+fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Arc<Mutex<Outbox>>,
+            wake: mpsc::Receiver<()>, stop: Arc<AtomicBool>) {
+    let mut port: Option<SerialPort> = None;
+    let mut candidates = Vec::new().into_iter();
+    let mut next_probe = Instant::now();
+    let mut sent = (None, None);
+    let mut latest = None;
+    while !stop.load(Ordering::Acquire) {
+        let (page, brightness, lease, hotplug, reset) = {
+            let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(frame) = out.frame.take() { latest = Some(frame); }
+            (out.page, out.brightness, out.lease.take(), std::mem::take(&mut out.hotplug), std::mem::take(&mut out.rescan))
+        };
+        if reset || lease.is_some() {
+            port = None;
+            state.lock().unwrap_or_else(|e| e.into_inner()).connected_port = None;
+        }
+        if let Some(req) = lease {
+            let (release, done) = mpsc::channel();
+            if req.send(release).is_ok() {
+                while !stop.load(Ordering::Acquire) && matches!(done.recv_timeout(Duration::from_millis(200)),Err(mpsc::RecvTimeoutError::Timeout)) {}
+            }
+            candidates = Vec::new().into_iter();
+            next_probe = Instant::now();
+            continue;
+        }
+        if hotplug && port.is_none() { next_probe = Instant::now(); }
+        if port.is_none() {
+            if candidates.len() == 0 && Instant::now() >= next_probe {
+                candidates = if let Some(p) = &explicit { vec![p.clone()] } else {
+                    list_com_ports().into_iter().filter(|(_,usb)| *usb).map(|(p,_)| p).collect()
+                }.into_iter();
+                next_probe = Instant::now() + Duration::from_secs(10);
+            }
+            if let Some(p) = candidates.next() {
+                if let Ok(sp) = SerialPort::open(&p, 40) {
+                    if sp.handshake() {
+                        state.lock().unwrap_or_else(|e| e.into_inner()).connected_port = Some(Arc::from(sp.port_name.as_str()));
+                        port = Some(sp);
+                        sent = (None,None);
+                    }
+                }
+                continue;
+            }
+        }
+        if let Some(sp) = &port {
+            let result = (|| {
+                if page != sent.0 {
+                    if let Some(p) = page { sp.write_all(encode_page_cmd(p).as_bytes())?; }
+                    sent.0 = page;
+                }
+                if brightness != sent.1 {
+                    if let Some(b) = brightness { sp.write_all(encode_brightness_cmd(b).as_bytes())?; }
+                    sent.1 = brightness;
+                }
+                if let Some((frame,sampled_at)) = latest.take() {
+                    sp.write_all(frame.as_bytes())?;
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.timings.lock().unwrap_or_else(|e|e.into_inner()).sent.push(sampled_at.elapsed());
+                    st.tx_packets = st.tx_packets.wrapping_add(1);
+                }
+                Ok::<(),String>(())
+            })();
+            if result.is_err() {
+                port = None;
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.connected_port = None;
+                st.tx_errors = st.tx_errors.wrapping_add(1);
+            }
+        }
+        let wait = if port.is_some() {Duration::from_secs(60)} else {next_probe.saturating_duration_since(Instant::now())};
+        if matches!(wake.recv_timeout(wait), Err(mpsc::RecvTimeoutError::Disconnected)) { break }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn offline_link_acks_maintenance_and_stops() {
+        let state = Arc::new(Mutex::new(SharedState::default()));
+        let stop=Arc::new(AtomicBool::new(false));
+        let link=Link::start(Some("COM999999".into()),state.clone(),stop);
+        for p in 0..100 { link.set_brightness(p); link.publish(Arc::from("$M\n"),Instant::now()); }
+        let (req,reply)=mpsc::channel();
+        link.lease(req);
+        let lease=reply.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(state.lock().unwrap().connected_port.is_none());
+        link.rescan(true);
+        drop(lease);
+        let t=Instant::now(); drop(link);
+        assert!(t.elapsed()<Duration::from_secs(2));
+    }
 }

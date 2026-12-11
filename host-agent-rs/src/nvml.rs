@@ -2,7 +2,7 @@ use crate::metrics::Metrics;
 use std::ffi::c_void;
 use std::ptr;
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR};
 
 #[repr(C)]
 struct NvmlUtilization {
@@ -62,7 +62,15 @@ impl NvmlReader {
 
     fn init(&mut self) {
         let wide: Vec<u16> = "nvml.dll\0".encode_utf16().collect();
-        let dll = unsafe { LoadLibraryW(wide.as_ptr()) };
+        let mut dll = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if dll.is_null() {
+            if let Some(root) = crate::program_files() {
+                use std::os::windows::ffi::OsStrExt;
+                let path = root.join(r"NVIDIA Corporation\NVSMI\nvml.dll");
+                let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+                dll = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            }
+        }
         if dll.is_null() {
             return;
         }
@@ -83,10 +91,30 @@ impl NvmlReader {
             }
             self.fn_shutdown = fn_shutdown;
 
-            let mut dev: *mut c_void = ptr::null_mut();
-            if get_handle(0, &mut dev) != 0 || dev.is_null() {
-                return;
+            type Count = unsafe extern "C" fn(*mut u32) -> i32;
+            let count_fn: Option<Count> = get_proc(dll,b"nvmlDeviceGetCount_v2\0").or_else(||get_proc(dll,b"nvmlDeviceGetCount\0"));
+            let memory: Option<FnNvmlGetMemory> = get_proc(dll,b"nvmlDeviceGetMemoryInfo\0");
+            let mut count = 1;
+            if let Some(f) = count_fn { if f(&mut count)!=0 { return } }
+            self.fn_util = get_proc(dll, b"nvmlDeviceGetUtilizationRates\0");
+            self.fn_temp = get_proc(dll, b"nvmlDeviceGetTemperature\0");
+            self.fn_clock = get_proc(dll, b"nvmlDeviceGetClockInfo\0");
+            self.fn_power = get_proc(dll, b"nvmlDeviceGetPowerUsage\0");
+            self.fn_mem = get_proc(dll, b"nvmlDeviceGetMemoryInfo\0");
+            self.available = true;
+            let mut best = None;
+            for index in 0..count {
+                let mut device=ptr::null_mut();
+                if get_handle(index,&mut device)!=0 || device.is_null() { continue }
+                self.device = device;
+                let mut probe = Metrics::missing();
+                self.read(&mut probe);
+                if !(probe.gpu_usage.is_finite() || probe.gpu_temp.is_finite() || probe.gpu_clock_mhz.is_finite()) {continue}
+                let mut mem=NvmlMemory {total:0,free:0,used:0};
+                let size = memory.filter(|f| f(device,&mut mem)==0).map_or(0,|_| mem.total);
+                if best.is_none_or(|(bytes,_)| size>bytes) { best=Some((size,device)); }
             }
+            let Some((_,dev))=best else {self.available=false;return};
             self.device = dev;
 
             if let Some(name_fn) = fn_name {
@@ -97,12 +125,7 @@ impl NvmlReader {
                 }
             }
 
-            self.fn_util = get_proc(dll, b"nvmlDeviceGetUtilizationRates\0");
-            self.fn_temp = get_proc(dll, b"nvmlDeviceGetTemperature\0");
-            self.fn_clock = get_proc(dll, b"nvmlDeviceGetClockInfo\0");
-            self.fn_power = get_proc(dll, b"nvmlDeviceGetPowerUsage\0");
-            self.fn_mem = get_proc(dll, b"nvmlDeviceGetMemoryInfo\0");
-            self.available = true;
+
         }
     }
 

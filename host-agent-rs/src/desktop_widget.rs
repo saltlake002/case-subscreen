@@ -1,11 +1,9 @@
-use crate::d2d_loader::trim_process_working_set;
 use crate::desktop_render::MonolithRenderer;
 use crate::tray::{ControlCmd, SharedState};
 use crate::widget_state::{RenderSnapshot, SmoothTelemetry, WidgetPrefs, HEADER_H, LOGICAL_H, LOGICAL_W};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -123,7 +121,7 @@ impl WidgetHandle {
         let state = Arc::clone(&self.state);
         let tx = self.tx.clone();
         let stop_flag = Arc::clone(&self.stop_flag);
-        thread::spawn(move || {
+        crate::ui_threads::spawn(move || {
             run_widget_thread(hwnd_slot, spawning_slot, state, tx, stop_flag);
         });
     }
@@ -137,7 +135,7 @@ impl WidgetHandle {
                     return Some(hwnd);
                 }
             }
-            self.hwnd_raw.store(0, Ordering::Release);
+            let _ = self.hwnd_raw.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire);
         }
         None
     }
@@ -164,12 +162,10 @@ impl WidgetHandle {
     pub fn set_page(&self, page: u8) {
         let p = page.min(4);
         if !self.post_if_open(WM_W_SET_PAGE, p as usize, 0) {
-            let mut prefs = WidgetPrefs::load();
-            prefs.page = p;
-            if p < 4 {
-                prefs.active_face = p;
-                prefs.save();
-            }
+            let prefs = WidgetPrefs::update(|prefs| {
+                prefs.page = p;
+                if p < 4 { prefs.active_face = p; }
+            });
             sync_prefs_to_shared(&self.state, &prefs, false);
         }
     }
@@ -177,24 +173,25 @@ impl WidgetHandle {
     pub fn set_brightness(&self, pct: u8) {
         let b = pct.clamp(15, 100);
         if !self.post_if_open(WM_W_SET_BL, b as usize, 0) {
-            let mut prefs = WidgetPrefs::load();
+            let prefs = WidgetPrefs::update(|prefs| {
             prefs.brightness = b;
-            prefs.save();
+            });
             sync_prefs_to_shared(&self.state, &prefs, false);
         }
     }
 
     pub fn toggle_topmost(&self) {
         if !self.post_if_open(WM_W_TOGGLE_TOP, 0, 0) {
-            let mut prefs = WidgetPrefs::load();
+            let prefs = WidgetPrefs::update(|prefs| {
             prefs.topmost = !prefs.topmost;
-            prefs.save();
+            });
             sync_prefs_to_shared(&self.state, &prefs, false);
         }
     }
 
     pub fn set_click_through(&self, on: bool) {
         if !self.post_if_open(WM_W_SET_CLICKTHROUGH, if on { 1 } else { 0 }, 0) {
+            WidgetPrefs::update(|p| p.click_through = on);
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.widget_click_through = on;
         }
@@ -203,9 +200,9 @@ impl WidgetHandle {
     pub fn set_opacity(&self, pct: u8) {
         let opa = pct.clamp(55, 100);
         if !self.post_if_open(WM_W_SET_OPACITY, opa as usize, 0) {
-            let mut prefs = WidgetPrefs::load();
+            let prefs = WidgetPrefs::update(|prefs| {
             prefs.opacity = opa;
-            prefs.save();
+            });
             sync_prefs_to_shared(&self.state, &prefs, false);
         }
     }
@@ -213,9 +210,9 @@ impl WidgetHandle {
     pub fn set_accent(&self, rgb: u32) {
         let col = rgb & 0x00FF_FFFF;
         if !self.post_if_open(WM_W_SET_ACCENT, col as usize, 0) {
-            let mut prefs = WidgetPrefs::load();
+            let prefs = WidgetPrefs::update(|prefs| {
             prefs.accent_rgb = col;
-            prefs.save();
+            });
             sync_prefs_to_shared(&self.state, &prefs, false);
         }
     }
@@ -225,10 +222,10 @@ impl WidgetHandle {
         let g = gpu_c.clamp(60, 100);
         let packed = ((c as usize) << 8) | (g as usize);
         if !self.post_if_open(WM_W_SET_ALERTS, packed, 0) {
-            let mut prefs = WidgetPrefs::load();
+            let prefs = WidgetPrefs::update(|prefs| {
             prefs.cpu_alert_c = c;
             prefs.gpu_alert_c = g;
-            prefs.save();
+            });
             sync_prefs_to_shared(&self.state, &prefs, false);
         }
     }
@@ -318,6 +315,7 @@ struct WidgetRuntime {
     renderer: MonolithRenderer,
     smooth: SmoothTelemetry,
     last_tick: Instant,
+    last_painted_sample: u64,
     last_sample_count: u64,
     dragging_slider: bool,
     in_menu: bool,
@@ -392,7 +390,6 @@ impl WidgetRuntime {
                 let _ = SetTimer(self.hwnd, TIMER_RENDER_ID, 66, None);
             }
             self.timer_active = true;
-            self.last_tick = Instant::now();
         }
     }
 
@@ -521,14 +518,19 @@ impl WidgetRuntime {
             gpu_short: st.gpu_short,
             gpu_full: st.gpu_full,
             demo_mode: st.demo_mode,
-            has_data: st.sample_count > 0,
+            has_data: st.sampled_at.is_some_and(|t| t.elapsed() < Duration::from_secs(7)),
             cpu_source: st.cpu_source,
             gpu_source: st.gpu_source,
             usb_port: st.connected_port,
             sample_count: st.sample_count,
         };
 
-        self.renderer.render(self.hwnd, w, h, &snap);
+        if self.renderer.render(self.hwnd, w, h, &snap) && self.last_sample_count == st.sample_count && self.last_painted_sample != st.sample_count {
+            if let Some(t)=st.sampled_at {
+                st.timings.lock().unwrap_or_else(|e|e.into_inner()).painted.push(t.elapsed());
+            }
+            self.last_painted_sample = st.sample_count;
+        }
     }
 
     fn handle_tick(&mut self) -> bool {
@@ -1058,8 +1060,14 @@ fn run_widget_thread(
             prefs.x = (scr_w - w - 28).max(16);
             prefs.y = ((scr_h - h) / 2).max(16);
         } else {
-            prefs.x = prefs.x.clamp(-w + 48, scr_w - 48);
-            prefs.y = prefs.y.clamp(0, (scr_h - 64).max(0));
+            let saved = RECT {left:prefs.x, top:prefs.y,right:prefs.x.saturating_add(w),bottom:prefs.y.saturating_add(h)};
+            let monitor = windows::Win32::Graphics::Gdi::MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default()};
+            if GetMonitorInfoW(monitor,&mut info).as_bool() {
+                let area=info.rcWork;
+                prefs.x=prefs.x.clamp(area.left,(area.right-w).max(area.left));
+                prefs.y=prefs.y.clamp(area.top,(area.bottom-h).max(area.top));
+            }
         }
 
         let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
@@ -1110,6 +1118,7 @@ fn run_widget_thread(
             renderer,
             smooth: SmoothTelemetry::new(),
             last_tick: Instant::now(),
+            last_painted_sample: 0,
             last_sample_count: 0,
             dragging_slider: false,
             in_menu: false,
@@ -1138,12 +1147,13 @@ fn run_widget_thread(
         SetTimer(hwnd, TIMER_RENDER_ID, 66, None);
 
         let mut msg = MSG::default();
+        if crate::ui_threads::closing() { let _ = PostMessageW(hwnd, WM_W_QUIT, WPARAM(0), LPARAM(0)); }
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        hwnd_slot.store(0, Ordering::Release);
+        let _ = hwnd_slot.compare_exchange(hwnd.0 as isize, 0, Ordering::AcqRel, Ordering::Acquire);
         WIDGET_RT.with(|cell| {
             if let Ok(mut g) = cell.try_borrow_mut() {
                 *g = None;
@@ -1151,5 +1161,4 @@ fn run_widget_thread(
         });
         CoUninitialize();
     }
-    trim_process_working_set();
 }

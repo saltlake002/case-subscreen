@@ -8,7 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/portmacro.h"
 
-#define LIVE_TIMEOUT_MS         5000U
+#define LIVE_TIMEOUT_MS         7500U
 #define HISTORY_INTERVAL_US     1000000LL  // 每 1 秒推入 1 个曲线采样点（60 点 = 60 秒窗口）
 
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;

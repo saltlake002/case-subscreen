@@ -1,19 +1,4 @@
-//! Native zero-injection Windows ETW FPS & 1% Low telemetry engine.
-//!
-//! Subscribes exclusively to lightweight present providers:
-//! - `Microsoft-Windows-DXGI` (`Present_Start` ID 42, `PresentMultiplaneOverlay_Start` ID 55)
-//! - `Microsoft-Windows-D3D9` (`Present_Start` ID 1)
-//!
-//! Architecture designed for 300~1000+ FPS competitive games (e.g. Naraka: Bladepoint on 9850X3D):
-//! - Kernel session uses 64KB buffers (min 4, max 16 = 1 MB capacity) with `FlushTimer = 1s`,
-//!   so even at 500 FPS the consumer thread wakes only ~1-2 times/sec with zero dropped events.
-//! - Tracks per-SwapChain timestamps inside a fixed 2048-frame ring buffer (zero heap allocs in
-//!   the hot callback), covering 3~4+ full seconds even at 500+ FPS.
-//! - Computes true frame-by-frame average FPS (1s window) and PresentMon/CapFrameX-grade 1% Low
-//!   (average of slowest 1% frame times over up to 2s / 2048 frames).
-//! - Requires ETW trace permission (Administrator or Performance Log Users, which the agent
-//!   already holds for PawnIO); degrades safely to `available = false` if unavailable.
-
+//! Foreground DXGI/D3D9 Present submission intervals, timestamped with raw QPC.
 use std::mem;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -38,7 +23,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-const SESSION_NAME: &str = "CaseSubscreenEtwFps";
+use windows_sys::Win32::System::Diagnostics::Etw::{ENABLE_TRACE_PARAMETERS, EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_EVENT_ID, EVENT_HEADER_FLAG_32_BIT_HEADER, PROCESS_TRACE_MODE_RAW_TIMESTAMP, EVENT_TRACE_CONTROL_QUERY};
 
 // Microsoft-Windows-DXGI: {CA11C036-0102-4A2D-A6AD-F03CFED5D3C9}
 const GUID_DXGI: GUID = GUID {
@@ -170,14 +155,14 @@ impl EtwTracker {
 
         let c = &mut self.chains[idx];
         let dqpc = qpc.saturating_sub(c.last_qpc);
-        c.last_qpc = qpc;
         if dqpc <= 0 {
             return;
         }
+        c.last_qpc = qpc;
         let freq = QPC_FREQ.load(Ordering::Relaxed).max(1) as f64;
         let dt_ms = (dqpc as f64 * 1000.0 / freq) as f32;
         // Accept valid frame intervals from 0.25 ms (4000 FPS) to 500 ms (2 FPS)
-        if (0.25..=500.0).contains(&dt_ms) {
+        if dt_ms >= 0.25 {
             c.push(qpc, dt_ms);
         }
     }
@@ -213,46 +198,42 @@ unsafe extern "system" fn etw_event_callback(record: *mut EVENT_RECORD) {
 
     let id = hdr.EventDescriptor.Id;
     let is_dxgi = guid_eq(&hdr.ProviderId, &GUID_DXGI);
-    let is_present = if is_dxgi {
-        // 42 = Present_Start, 55 = PresentMultiplaneOverlay_Start
-        if id == 42 {
-            // Skip DXGI_PRESENT_TEST (Flags bit 0 at offset +8 on x64)
-            if !rec.UserData.is_null() && rec.UserDataLength >= 12 {
-                let flags = ptr::read_unaligned((rec.UserData as *const u8).add(8) as *const u32);
-                if (flags & 1) != 0 {
-                    return;
-                }
-            }
-            true
-        } else {
-            id == 55
-        }
-    } else if guid_eq(&hdr.ProviderId, &GUID_D3D9) {
-        // 1 = Present_Start
-        id == 1
-    } else {
-        false
-    };
-    if !is_present {
+    if !(is_dxgi && matches!(id, 42 | 55) || guid_eq(&hdr.ProviderId, &GUID_D3D9) && id == 1) || rec.UserData.is_null() {
         return;
     }
-
-    // Both DXGI (42/55) and D3D9 (1) start their payload with the SwapChain pointer (8 bytes on x64)
-    let swapchain = if !rec.UserData.is_null() && rec.UserDataLength >= 8 {
-        ptr::read_unaligned(rec.UserData as *const u64)
-    } else {
-        0
-    };
+    let data = std::slice::from_raw_parts(rec.UserData.cast::<u8>(), rec.UserDataLength as usize);
+    let width = if hdr.Flags as u32 & EVENT_HEADER_FLAG_32_BIT_HEADER != 0 { 4 } else { 8 };
+    let Some(swapchain) = present_chain(data, width, is_dxgi) else { return };
     let qpc = hdr.TimeStamp;
 
     if let Ok(mut trk) = global_tracker().lock() {
-        trk.record_present(pid, swapchain, qpc);
+        if pid == ALLOWED_FG_PID.load(Ordering::Acquire) && qpc >= FOCUS_QPC.load(Ordering::Acquire) as i64 { trk.record_present(pid, swapchain, qpc); }
     }
+}
+
+fn present_chain(data: &[u8], width: usize, dxgi: bool) -> Option<u64> {
+    let flags = u32::from_le_bytes(data.get(width..width + 4)?.try_into().ok()?);
+    if dxgi && flags & 1 != 0 { return None }
+    let mut address = [0u8; 8];
+    address.get_mut(..width)?.copy_from_slice(data.get(..width)?);
+    Some(u64::from_le_bytes(address))
+}
+
+fn enable_events<const N: usize>(session: CONTROLTRACE_HANDLE, provider: &GUID, ids: [u16; N]) -> bool {
+    #[repr(C)]
+    struct Filter<const N: usize> { include: u8, reserved: u8, count: u16, ids: [u16; N] }
+    let filter = Filter { include: 1, reserved: 0, count: N as u16, ids };
+    let mut descriptor = EVENT_FILTER_DESCRIPTOR { Ptr: &filter as *const _ as usize as u64, Size: (4 + N * 2) as u32, Type: EVENT_FILTER_TYPE_EVENT_ID };
+    let mut params: ENABLE_TRACE_PARAMETERS = unsafe { mem::zeroed() };
+    params.Version = 2;
+    params.EnableFilterDesc = &mut descriptor;
+    params.FilterDescCount = 1;
+    unsafe { EnableTraceEx2(session, provider, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_INFORMATION, 0, 0, 0, &params) == ERROR_SUCCESS }
 }
 
 /// Allocated buffer holding `EVENT_TRACE_PROPERTIES` + trailing UTF-16 session name.
 struct SessionPropsBuf {
-    raw: Vec<u8>,
+    raw: Vec<u64>,
 }
 
 impl SessionPropsBuf {
@@ -260,7 +241,7 @@ impl SessionPropsBuf {
         let props_size = mem::size_of::<EVENT_TRACE_PROPERTIES>();
         let name_bytes = name_w.len() * 2;
         let total = props_size + name_bytes + 64;
-        let mut raw = vec![0u8; total];
+        let mut raw = vec![0u64; total.div_ceil(8)];
         unsafe {
             let p = raw.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
             (*p).Wnode.BufferSize = total as u32;
@@ -275,7 +256,7 @@ impl SessionPropsBuf {
             // Batch flush every 1s -> consumer thread wakes only ~1-2x/sec even at 500 FPS
             (*p).FlushTimer = 1;
             (*p).LoggerNameOffset = props_size as u32;
-            let dst = raw.as_mut_ptr().add(props_size) as *mut u16;
+            let dst = raw.as_mut_ptr().cast::<u8>().add(props_size) as *mut u16;
             ptr::copy_nonoverlapping(name_w.as_ptr(), dst, name_w.len());
         }
         Self { raw }
@@ -371,107 +352,122 @@ fn is_ignored_desktop_process(pid: u32) -> bool {
     }
 }
 
+static FOREGROUND: Mutex<u32> = Mutex::new(u32::MAX);
+static FOCUS_QPC: AtomicU64 = AtomicU64::new(0);
+fn update_foreground() {
+    if !ETW_RUNNING.load(Ordering::Acquire) { return }
+    let mut last=FOREGROUND.lock().unwrap_or_else(|e|e.into_inner());
+    let mut pid=0;
+    let hwnd=unsafe { GetForegroundWindow() };
+    if !hwnd.is_null() { unsafe { GetWindowThreadProcessId(hwnd,&mut pid); } }
+    if *last == pid { return }
+    let allowed=if pid!=0 && pid!=SELF_PID.load(Ordering::Relaxed) && !is_ignored_desktop_process(pid) {pid} else {0};
+    let mut qpc=0;
+    unsafe { QueryPerformanceCounter(&mut qpc); }
+    let mut tracker=global_tracker().lock().unwrap_or_else(|e|e.into_inner());
+    tracker.active_pid=0;
+    FOCUS_QPC.store(qpc as u64,Ordering::Release);
+    ALLOWED_FG_PID.store(allowed,Ordering::Release);
+    *last=pid;
+}
+
+unsafe extern "system" fn focus_event(_: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK,_:u32,_:windows_sys::Win32::Foundation::HWND,_:i32,_:i32,_:u32,_:u32) {
+    update_foreground();
+}
+pub struct ForegroundHook(windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK);
+impl ForegroundHook {
+    pub fn install() -> Self {
+        use windows_sys::Win32::UI::{Accessibility::SetWinEventHook,WindowsAndMessaging::{EVENT_SYSTEM_FOREGROUND,WINEVENT_OUTOFCONTEXT}};
+        Self(unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,ptr::null_mut(),Some(focus_event),0,0,WINEVENT_OUTOFCONTEXT) })
+    }
+}
+impl Drop for ForegroundHook {
+    fn drop(&mut self) { if !self.0.is_null() { unsafe { windows_sys::Win32::UI::Accessibility::UnhookWinEvent(self.0); } } }
+}
+
 pub struct EtwFpsMonitor {
     pub available: bool,
+    pub source: String,
+    owner: usize,
+    diagnostic: bool,
+    retry_at: std::time::Instant,
     session_handle: u64,
     trace_handle: u64,
     worker: Option<JoinHandle<()>>,
-    cached_fg_pid: u32,
-    cached_fg_allowed: bool,
+    last_health: std::time::Instant,
+    lost: u32,
 }
 
 impl EtwFpsMonitor {
-    pub fn new() -> Self {
-        unsafe {
-            SELF_PID.store(GetCurrentProcessId(), Ordering::Relaxed);
-            let mut freq: i64 = 0;
-            if QueryPerformanceFrequency(&mut freq) != 0 && freq > 0 {
-                QPC_FREQ.store(freq as u64, Ordering::Relaxed);
+    pub fn new(diagnostic: bool) -> Self {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::System::{RemoteDesktop::ProcessIdToSessionId, Threading::CreateMutexW};
+        let mut monitor = Self {
+            available: false, source: "ETW unavailable".into(), owner: 0, diagnostic,
+            retry_at: std::time::Instant::now() + std::time::Duration::from_secs(30),
+            session_handle: 0, trace_handle: 0, worker: None, last_health: std::time::Instant::now(), lost:0,
+        };
+        let pid = unsafe { GetCurrentProcessId() };
+        let mut login = 0;
+        if unsafe { ProcessIdToSessionId(pid, &mut login) } == 0 { return monitor }
+        let name = format!("CaseSubscreenEtwV2-{login}-{}", if diagnostic { "diagnostic" } else { "resident" });
+        let lock = to_wide_null(&format!("Local\\{name}-owner"));
+        let owner = unsafe { CreateMutexW(ptr::null(), 0, lock.as_ptr()) };
+        if owner.is_null() { return monitor }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(owner) };
+            monitor.source = "ETW session already in use".into();
+            return monitor;
+        }
+        monitor.owner = owner as usize;
+        SELF_PID.store(pid, Ordering::Relaxed);
+        let mut freq = 0;
+        if unsafe { QueryPerformanceFrequency(&mut freq) } == 0 || freq <= 0 { return monitor }
+        QPC_FREQ.store(freq as u64, Ordering::Relaxed);
+        *FOREGROUND.lock().unwrap_or_else(|e|e.into_inner()) = u32::MAX;
+        ALLOWED_FG_PID.store(0, Ordering::Release);
+        *global_tracker().lock().unwrap_or_else(|e| e.into_inner()) = EtwTracker::new();
+        let name_w = to_wide_null(&name);
+        let mut props = SessionPropsBuf::new(&name_w);
+        let mut guid = GUID { data1: 0xa7be340d, data2: 0x9c84, data3: 0x461a, data4: [0xb7,0x90,0,0,0,0,0,0] };
+        guid.data4[2] = diagnostic as u8;
+        guid.data4[4..].copy_from_slice(&login.to_le_bytes());
+        let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
+        unsafe { (*props.as_mut_ptr()).Wnode.Guid = guid; }
+        let mut status = unsafe { StartTraceW(&mut handle, name_w.as_ptr(), props.as_mut_ptr()) };
+        if status == ERROR_ALREADY_EXISTS {
+            let mut query = SessionPropsBuf::new(&name_w);
+            unsafe {
+                if ControlTraceW(CONTROLTRACE_HANDLE {Value:0}, name_w.as_ptr(),query.as_mut_ptr(),EVENT_TRACE_CONTROL_QUERY)==0
+                    && guid_eq(&(*query.as_mut_ptr()).Wnode.Guid,&guid) {
+                    stop_named_session(&name_w);
+                    status = StartTraceW(&mut handle, name_w.as_ptr(), props.as_mut_ptr());
+                }
             }
         }
-        let _ = global_tracker();
-
-        let name_w = to_wide_null(SESSION_NAME);
-        // Clean up any stale session from an earlier crashed/killed instance
-        stop_named_session(&name_w);
-
-        let mut props = SessionPropsBuf::new(&name_w);
-        let mut session_handle = CONTROLTRACE_HANDLE { Value: 0 };
-        let status = unsafe {
-            StartTraceW(
-                &mut session_handle,
-                name_w.as_ptr(),
-                props.as_mut_ptr(),
-            )
-        };
-        if status != ERROR_SUCCESS && status != ERROR_ALREADY_EXISTS {
-            return Self {
-                available: false,
-                session_handle: 0,
-                trace_handle: 0,
-                worker: None,
-                cached_fg_pid: 0,
-                cached_fg_allowed: false,
-            };
-        }
-
-        // Enable ONLY DXGI and D3D9 providers (zero DxgKrnl scheduler spam)
-        let st_dxgi = unsafe {
-            EnableTraceEx2(
-                session_handle,
-                &GUID_DXGI,
-                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                TRACE_LEVEL_INFORMATION,
-                0,
-                0,
-                0,
-                ptr::null(),
-            )
-        };
-        let _st_d3d9 = unsafe {
-            EnableTraceEx2(
-                session_handle,
-                &GUID_D3D9,
-                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                TRACE_LEVEL_INFORMATION,
-                0,
-                0,
-                0,
-                ptr::null(),
-            )
-        };
-
-        if st_dxgi != ERROR_SUCCESS {
-            stop_named_session(&name_w);
-            return Self {
-                available: false,
-                session_handle: 0,
-                trace_handle: 0,
-                worker: None,
-                cached_fg_pid: 0,
-                cached_fg_allowed: false,
-            };
-        }
+        if status != ERROR_SUCCESS { monitor.source = format!("ETW StartTrace ({status})"); return monitor }
+        monitor.session_handle = handle.Value;
+        let dxgi = enable_events(handle, &GUID_DXGI, [42,55]);
+        let d3d9 = enable_events(handle, &GUID_D3D9, [1]);
+        monitor.source = match (dxgi,d3d9) {
+            (true,true) => "Native ETW (DXGI/D3D9)", (true,false) => "Native ETW (DXGI)",
+            (false,true) => "Native ETW (D3D9)", _ => "ETW providers unavailable",
+        }.into();
+        if !dxgi && !d3d9 { monitor.stop(); return monitor }
 
         let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { mem::zeroed() };
         // Need a persistent UTF-16 buffer for OpenTraceW
         let mut open_name_w = name_w.clone();
         logfile.LoggerName = open_name_w.as_mut_ptr();
         logfile.Anonymous1.ProcessTraceMode =
-            PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+            PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
         logfile.Anonymous2.EventRecordCallback = Some(etw_event_callback);
 
         let trace_handle = unsafe { OpenTraceW(&mut logfile) };
         if trace_handle.Value == INVALID_HANDLE_VALUE as u64 || trace_handle.Value == u64::MAX {
-            stop_named_session(&name_w);
-            return Self {
-                available: false,
-                session_handle: 0,
-                trace_handle: 0,
-                worker: None,
-                cached_fg_pid: 0,
-                cached_fg_allowed: false,
-            };
+            monitor.source = "ETW OpenTrace failed".into();
+            monitor.stop();
+            return monitor;
         }
 
         ETW_RUNNING.store(true, Ordering::Release);
@@ -487,50 +483,43 @@ impl EtwFpsMonitor {
             })
             .ok();
 
-        Self {
-            available: worker.is_some(),
-            session_handle: session_handle.Value,
-            trace_handle: th_val,
-            worker,
-            cached_fg_pid: 0,
-            cached_fg_allowed: false,
-        }
-    }
-
-    /// Updates the foreground PID gate (only queries process name when foreground PID changes).
-    pub fn refresh_foreground_pid(&mut self) {
-        if !self.available {
-            return;
-        }
-        let fg_pid = unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.is_null() {
-                0
-            } else {
-                let mut pid: u32 = 0;
-                GetWindowThreadProcessId(hwnd, &mut pid);
-                pid
-            }
-        };
-        if fg_pid != self.cached_fg_pid {
-            self.cached_fg_pid = fg_pid;
-            self.cached_fg_allowed = fg_pid != 0
-                && fg_pid != SELF_PID.load(Ordering::Relaxed)
-                && !is_ignored_desktop_process(fg_pid);
-            ALLOWED_FG_PID.store(
-                if self.cached_fg_allowed { fg_pid } else { 0 },
-                Ordering::Relaxed,
-            );
-        }
+        monitor.trace_handle = th_val;
+        monitor.available = worker.is_some();
+        monitor.worker = worker;
+        if !monitor.available { monitor.stop(); }
+        monitor
     }
 
     /// Reads exact frame-by-frame average FPS (1.0s window) and 1% Low (slowest 1% mean over up to 2.0s / 2048 frames).
     /// Zero heap allocations.
     pub fn sample_fps(&mut self) -> (f32, f32) {
-        if !self.available {
-            return (0.0, 0.0);
+        if !self.available || !ETW_RUNNING.load(Ordering::Acquire) {
+            if self.available {
+                self.source = "ETW consumer stopped".into();
+                self.available = false;
+            }
+            if std::time::Instant::now() >= self.retry_at {
+                self.stop();
+                *self = Self::new(self.diagnostic);
+            }
+            if !self.available { return (f32::NAN, f32::NAN) }
+
         }
-        self.refresh_foreground_pid();
+        update_foreground();
+        if self.last_health.elapsed() >= std::time::Duration::from_secs(10) {
+            self.last_health = std::time::Instant::now();
+            let mut props=SessionPropsBuf::new(&[0;128]);
+            unsafe {
+                if ControlTraceW(CONTROLTRACE_HANDLE{Value:self.session_handle},ptr::null(),props.as_mut_ptr(),EVENT_TRACE_CONTROL_QUERY)==ERROR_SUCCESS {
+                    let p=&*props.as_mut_ptr();
+                    let lost=p.EventsLost.wrapping_add(p.RealTimeBuffersLost);
+                    if lost!=self.lost {
+                        self.lost=lost;
+                        global_tracker().lock().unwrap_or_else(|e|e.into_inner()).active_pid=0;
+                    }
+                }
+            }
+        }
         let allowed = ALLOWED_FG_PID.load(Ordering::Relaxed);
         if allowed == 0 {
             return (0.0, 0.0);
@@ -541,10 +530,46 @@ impl EtwFpsMonitor {
             QueryPerformanceCounter(&mut now_qpc);
         }
         let freq = QPC_FREQ.load(Ordering::Relaxed).max(1) as i64;
+        calculate_fps(global_tracker(),allowed,now_qpc,freq)
+    }
+
+    pub fn stop(&mut self) {
+        self.available = false;
+        let name_w = [0u16;128];
+        if self.session_handle != 0 {
+            let mut props = SessionPropsBuf::new(&name_w);
+            unsafe {
+                let _ = ControlTraceW(
+                    CONTROLTRACE_HANDLE {
+                        Value: self.session_handle,
+                    },
+                    ptr::null(),
+                    props.as_mut_ptr(),
+                    EVENT_TRACE_CONTROL_STOP,
+                );
+            }
+            self.session_handle = 0;
+        }
+        if self.trace_handle != 0 {
+            unsafe {
+                let _ = CloseTrace(PROCESSTRACE_HANDLE {
+                    Value: self.trace_handle,
+                });
+            }
+            self.trace_handle = 0;
+        }
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        if self.owner != 0 { unsafe { CloseHandle(self.owner as _) }; self.owner = 0; }
+    }
+}
+
+fn calculate_fps(tracker:&Mutex<EtwTracker>,allowed:u32,now_qpc:i64,freq:i64)->(f32,f32) {
         // Allow up to 2.2s staleness because ETW FlushTimer is 1s
         let stale_cutoff = now_qpc.saturating_sub(freq * 2 + freq / 2);
 
-        let Ok(trk) = global_tracker().lock() else {
+        let Ok(trk) = tracker.lock() else {
             return (0.0, 0.0);
         };
         if trk.active_pid != allowed {
@@ -555,21 +580,22 @@ impl EtwFpsMonitor {
         let mut best_idx: Option<usize> = None;
         let mut best_recent_count: usize = 0;
 
+        let newest = trk.chains.iter().filter(|c| c.pid == allowed && c.len > 0)
+            .map(|c| c.last_qpc).max().unwrap_or(0);
+        let recent_1s_cutoff = newest.saturating_sub(freq);
         for (i, c) in trk.chains.iter().enumerate() {
-            if c.pid != allowed || c.len < 6 || c.last_qpc < stale_cutoff {
+            if c.pid != allowed || c.len == 0 || c.last_qpc < stale_cutoff {
                 continue;
             }
-            let recent_1s_cutoff = c.last_qpc.saturating_sub(freq);
-            let mut cnt = 0usize;
-            for k in 0..c.len {
-                let idx = (c.write_idx + RING_CAP - 1 - k) % RING_CAP;
-                if c.samples[idx].0 >= recent_1s_cutoff {
-                    cnt += 1;
-                } else {
-                    break;
-                }
+
+            let oldest = (c.write_idx + RING_CAP - c.len) % RING_CAP;
+            let (mut lo, mut hi) = (0,c.len);
+            while lo < hi {
+                let mid = (lo+hi)/2;
+                if c.samples[(oldest+mid)%RING_CAP].0 < recent_1s_cutoff { lo=mid+1 } else { hi=mid }
             }
-            if cnt > best_recent_count {
+            let cnt=c.len-lo;
+            if cnt>best_recent_count || (cnt>0 && cnt==best_recent_count && best_idx.is_some_and(|j| c.last_qpc>trk.chains[j].last_qpc)) {
                 best_recent_count = cnt;
                 best_idx = Some(i);
             }
@@ -604,19 +630,19 @@ impl EtwFpsMonitor {
         }
         drop(trk);
 
-        if n_1s < 6 || sum_1s_ms <= 10.0 {
+        if n_1s == 0 || sum_1s_ms <= 0.0 {
             return (0.0, 0.0);
         }
 
         let avg_fps = ((n_1s as f64) * 1000.0 / sum_1s_ms) as f32;
-        if !(10.0..=2000.0).contains(&avg_fps) {
+        if !avg_fps.is_finite() || avg_fps <= 0.0 {
             return (0.0, 0.0);
         }
 
         // True 1% Low (PresentMon / CapFrameX standard): average of the slowest 1% of frame times
         let slice = &mut dt_buf[..n_2s];
-        slice.sort_unstable_by(|a, b| a.total_cmp(b));
-        let slow_k = (n_2s / 100).max(1);
+        let slow_k = n_2s.div_ceil(100);
+        slice.select_nth_unstable_by(n_2s - slow_k, |a,b| a.total_cmp(b));
         let slow_sum: f64 = slice[n_2s - slow_k..].iter().map(|&v| v as f64).sum();
         let slow_mean_ms = (slow_sum / slow_k as f64).max(0.25);
         let low_1p = (1000.0 / slow_mean_ms as f32).min(avg_fps);
@@ -624,44 +650,50 @@ impl EtwFpsMonitor {
         (avg_fps, low_1p)
     }
 
-    pub fn stop(&mut self) {
-        if !self.available {
-            return;
-        }
-        self.available = false;
-        let name_w = to_wide_null(SESSION_NAME);
-        if self.session_handle != 0 {
-            let mut props = SessionPropsBuf::new(&name_w);
-            unsafe {
-                let _ = ControlTraceW(
-                    CONTROLTRACE_HANDLE {
-                        Value: self.session_handle,
-                    },
-                    name_w.as_ptr(),
-                    props.as_mut_ptr(),
-                    EVENT_TRACE_CONTROL_STOP,
-                );
-            }
-            self.session_handle = 0;
-        } else {
-            stop_named_session(&name_w);
-        }
-        if self.trace_handle != 0 {
-            unsafe {
-                let _ = CloseTrace(PROCESSTRACE_HANDLE {
-                    Value: self.trace_handle,
-                });
-            }
-            self.trace_handle = 0;
-        }
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
-        }
-    }
-}
-
 impl Drop for EtwFpsMonitor {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wow64_sync_interval_is_not_flags() {
+        let data = [17,0,0,0, 0,0,0,0, 1,0,0,0];
+        assert_eq!(present_chain(&data, 4, true), Some(17));
+        assert_eq!(present_chain(&data[..6], 4, true), None);
+        assert_eq!(present_chain(&[0,0,0,0,1,0,0,0],4,true),None);
+    }
+    #[test]
+    fn stop_and_stall_have_distinct_results() {
+        let mut tracker=EtwTracker::new();
+        let freq=QPC_FREQ.load(Ordering::Relaxed) as i64;
+        let mut tick=freq;
+        for _ in 0..121 { tracker.record_present(1,7,tick); tick+=freq/60; }
+        tick+=freq*6/10;
+        tracker.record_present(1,7,tick);
+        let tracker=Mutex::new(tracker);
+        let (avg,low)=calculate_fps(&tracker,1,tick,freq);
+        assert!(avg>10.0 && avg<60.0 && low<2.0);
+        assert_eq!(calculate_fps(&tracker,1,tick+freq*3,freq),(0.0,0.0));
+    }
+    #[test]
+    fn switches_to_active_swap_chain() {
+        let mut tracker = EtwTracker::new();
+        let freq = QPC_FREQ.load(Ordering::Relaxed) as i64;
+        for i in 0..=240 { tracker.record_present(1,11,freq+i*freq/240); }
+        for i in 0..=60 { tracker.record_present(1,22,2*freq+1+i*freq/60); }
+        let (fps,low)=calculate_fps(&Mutex::new(tracker),1,3*freq+1,freq);
+        assert!((fps-60.0).abs()<0.1 && (low-60.0).abs()<0.1);
+    }
+    #[test]
+    fn retains_long_frame() {
+        let mut t = EtwTracker::new();
+        let freq = QPC_FREQ.load(Ordering::Relaxed) as i64;
+        t.record_present(1,1,freq);
+        t.record_present(1,1,freq + freq*6/10);
+        assert!((t.chains[0].samples[0].1-600.0).abs()<0.1);
     }
 }

@@ -89,7 +89,9 @@ pub enum ControlCmd {
     SetDemo(bool),
     RescanUsb,
     UsbDeviceChanged,
-    PauseUsb(u64),
+    DisplayChanged,
+    RefreshInventory,
+    LeaseUsb(crate::serial_link::LeaseRequest),
     OpenStudio,
     Quit,
 }
@@ -106,7 +108,12 @@ pub struct SharedState {
     pub gpu_full: Arc<str>,
     pub demo_mode: bool,
     pub metrics: Metrics,
+    pub actual_period_ms: f64,
+    pub sample_hz: f64,
     pub sample_count: u64,
+    pub sampled_at: Option<std::time::Instant>,
+    pub timings: Arc<Mutex<crate::metrics::Timings>>,
+    pub missed_ticks: u64,
     pub tx_packets: u64,
     pub tx_errors: u64,
     pub last_frame: Arc<str>,
@@ -140,6 +147,8 @@ impl Default for SharedState {
             demo_mode: false,
             metrics: Metrics::default(),
             sample_count: 0,
+            sample_hz: 1.0, actual_period_ms:0.0,
+            sampled_at: None, timings: Default::default(), missed_ticks: 0,
             tx_packets: 0,
             tx_errors: 0,
             last_frame: Arc::from(""),
@@ -290,12 +299,12 @@ fn format_tooltip(st: &SharedState) -> String {
     if m.fps > 0.5 {
         format!(
             "CaseSubscreen [{}]\nCPU {:.0}C {:.0}W | GPU {:.0}C | {:.0} FPS",
-            link, m.cpu_temp, m.cpu_power_w, m.gpu_temp, m.fps
+            link, m.reading(crate::metrics::CPU_TEMP,m.cpu_temp), m.reading(crate::metrics::CPU_POWER_W,m.cpu_power_w), m.reading(crate::metrics::GPU_TEMP,m.gpu_temp), m.reading(crate::metrics::FPS,m.fps)
         )
     } else {
         format!(
             "CaseSubscreen [{}]\nCPU {:.0}C {:.0}W | GPU {:.0}C {:.0}W",
-            link, m.cpu_temp, m.cpu_power_w, m.gpu_temp, m.gpu_power_w
+            link, m.reading(crate::metrics::CPU_TEMP,m.cpu_temp), m.reading(crate::metrics::CPU_POWER_W,m.cpu_power_w), m.reading(crate::metrics::GPU_TEMP,m.gpu_temp), m.reading(crate::metrics::GPU_POWER_W,m.gpu_power_w)
         )
     }
 }
@@ -311,7 +320,16 @@ pub(crate) fn relaunch_elevated_async(tx: mpsc::Sender<ControlCmd>) {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let verb = to_wide("runas");
         let file = to_wide(&exe_str);
-        let params = to_wide("--relaunch");
+        let Ok(ready) = crate::windows_process::handoff_event() else { return };
+        let mut args = Vec::new();
+        let mut original=std::env::args().skip(1);
+        while let Some(arg)=original.next() {
+            if arg=="--handoff-from" { original.next(); continue }
+            if arg!="--relaunch" { args.push(crate::windows_process::quote(&arg)); }
+        }
+        args.push(format!("--handoff-from {}",std::process::id()));
+        args.push("--relaunch".into());
+        let params = to_wide(&args.join(" "));
         let rc = ShellExecuteW(
             ptr::null_mut(),
             verb.as_ptr(),
@@ -321,46 +339,40 @@ pub(crate) fn relaunch_elevated_async(tx: mpsc::Sender<ControlCmd>) {
             SW_SHOWNORMAL,
         ) as isize;
         CoUninitialize();
-        if rc > 32 {
+        if rc > 32 && windows_sys::Win32::System::Threading::WaitForSingleObject(ready.0, 30000)==0 {
             let _ = tx.send(ControlCmd::Quit);
             request_tray_quit();
         }
     });
 }
 
-/// Spawns autostart Task Scheduler registration off the UI thread (non-blocking during UAC).
+pub(crate) fn autostart_command(mode: &str) -> Option<(std::path::PathBuf, String)> {
+    let exe = std::env::current_exe().ok()?.to_string_lossy().replace('\'', "''");
+    let script = include_str!("../scripts/install_autostart.ps1").trim_start_matches('\u{feff}');
+    let ps = crate::windows_process::powershell().ok()?;
+    Some((ps, format!("& {{ {script} }} -ExePath '{exe}' -Mode {mode}")))
+}
+
 pub(crate) fn run_autostart_script(install: bool) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let exe_path = exe.to_string_lossy().into_owned();
     thread::spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        let ps_cmd = if install {
-            format!(
-                "-NoProfile -ExecutionPolicy Bypass -Command \"\
-                $action = New-ScheduledTaskAction -Execute '{}'; \
-                $trigger = New-ScheduledTaskTrigger -AtLogOn; \
-                $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest; \
-                $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Days 0); \
-                Register-ScheduledTask -TaskName 'CaseSubscreenAgent' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force\"",
-                exe_path.replace('\'', "''")
-            )
-        } else {
-            "-NoProfile -ExecutionPolicy Bypass -Command \"Unregister-ScheduledTask -TaskName 'CaseSubscreenAgent' -Confirm:$false -ErrorAction SilentlyContinue\"".to_string()
-        };
+        use windows_sys::Win32::UI::Shell::{ShellExecuteExW,SHELLEXECUTEINFOW,SEE_MASK_NOCLOSEPROCESS};
+        use windows_sys::Win32::System::Threading::{WaitForSingleObject,GetExitCodeProcess,INFINITE};
+        let Some((ps, cmd)) = autostart_command(if install {"Install"} else {"Remove"}) else { return };
+        let args = to_wide(&format!("-NoProfile -ExecutionPolicy Bypass -Command {}",crate::windows_process::quote(&cmd)));
+        let path = crate::windows_process::wide(ps.as_os_str());
         let verb = to_wide("runas");
-        let file = to_wide("powershell.exe");
-        let args = to_wide(&ps_cmd);
-        ShellExecuteW(
-            ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            args.as_ptr(),
-            ptr::null(),
-            0, // SW_HIDE
-        );
-        CoUninitialize();
+        let mut info:SHELLEXECUTEINFOW=std::mem::zeroed();
+        info.cbSize=std::mem::size_of_val(&info) as u32;
+        info.fMask=SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb=verb.as_ptr(); info.lpFile=path.as_ptr(); info.lpParameters=args.as_ptr();
+        let mut code=1;
+        if ShellExecuteExW(&mut info)!=0 && !info.hProcess.is_null() {
+            WaitForSingleObject(info.hProcess,INFINITE);
+            GetExitCodeProcess(info.hProcess,&mut code);
+            windows_sys::Win32::Foundation::CloseHandle(info.hProcess);
+        }
+        if code!=0 { crate::windows_process::notice("计划任务修改未完成。请核对管理员授权和安装目录权限。"); }
+        with_studio(|s| s.refresh_inventory());
     });
 }
 
@@ -382,17 +394,17 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let m = st.metrics;
     let readout = format!(
         "CPU {:.0}%  {:.1}°C  {:.0}MHz  {:.0}W",
-        m.cpu_usage, m.cpu_temp, m.cpu_clock_mhz, m.cpu_power_w
+        m.reading(crate::metrics::CPU_USAGE, m.cpu_usage), m.reading(crate::metrics::CPU_TEMP, m.cpu_temp), m.reading(crate::metrics::CPU_CLOCK_MHZ, m.cpu_clock_mhz), m.reading(crate::metrics::CPU_POWER_W, m.cpu_power_w)
     );
     let gpu_readout = if m.fps > 0.5 {
         format!(
             "GPU {:.0}%  {:.0}°C  {:.0}W  |  FPS {:.0} (1% {:.0})",
-            m.gpu_usage, m.gpu_temp, m.gpu_power_w, m.fps, m.fps_1p_low
+            m.reading(crate::metrics::GPU_USAGE, m.gpu_usage), m.reading(crate::metrics::GPU_TEMP, m.gpu_temp), m.reading(crate::metrics::GPU_POWER_W, m.gpu_power_w), m.reading(crate::metrics::FPS, m.fps), m.reading(crate::metrics::FPS_1P_LOW, m.fps_1p_low)
         )
     } else {
         format!(
             "GPU {:.0}%  {:.0}°C  {:.0}MHz  {:.0}W",
-            m.gpu_usage, m.gpu_temp, m.gpu_clock_mhz, m.gpu_power_w
+            m.reading(crate::metrics::GPU_USAGE, m.gpu_usage), m.reading(crate::metrics::GPU_TEMP, m.gpu_temp), m.reading(crate::metrics::GPU_CLOCK_MHZ, m.gpu_clock_mhz), m.reading(crate::metrics::GPU_POWER_W, m.gpu_power_w)
         )
     };
     let src_label = format!("采集源：{} / {}", st.cpu_source, st.gpu_source);
@@ -587,9 +599,11 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        0x007e => { send_cmd(ControlCmd::DisplayChanged); 0 }
         WM_DEVICECHANGE => {
             if wparam == DBT_DEVICEARRIVAL || wparam == DBT_DEVNODES_CHANGED {
                 send_cmd(ControlCmd::UsbDeviceChanged);
+                with_studio(|s| s.refresh_inventory());
             }
             1
         }
@@ -735,6 +749,7 @@ pub fn run_tray_loop(
 
         SetTimer(hwnd, TIMER_TOOLTIP_ID, 2000, None);
 
+        let _foreground_hook = crate::etw_fps::ForegroundHook::install();
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);

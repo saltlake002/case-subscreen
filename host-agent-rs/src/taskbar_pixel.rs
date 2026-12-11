@@ -4,7 +4,6 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -68,7 +67,7 @@ impl TaskbarHandle {
     ) -> Self {
         let hwnd_raw = Arc::new(AtomicIsize::new(0));
         let slot = Arc::clone(&hwnd_raw);
-        thread::spawn(move || {
+        crate::ui_threads::spawn(move || {
             run_taskbar_thread(slot, state, tx, stop_flag, force_visible);
         });
         Self { hwnd_raw }
@@ -546,7 +545,8 @@ impl StackFmt {
     fn push_str(&mut self, s: &str) {
         let bytes = s.as_bytes();
         let avail = self.buf.len() - self.len;
-        let n = bytes.len().min(avail);
+        let mut n = bytes.len().min(avail);
+        while !s.is_char_boundary(n) {n-=1;}
         self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
         self.len += n;
     }
@@ -576,6 +576,7 @@ impl StackFmt {
     #[inline]
     fn fmt_int_suffix(val: f32, max_val: f32, suffix: &str) -> Self {
         let mut f = Self::new();
+        if !val.is_finite() {f.push_str("--");return f;}
         f.push_u32(val.clamp(0.0, max_val).round() as u32);
         f.push_str(suffix);
         f
@@ -584,6 +585,7 @@ impl StackFmt {
     #[inline]
     fn fmt_one_dec_suffix(val: f32, max_val: f32, suffix: &str) -> Self {
         let mut f = Self::new();
+        if !val.is_finite() {f.push_str("--");return f;}
         let tenths = (val.clamp(0.0, max_val) * 10.0).round() as u32;
         f.push_u32(tenths / 10);
         f.push_str(".");
@@ -601,11 +603,11 @@ impl StackFmt {
     // ==================== MODULE 1: CPU (x: 18..174) ====================
     let cpu_hot = m.cpu_temp >= st.cpu_alert_c as f32;
     let cpu_temp_col = if cpu_hot { 0xE52521 } else { 0xF5F5F3 };
-    let cpu_temp_fmt = StackFmt::fmt_int_suffix(m.cpu_temp, 125.0, "°");
-    let cpu_temp_str = if m.cpu_temp > 1.0 { cpu_temp_fmt.as_str() } else { "--°" };
-    let cpu_w_fmt = StackFmt::fmt_int_suffix(m.cpu_power_w, 999.0, "W");
-    let cpu_w_str = if m.cpu_power_w >= 0.5 { cpu_w_fmt.as_str() } else { "--W" };
-    let cpu_u_fmt = StackFmt::fmt_int_suffix(m.cpu_usage, 100.0, "%");
+    let cpu_temp_fmt = StackFmt::fmt_int_suffix(if m.valid & crate::metrics::CPU_TEMP !=0 {m.cpu_temp} else {f32::NAN}, 125.0, "°");
+    let cpu_temp_str = cpu_temp_fmt.as_str();
+    let cpu_w_fmt = StackFmt::fmt_int_suffix(if m.valid & crate::metrics::CPU_POWER_W !=0 {m.cpu_power_w} else {f32::NAN}, 999.0, "W");
+    let cpu_w_str = cpu_w_fmt.as_str();
+    let cpu_u_fmt = StackFmt::fmt_int_suffix(if m.valid & crate::metrics::CPU_USAGE !=0 {m.cpu_usage} else {f32::NAN}, 100.0, "%");
 
     canvas.draw_micro(18, 5, "CPU", 2, accent, 255, glass);
     canvas.draw_micro(76, 5, cpu_u_fmt.as_str(), 2, 0xE8E8E6, 255, glass);
@@ -618,11 +620,11 @@ impl StackFmt {
     // ==================== MODULE 2: GPU (x: 194..350) ====================
     let gpu_hot = m.gpu_temp >= st.gpu_alert_c as f32;
     let gpu_temp_col = if gpu_hot { 0xE52521 } else { 0xF5F5F3 };
-    let gpu_temp_fmt = StackFmt::fmt_int_suffix(m.gpu_temp, 125.0, "°");
-    let gpu_temp_str = if m.gpu_temp > 1.0 { gpu_temp_fmt.as_str() } else { "--°" };
-    let gpu_w_fmt = StackFmt::fmt_int_suffix(m.gpu_power_w, 999.0, "W");
-    let gpu_w_str = if m.gpu_power_w >= 0.5 { gpu_w_fmt.as_str() } else { "--W" };
-    let gpu_u_fmt = StackFmt::fmt_int_suffix(m.gpu_usage, 100.0, "%");
+    let gpu_temp_fmt = StackFmt::fmt_int_suffix(if m.valid & crate::metrics::GPU_TEMP !=0 {m.gpu_temp} else {f32::NAN}, 125.0, "°");
+    let gpu_temp_str = gpu_temp_fmt.as_str();
+    let gpu_w_fmt = StackFmt::fmt_int_suffix(if m.valid & crate::metrics::GPU_POWER_W !=0 {m.gpu_power_w} else {f32::NAN}, 999.0, "W");
+    let gpu_w_str = gpu_w_fmt.as_str();
+    let gpu_u_fmt = StackFmt::fmt_int_suffix(if m.valid & crate::metrics::GPU_USAGE !=0 {m.gpu_usage} else {f32::NAN}, 100.0, "%");
 
     canvas.draw_micro(194, 5, "GPU", 2, 0xD2D2D0, 255, glass);
     canvas.draw_micro(252, 5, gpu_u_fmt.as_str(), 2, 0xE8E8E6, 255, glass);
@@ -634,15 +636,15 @@ impl StackFmt {
 
     // ==================== MODULE 3: FPS (in-game) or RAM/VRAM (x: 370..466) ====================
     if m.fps > 0.5 {
-        let fps_fmt = StackFmt::fmt_int_suffix(m.fps, 999.0, "");
-        let low_fmt = StackFmt::fmt_int_suffix(m.fps_1p_low, 999.0, "");
+        let fps_fmt = StackFmt::fmt_int_suffix(if m.valid & crate::metrics::FPS !=0 {m.fps} else {f32::NAN}, 999.0, "");
+        let low_fmt = StackFmt::fmt_int_suffix(if m.valid & crate::metrics::FPS_1P_LOW !=0 {m.fps_1p_low} else {f32::NAN}, 999.0, "");
         canvas.draw_micro(370, 5, "FPS", 2, accent, 255, glass);
         canvas.draw_micro_right(466, 5, low_fmt.as_str(), 2, 0x9C9C9A, 225, glass);
         let fw = canvas.measure_5x7(fps_fmt.as_str(), 2);
         canvas.draw_text_5x7(370 + ((96 - fw).max(0) / 2), 19, fps_fmt.as_str(), 2, 0xF5F5F3, 255, glass);
     } else {
-        let ram_fmt = StackFmt::fmt_one_dec_suffix(m.ram_used_gb, 999.0, "G");
-        let vrm_fmt = StackFmt::fmt_one_dec_suffix(m.vram_used_gb, 999.0, "G");
+        let ram_fmt = StackFmt::fmt_one_dec_suffix(if m.valid & crate::metrics::RAM_USED_GB !=0 {m.ram_used_gb} else {f32::NAN}, 999.0, "G");
+        let vrm_fmt = StackFmt::fmt_one_dec_suffix(if m.valid & crate::metrics::VRAM_USED_GB !=0 {m.vram_used_gb} else {f32::NAN}, 999.0, "G");
         canvas.draw_micro(370, 7, "RAM", 2, 0xA8A8A6, 240, glass);
         canvas.draw_micro_right(466, 7, ram_fmt.as_str(), 2, 0xF5F5F3, 255, glass);
         canvas.draw_micro(370, 23, "VRM", 2, 0x8E8E92, 235, glass);
@@ -705,7 +707,9 @@ impl StackFmt {
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct RenderKey {
-    sample_count: u64,
+    displayed:[i32;10],
+    valid:u16,
+    history_tick:u64,
     pulse_on: bool,
     accent_rgb: u32,
     cpu_alert_c: u8,
@@ -738,6 +742,7 @@ struct TaskbarRuntime {
     dib_bits: *mut u32,
     phys_w: usize,
     phys_h: usize,
+    history_clock:std::time::Instant,
     last_sample_count: u64,
     last_render_key: Option<RenderKey>,
     dragging: bool,
@@ -748,7 +753,14 @@ struct TaskbarRuntime {
 }
 
 impl Drop for TaskbarRuntime {
-    fn drop(&mut self) {
+    fn drop(&mut self) { self.release_surface(); }
+}
+impl TaskbarRuntime {
+    fn release_surface(&mut self) {
+        self.dib_bits=std::ptr::null_mut();
+        self.phys_w=0;
+        self.phys_h=0;
+        self.last_render_key=None;
         unsafe {
             // Restore stock bitmap into mem_dc BEFORE deleting dib_bmp (Win32 GDI requirement)
             if !self.mem_dc.0.is_null() && !self.old_bmp.0.is_null() {
@@ -944,8 +956,7 @@ impl TaskbarRuntime {
         } else {
             default_x
         };
-        let max_x = (tb_r - self.phys_w as i32 - 8).max(tb_l);
-        self.cur_x = raw_x.clamp(tb_l + 4, max_x);
+        self.cur_x = dock_x(raw_x,tb_l,tb_r,self.phys_w);
         self.cur_y = y;
     }
 
@@ -969,9 +980,12 @@ impl TaskbarRuntime {
 
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // Sync heartbeat LED pulse to 1 Hz telemetry sample cadence (eliminates redundant sub-second redraws)
-        let pulse_on = (st.sample_count % 2) == 0;
+        let tick=self.history_clock.elapsed().as_secs();
+        let pulse_on = tick%2==0;
+        let m=&st.metrics;
         let key = RenderKey {
-            sample_count: st.sample_count,
+            displayed:[m.cpu_temp,m.cpu_usage,m.cpu_power_w,m.gpu_temp,m.gpu_usage,m.gpu_power_w,m.fps,m.fps_1p_low,m.ram_used_gb*10.0,m.vram_used_gb*10.0].map(|v|v.round() as i32),
+            valid:m.valid, history_tick:tick,
             pulse_on,
             accent_rgb: st.accent_rgb,
             cpu_alert_c: st.cpu_alert_c,
@@ -987,10 +1001,10 @@ impl TaskbarRuntime {
         if !force && self.last_render_key == Some(key) {
             return;
         }
-        self.last_render_key = Some(key);
 
-        if st.sample_count != self.last_sample_count && st.sample_count > 0 {
-            self.last_sample_count = st.sample_count;
+
+        if (tick != self.last_sample_count || !self.hist_seeded) && st.sample_count > 0 {
+            self.last_sample_count = tick;
             let cu = st.metrics.cpu_usage.clamp(0.0, 100.0);
             let gu = st.metrics.gpu_usage.clamp(0.0, 100.0);
             if !self.hist_seeded {
@@ -1038,7 +1052,7 @@ impl TaskbarRuntime {
                 SourceConstantAlpha: 255,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            let _ = UpdateLayeredWindow(
+            let result = UpdateLayeredWindow(
                 self.hwnd,
                 HDC::default(),
                 Some(&pt_dst),
@@ -1049,6 +1063,7 @@ impl TaskbarRuntime {
                 Some(&blend),
                 ULW_ALPHA,
             );
+            self.last_render_key = result.is_ok().then_some(key);
         }
     }
 
@@ -1266,8 +1281,7 @@ unsafe extern "system" fn taskbar_wnd_proc(
                             } else {
                                 (0, GetSystemMetrics(SM_CXSCREEN).max(1280))
                             };
-                            let max_x = (tb_r - rt.phys_w as i32 - 8).max(tb_l);
-                            rt.cur_x = (pt.x - rt.drag_offset_x).clamp(tb_l + 4, max_x);
+                            rt.cur_x = dock_x(pt.x - rt.drag_offset_x,tb_l,tb_r,rt.phys_w);
                             Some(TbWinAction {
                                 render_now: true,
                                 ..Default::default()
@@ -1407,6 +1421,9 @@ unsafe extern "system" fn taskbar_wnd_proc(
                             }
                             TCMD_HIDE => {
                                 rt.visible = false;
+                                rt.release_surface();
+                                rt.canvas = PixelCanvas::new(0,0);
+                                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_TASKBAR_ID);
                                 rt.prefs.taskbar_enabled = false;
                                 rt.prefs.save_taskbar_fields();
                                 rt.sync_shared();
@@ -1429,6 +1446,7 @@ unsafe extern "system" fn taskbar_wnd_proc(
                         let rt = g.as_mut()?;
                         let next = !rt.visible;
                         rt.visible = next;
+                        if next { SetTimer(hwnd, TIMER_TASKBAR_ID, 1000, None); } else { rt.release_surface(); rt.canvas=PixelCanvas::new(0,0); let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, TIMER_TASKBAR_ID); }
                         rt.hidden_for_fullscreen = false;
                         rt.prefs.taskbar_enabled = next;
                         rt.prefs.save_taskbar_fields();
@@ -1602,7 +1620,7 @@ fn run_taskbar_thread(
         hist_cpu,
         hist_gpu,
         hist_seeded: false,
-        canvas: PixelCanvas::new(lw, LOGICAL_H),
+        canvas: if start_visible { PixelCanvas::new(lw, LOGICAL_H) } else { PixelCanvas::new(0,0) },
         mem_dc: HDC::default(),
         old_bmp: HGDIOBJ::default(),
         dib_bmp: HBITMAP::default(),
@@ -1610,6 +1628,7 @@ fn run_taskbar_thread(
         phys_w: 0,
         phys_h: 0,
         last_sample_count: 0,
+        history_clock:std::time::Instant::now(),
         last_render_key: None,
         dragging: false,
         in_menu: false,
@@ -1640,9 +1659,10 @@ fn run_taskbar_thread(
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
-        let _ = SetTimer(hwnd, TIMER_TASKBAR_ID, 1000, None);
+        if start_visible { let _ = SetTimer(hwnd, TIMER_TASKBAR_ID, 1000, None); }
 
         let mut msg = MSG::default();
+        if crate::ui_threads::closing() { let _ = PostMessageW(hwnd, WM_TB_QUIT, WPARAM(0), LPARAM(0)); }
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -1655,4 +1675,19 @@ fn run_taskbar_thread(
             *g = None;
         }
     });
+}
+
+fn dock_x(x:i32,left:i32,right:i32,width:usize)->i32 {
+    let min=left.saturating_add(4);
+    let max=right.saturating_sub(width as i32).saturating_sub(8).max(min);
+    x.clamp(min,max)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn narrow_taskbar_has_valid_bounds() {
+        for w in [48,615,616] { assert_eq!(dock_x(100,0,w,604),4); }
+        assert_eq!(dock_x(-5000,-1920,0,604),-1916);
+    }
 }

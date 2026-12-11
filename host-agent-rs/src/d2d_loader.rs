@@ -1,4 +1,4 @@
-//! On-demand dynamic loader for `d2d1.dll` & `dwrite.dll` + working-set trimmer.
+//! On-demand loading of the system Direct2D and DirectWrite factories.
 //!
 //! By resolving `D2D1CreateFactory` and `DWriteCreateFactory` via `LoadLibraryW` + `GetProcAddress`,
 //! `d2d1.dll` and `dwrite.dll` are completely removed from the executable's static Import Table.
@@ -13,9 +13,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_FACTORY_TYPE, DWRITE_FACTORY_TYPE_SHARED,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use std::sync::Mutex;
 
 type FnD2D1CreateFactory = unsafe extern "system" fn(
     factory_type: D2D1_FACTORY_TYPE,
@@ -33,7 +32,11 @@ type FnDWriteCreateFactory = unsafe extern "system" fn(
 pub fn create_d2d_factory_single_threaded() -> windows::core::Result<ID2D1Factory> {
     unsafe {
         let dll: Vec<u16> = "d2d1.dll\0".encode_utf16().collect();
-        let module = LoadLibraryW(dll.as_ptr());
+        static MODULE: Mutex<usize> = Mutex::new(0);
+        let mut handle=MODULE.lock().unwrap_or_else(|e|e.into_inner());
+        if *handle==0 {*handle=LoadLibraryExW(dll.as_ptr(),ptr::null_mut(),LOAD_LIBRARY_SEARCH_SYSTEM32) as usize;}
+        let module=*handle as *mut c_void;
+        drop(handle);
         if module.is_null() {
             return Err(Error::from_win32());
         }
@@ -59,7 +62,11 @@ pub fn create_d2d_factory_single_threaded() -> windows::core::Result<ID2D1Factor
 pub fn create_dwrite_factory_shared() -> windows::core::Result<IDWriteFactory> {
     unsafe {
         let dll: Vec<u16> = "dwrite.dll\0".encode_utf16().collect();
-        let module = LoadLibraryW(dll.as_ptr());
+        static MODULE: Mutex<usize> = Mutex::new(0);
+        let mut handle=MODULE.lock().unwrap_or_else(|e|e.into_inner());
+        if *handle==0 {*handle=LoadLibraryExW(dll.as_ptr(),ptr::null_mut(),LOAD_LIBRARY_SEARCH_SYSTEM32) as usize;}
+        let module=*handle as *mut c_void;
+        drop(handle);
         if module.is_null() {
             return Err(Error::from_win32());
         }
@@ -77,10 +84,22 @@ pub fn create_dwrite_factory_shared() -> windows::core::Result<IDWriteFactory> {
     }
 }
 
-/// Asks Windows to immediately reclaim freed working-set pages after closing
-/// on-demand Direct2D/WARP windows (Monolith Studio or vertical desktop widget).
-pub fn trim_process_working_set() {
-    unsafe {
-        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+/// Common labels survive repeated paints; dynamic numbers reuse a UTF-16 buffer.
+#[derive(Default)]
+pub struct TextBuffer {
+    labels: std::collections::HashMap<String, Vec<u16>>,
+    scratch: Vec<u16>,
+}
+impl TextBuffer {
+    pub fn encode(&mut self, s: &str) -> &[u16] {
+        if s.len() <= 80 && !s.bytes().any(|c| c.is_ascii_digit()) {
+            if self.labels.contains_key(s) { return &self.labels[s] }
+            if self.labels.len() < 192 {
+                return self.labels.entry(s.to_owned()).or_insert_with(|| s.encode_utf16().collect())
+            }
+        }
+        self.scratch.clear();
+        self.scratch.extend(s.encode_utf16());
+        &self.scratch
     }
 }

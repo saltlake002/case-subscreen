@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::ptr;
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 // AMD ADL SDK (adl_defines.h) ADL_PMLOG_SENSORS
 const SENS_CLK_GFX: usize = 1;
@@ -87,6 +87,7 @@ pub struct AmdAdlReader {
     fn_pm_log: Option<FnQueryPmLogDataGet>,
     fn_vram_used: Option<FnDedicatedVramUsageGet>,
     pub gpu_name: String,
+    pub discrete: bool,
     pub available: bool,
 }
 
@@ -103,6 +104,7 @@ impl AmdAdlReader {
             fn_pm_log: None,
             fn_vram_used: None,
             gpu_name: String::new(),
+            discrete: false,
             available: false,
         };
         r.init();
@@ -111,7 +113,7 @@ impl AmdAdlReader {
 
     fn init(&mut self) {
         let wide: Vec<u16> = "atiadlxx.dll\0".encode_utf16().collect();
-        let dll = unsafe { LoadLibraryW(wide.as_ptr()) };
+        let dll = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if dll.is_null() {
             return;
         }
@@ -158,13 +160,15 @@ impl AmdAdlReader {
             }
 
             // Pick discrete Radeon GPU with largest dedicated VRAM (skip duplicate displays & iGPU)
+            type AsicFamily = unsafe extern "C" fn(*mut c_void, i32, *mut i32, *mut i32) -> i32;
+            let family: Option<AsicFamily> = get_proc(dll,b"ADL2_Adapter_ASICFamilyType_Get\0");
             let mut best_idx: i32 = -1;
             let mut best_vram: f64 = -1.0;
             let mut best_name = String::new();
             let mut seen_bus = HashSet::new();
 
             for inf in &infos {
-                if !seen_bus.insert(inf.i_bus_number) {
+                if seen_bus.contains(&(inf.i_bus_number, inf.i_device_number, inf.i_function_number)) {
                     continue;
                 }
                 let mut mem: MemoryInfo2 = std::mem::zeroed();
@@ -172,7 +176,15 @@ impl AmdAdlReader {
                 if get_mem2(ctx, inf.i_adapter_index, &mut mem) == 0 && mem.i_memory_size > 0 {
                     vram_gb = (mem.i_memory_size as f64) / (1024.0 * 1024.0 * 1024.0);
                 }
-                if vram_gb > best_vram {
+                let (mut flags, mut valid) = (0,0);
+                let discrete = family.is_some_and(|f| f(ctx,inf.i_adapter_index,&mut flags,&mut valid)==0 && flags & valid & 1 != 0);
+                if vram_gb > 0.0 && fn_pm_log.is_some() && (discrete, vram_gb) > (self.discrete, best_vram) {
+                    let mut pm: PmLogDataOutput = std::mem::zeroed();
+                    pm.size = size_of::<PmLogDataOutput>() as i32;
+                    if !fn_pm_log.is_some_and(|read| read(ctx,inf.i_adapter_index,&mut pm)==0 &&
+                        [SENS_ACT_GFX,SENS_TEMP_EDGE,SENS_TEMP_HOTSPOT,SENS_CLK_GFX].iter().any(|&i| pm.sensors[i].supported!=0 && pm.sensors[i].value>=0)) { continue }
+                    seen_bus.insert((inf.i_bus_number,inf.i_device_number,inf.i_function_number));
+                    self.discrete = discrete;
                     best_vram = vram_gb;
                     best_idx = inf.i_adapter_index;
                     best_name = c_bytes_to_string(&inf.str_adapter_name);

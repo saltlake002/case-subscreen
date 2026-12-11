@@ -87,13 +87,43 @@ struct Fonts {
     f13_mono: IDWriteTextFormat,
 }
 
+// Conservative bands shared by the four gauges. Coordinates are relative to
+// the body. Overlap deliberately includes the avionics spine and dot labels.
+fn dirty_band(old:&RenderSnapshot,new:&RenderSnapshot)->Option<(f32,f32)> {
+    let mut top=CONTENT_H;
+    let mut bottom=0.0f32;
+    let mut include=|a:f32,b:f32| { top=top.min(a); bottom=bottom.max(b); };
+    if new.page==4 {
+        if old.active_face!=new.active_face { include(410.0,780.0); }
+        if old.usb_port!=new.usb_port || old.sample_count!=new.sample_count { include(990.0,1090.0); }
+        if old.cpu_source!=new.cpu_source || old.gpu_source!=new.gpu_source {include(1200.0,1500.0);}
+    } else {
+        use crate::metrics::*;
+        let (a,b)=(old.smooth.fields(),new.smooth.fields());
+        let mut changes=old.smooth.valid ^ new.smooth.valid;
+        for i in 0..a.len() { if a[i]!=b[i] {changes|=1<<i;} }
+        if changes & (FPS|FPS_1P_LOW)!=0 {include(0.0,360.0);}
+        if changes & (CPU_POWER_W|GPU_POWER_W)!=0 {include(0.0,CONTENT_H);}
+        if changes & (CPU_USAGE|CPU_TEMP|CPU_CLOCK_MHZ)!=0 || old.hist_cpu!=new.hist_cpu ||
+            old.cpu_alert_c!=new.cpu_alert_c || old.cpu_full!=new.cpu_full || old.cpu_short!=new.cpu_short {include(250.0,870.0);}
+        if changes & (GPU_USAGE|GPU_TEMP|GPU_CLOCK_MHZ)!=0 || old.hist_gpu!=new.hist_gpu ||
+            old.gpu_alert_c!=new.gpu_alert_c || old.gpu_full!=new.gpu_full || old.gpu_short!=new.gpu_short {include(710.0,1390.0);}
+        if new.page==3 && changes & (CPU_USAGE|GPU_USAGE)!=0 {include(445.0,1350.0);}
+        if changes & (VRAM_USED_GB|VRAM_TOTAL_GB|RAM_USED_GB|RAM_TOTAL_GB)!=0 {include(if new.page==2 {750.0} else {1180.0},CONTENT_H);}
+    }
+    (bottom>top).then_some((HEADER_H+top,HEADER_H+bottom))
+}
+
 pub struct MonolithRenderer {
+    previous:Option<RenderSnapshot>,
+    text_buffer: std::cell::RefCell<crate::d2d_loader::TextBuffer>,
     d2d: ID2D1Factory,
     #[allow(dead_code)]
     dw: IDWriteFactory,
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     fonts: Fonts,
+    chrome: Option<(u8, u8, u32, bool, bool, u32, u32)>,
     pixel_w: u32,
     pixel_h: u32,
 }
@@ -138,11 +168,14 @@ impl MonolithRenderer {
             };
 
         Ok(Self {
+            text_buffer: Default::default(),
             d2d,
             dw,
             rt: None,
             brush: None,
             fonts,
+            chrome: None,
+            previous:None,
             pixel_w: 0,
             pixel_h: 0,
         })
@@ -168,7 +201,7 @@ impl MonolithRenderer {
                 let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                     hwnd,
                     pixelSize: D2D_SIZE_U { width: w, height: h },
-                    presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+                    presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY | windows::Win32::Graphics::Direct2D::D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
                 };
                 let rt = self.d2d.CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
                 rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -182,7 +215,7 @@ impl MonolithRenderer {
         } else if self.pixel_w != w || self.pixel_h != h {
             if let Some(ref rt) = self.rt {
                 unsafe {
-                    let _ = rt.Resize(&D2D_SIZE_U { width: w, height: h });
+                    rt.Resize(&D2D_SIZE_U { width: w, height: h }).inspect_err(|_| self.discard_target())?;
                 }
             }
             self.pixel_w = w;
@@ -192,16 +225,17 @@ impl MonolithRenderer {
     }
 
     pub fn discard_target(&mut self) {
+        self.chrome = None;
         self.brush = None;
         self.rt = None;
     }
 
-    pub fn render(&mut self, hwnd: HWND, w: u32, h: u32, snap: &RenderSnapshot) {
+    pub fn render(&mut self, hwnd: HWND, w: u32, h: u32, snap: &RenderSnapshot) -> bool {
         if self.ensure_target(hwnd, w, h).is_err() {
-            return;
+            return false;
         }
         let (Some(rt), Some(brush)) = (self.rt.clone(), self.brush.clone()) else {
-            return;
+            return false;
         };
 
         let sx = (w as f32) / LOGICAL_W;
@@ -220,8 +254,7 @@ impl MonolithRenderer {
         };
 
         unsafe {
-            rt.BeginDraw();
-            rt.SetTransform(&xform);
+
 
             let bg = match snap.page {
                 1 => COL_BG_BRAUN,
@@ -229,6 +262,18 @@ impl MonolithRenderer {
                 3 => COL_BG_HUD,
                 _ => COL_BG,
             };
+            let key = (snap.page, snap.brightness, snap.accent_rgb, snap.demo_mode, snap.has_data, w, h);
+            let whole = self.chrome != Some(key);
+            let band = if whole {Some((0.0,LOGICAL_H))} else {
+                self.previous.as_ref().and_then(|old|dirty_band(old,snap))
+            };
+            let Some((top,bottom))=band else {return false};
+            rt.BeginDraw();
+            rt.SetTransform(&xform);
+            if !whole {
+                rt.PushAxisAlignedClip(&D2D_RECT_F {left:0.0, top, right:LOGICAL_W, bottom},
+                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+            }
             rt.Clear(Some(&bg));
 
             // Page body in logical y = HEADER_H .. HEADER_H + CONTENT_H
@@ -241,8 +286,7 @@ impl MonolithRenderer {
             }
 
             // Shared Top Header & Bottom 5-Tab Bar
-            self.draw_header(&rt, &brush, snap);
-            self.draw_footer(&rt, &brush, snap);
+            if whole { self.draw_header(&rt, &brush, snap); self.draw_footer(&rt, &brush, snap); }
 
             // Subtle hardware dimming overlay when brightness < 100%
             if snap.brightness < 100 {
@@ -268,10 +312,15 @@ impl MonolithRenderer {
                 1.0,
             );
 
+            if !whole { rt.PopAxisAlignedClip(); }
+            self.previous=Some(snap.clone());
+            self.chrome = Some(key);
             if rt.EndDraw(None, None).is_err() {
                 self.discard_target();
+                return false;
             }
         }
+        true
     }
 
     // ==================== Primitive Drawing Helpers ====================
@@ -382,7 +431,8 @@ impl MonolithRenderer {
         align: Align,
         v_center: bool,
     ) {
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut buffer = self.text_buffer.borrow_mut();
+        let wide = buffer.encode(text);
         unsafe {
             let _ = fmt.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -402,7 +452,7 @@ impl MonolithRenderer {
                 bottom: y + h,
             };
             rt.DrawText(
-                &wide,
+                wide,
                 fmt,
                 &rect,
                 brush,
@@ -686,11 +736,11 @@ impl MonolithRenderer {
         if has_fps {
             self.draw_text(rt, brush, &self.fonts.f14, "FRAME RATE", mx, y0 + 32.0, 200.0, 22.0, COL_MUTED, Align::Left, false);
             self.draw_text(rt, brush, &self.fonts.f14, "ETW", mx, y0 + 32.0, iw, 22.0, COL_DIM, Align::Right, false);
-            let v = format!("{}", m.fps.round() as i32);
+            let v = format!("{}", m.reading(crate::metrics::FPS,m.fps.round()));
             self.draw_text(rt, brush, &self.fonts.f144, &v, mx - 6.0, y0 + 48.0, 380.0, 165.0, COL_WHITE, Align::Left, false);
             self.draw_text(rt, brush, &self.fonts.f20_bold, "FPS", mx, y0 + 224.0, 120.0, 28.0, acc, Align::Left, false);
             let sub = if m.fps_1p_low > 1.0 {
-                format!("1% LOW  {}", m.fps_1p_low.round() as i32)
+                format!("1% LOW  {}", m.reading(crate::metrics::FPS_1P_LOW,m.fps_1p_low.round()))
             } else {
                 "1% LOW  --".to_string()
             };
@@ -702,10 +752,10 @@ impl MonolithRenderer {
         } else {
             self.draw_text(rt, brush, &self.fonts.f14, "SYSTEM POWER", mx, y0 + 32.0, 220.0, 22.0, COL_MUTED, Align::Left, false);
             self.draw_text(rt, brush, &self.fonts.f14, "IDLE", mx, y0 + 32.0, iw, 22.0, COL_DIM, Align::Right, false);
-            let v = format!("{}", total_w);
+            let v = format!("{:.0}", m.total_power());
             self.draw_text(rt, brush, &self.fonts.f144, &v, mx - 6.0, y0 + 48.0, 380.0, 165.0, COL_WHITE, Align::Left, false);
             self.draw_text(rt, brush, &self.fonts.f20_bold, "WATTS", mx, y0 + 224.0, 120.0, 28.0, COL_WHITE, Align::Left, false);
-            let sub = format!("CPU {}W  GPU {}W", m.cpu_power_w.round() as i32, m.gpu_power_w.round() as i32);
+            let sub = format!("CPU {}W  GPU {}W", m.reading(crate::metrics::CPU_POWER_W,m.cpu_power_w.round()), m.reading(crate::metrics::GPU_POWER_W,m.gpu_power_w.round()));
             self.draw_text(rt, brush, &self.fonts.f20, &sub, mx, y0 + 224.0, iw, 28.0, COL_SILVER, Align::Right, false);
             self.draw_rule_bar(rt, brush, mx, y0 + 286.0, iw, (total_w as f32 / 400.0) * 100.0, COL_WHITE);
             self.draw_text(rt, brush, &self.fonts.f14, "0", mx, y0 + 302.0, 60.0, 20.0, COL_DIM, Align::Left, false);
@@ -722,18 +772,18 @@ impl MonolithRenderer {
         self.draw_text(rt, brush, &self.fonts.f16_semi, "CPU", mx + 34.0, y0 + 386.0, 120.0, 24.0, COL_WHITE, Align::Left, false);
         self.draw_text(rt, brush, &self.fonts.f14, &snap.cpu_short, mx, y0 + 388.0, iw, 22.0, COL_DIM, Align::Right, false);
 
-        let ct_str = format!("{}", cpu_t);
+        let ct_str = format!("{}", m.reading(crate::metrics::CPU_TEMP,cpu_t as f32));
         self.draw_text(rt, brush, &self.fonts.f96, &ct_str, mx - 4.0, y0 + 428.0, 180.0, 120.0, if m.cpu_temp >= snap.cpu_alert_c { COL_RED } else { COL_WHITE }, Align::Left, false);
         let deg_x = mx + if cpu_t >= 100 { 150.0 } else if cpu_t >= 10 { 104.0 } else { 58.0 };
         self.draw_text(rt, brush, &self.fonts.f24, "°C", deg_x, y0 + 448.0, 44.0, 32.0, COL_MUTED, Align::Left, false);
 
-        self.draw_text(rt, brush, &self.fonts.f20, &format!("LOAD  {}%", cpu_u), mx, y0 + 444.0, iw, 28.0, COL_WHITE, Align::Right, false);
-        self.draw_text(rt, brush, &self.fonts.f20, &format!("CLK  {:.2}G", m.cpu_clock_mhz / 1000.0), mx, y0 + 480.0, iw, 28.0, COL_SILVER, Align::Right, false);
-        self.draw_text(rt, brush, &self.fonts.f20, &format!("PWR  {}W", m.cpu_power_w.round() as i32), mx, y0 + 516.0, iw, 28.0, COL_SILVER, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f20, &format!("LOAD  {}%", m.reading(crate::metrics::CPU_USAGE,cpu_u as f32)), mx, y0 + 444.0, iw, 28.0, COL_WHITE, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f20, &format!("CLK  {:.2}G", m.reading(crate::metrics::CPU_CLOCK_MHZ,m.cpu_clock_mhz / 1000.0)), mx, y0 + 480.0, iw, 28.0, COL_SILVER, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f20, &format!("PWR  {}W", m.reading(crate::metrics::CPU_POWER_W,m.cpu_power_w.round())), mx, y0 + 516.0, iw, 28.0, COL_SILVER, Align::Right, false);
 
         self.draw_rule_bar(rt, brush, mx, y0 + 588.0, iw, m.cpu_usage, if cpu_hot { acc } else { COL_WHITE });
         self.draw_text(rt, brush, &self.fonts.f14, "0", mx, y0 + 604.0, 40.0, 20.0, COL_DIM, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f14, &format!("LOAD {}%", cpu_u), mx, y0 + 604.0, iw, 20.0, COL_MUTED, Align::Center, false);
+        self.draw_text(rt, brush, &self.fonts.f14, &format!("LOAD {}%", m.reading(crate::metrics::CPU_USAGE,cpu_u as f32)), mx, y0 + 604.0, iw, 20.0, COL_MUTED, Align::Center, false);
         self.draw_text(rt, brush, &self.fonts.f14, "100", mx, y0 + 604.0, iw, 20.0, COL_DIM, Align::Right, false);
         self.draw_scope(rt, brush, mx, y0 + 650.0, iw, 152.0, &snap.hist_cpu, COL_WHITE);
         self.draw_hairline(rt, brush, mx, y0 + 834.0, iw, COL_RULE);
@@ -746,18 +796,18 @@ impl MonolithRenderer {
         self.draw_text(rt, brush, &self.fonts.f16_semi, "GPU", mx + 34.0, y0 + 864.0, 120.0, 24.0, COL_WHITE, Align::Left, false);
         self.draw_text(rt, brush, &self.fonts.f14, &snap.gpu_short, mx, y0 + 866.0, iw, 22.0, COL_DIM, Align::Right, false);
 
-        let gt_str = format!("{}", gpu_t);
+        let gt_str = format!("{}", m.reading(crate::metrics::GPU_TEMP,gpu_t as f32));
         self.draw_text(rt, brush, &self.fonts.f96, &gt_str, mx - 4.0, y0 + 906.0, 180.0, 120.0, if m.gpu_temp >= snap.gpu_alert_c { COL_RED } else { COL_WHITE }, Align::Left, false);
         let gdeg_x = mx + if gpu_t >= 100 { 150.0 } else if gpu_t >= 10 { 104.0 } else { 58.0 };
         self.draw_text(rt, brush, &self.fonts.f24, "°C", gdeg_x, y0 + 926.0, 44.0, 32.0, COL_MUTED, Align::Left, false);
 
-        self.draw_text(rt, brush, &self.fonts.f20, &format!("LOAD  {}%", gpu_u), mx, y0 + 922.0, iw, 28.0, COL_WHITE, Align::Right, false);
-        self.draw_text(rt, brush, &self.fonts.f20, &format!("CLK  {}M", m.gpu_clock_mhz.round() as i32), mx, y0 + 958.0, iw, 28.0, COL_SILVER, Align::Right, false);
-        self.draw_text(rt, brush, &self.fonts.f20, &format!("PWR  {}W", m.gpu_power_w.round() as i32), mx, y0 + 994.0, iw, 28.0, COL_SILVER, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f20, &format!("LOAD  {}%", m.reading(crate::metrics::GPU_USAGE,gpu_u as f32)), mx, y0 + 922.0, iw, 28.0, COL_WHITE, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f20, &format!("CLK  {}M", m.reading(crate::metrics::GPU_CLOCK_MHZ,m.gpu_clock_mhz.round())), mx, y0 + 958.0, iw, 28.0, COL_SILVER, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f20, &format!("PWR  {}W", m.reading(crate::metrics::GPU_POWER_W,m.gpu_power_w.round())), mx, y0 + 994.0, iw, 28.0, COL_SILVER, Align::Right, false);
 
         self.draw_rule_bar(rt, brush, mx, y0 + 1066.0, iw, m.gpu_usage, if gpu_hot { acc } else { COL_WHITE });
         self.draw_text(rt, brush, &self.fonts.f14, "0", mx, y0 + 1082.0, 40.0, 20.0, COL_DIM, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f14, &format!("LOAD {}%", gpu_u), mx, y0 + 1082.0, iw, 20.0, COL_MUTED, Align::Center, false);
+        self.draw_text(rt, brush, &self.fonts.f14, &format!("LOAD {}%", m.reading(crate::metrics::GPU_USAGE,gpu_u as f32)), mx, y0 + 1082.0, iw, 20.0, COL_MUTED, Align::Center, false);
         self.draw_text(rt, brush, &self.fonts.f14, "100", mx, y0 + 1082.0, iw, 20.0, COL_DIM, Align::Right, false);
         self.draw_scope(rt, brush, mx, y0 + 1128.0, iw, 152.0, &snap.hist_gpu, acc);
         self.draw_hairline(rt, brush, mx, y0 + 1312.0, iw, COL_RULE);
@@ -769,21 +819,21 @@ impl MonolithRenderer {
         let rx = LOGICAL_W - mx - col_w;
 
         self.draw_text(rt, brush, &self.fonts.f14, "RAM", mx, y0 + 1352.0, col_w, 22.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f44, &format!("{}%", ram_p.round() as i32), mx, y0 + 1390.0, col_w, 54.0, COL_WHITE, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f16, &format!("{:.1} / {:.0} GB", m.ram_used_gb, m.ram_total_gb), mx, y0 + 1460.0, col_w, 24.0, COL_SILVER, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f44, &format!("{}%", m.reading(crate::metrics::RAM_USED_GB | crate::metrics::RAM_TOTAL_GB,ram_p.round())), mx, y0 + 1390.0, col_w, 54.0, COL_WHITE, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f16, &format!("{:.1} / {:.0} GB", m.reading(crate::metrics::RAM_USED_GB,m.ram_used_gb), m.reading(crate::metrics::RAM_TOTAL_GB,m.ram_total_gb)), mx, y0 + 1460.0, col_w, 24.0, COL_SILVER, Align::Left, false);
         self.draw_rule_bar(rt, brush, mx, y0 + 1502.0, col_w, ram_p, if ram_p >= 85.0 { acc } else { COL_WHITE });
 
         self.fill_rect(rt, brush, LOGICAL_W * 0.5, y0 + 1354.0, 1.0, 156.0, COL_RULE_DIM);
 
         self.draw_text(rt, brush, &self.fonts.f14, "VRAM", rx, y0 + 1352.0, col_w, 22.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f44, &format!("{}%", vram_p.round() as i32), rx, y0 + 1390.0, col_w, 54.0, COL_WHITE, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f16, &format!("{:.1} / {:.0} GB", m.vram_used_gb, m.vram_total_gb), rx, y0 + 1460.0, col_w, 24.0, COL_SILVER, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f44, &format!("{}%", m.reading(crate::metrics::VRAM_USED_GB | crate::metrics::VRAM_TOTAL_GB,vram_p.round())), rx, y0 + 1390.0, col_w, 54.0, COL_WHITE, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f16, &format!("{:.1} / {:.0} GB", m.reading(crate::metrics::VRAM_USED_GB,m.vram_used_gb), m.reading(crate::metrics::VRAM_TOTAL_GB,m.vram_total_gb)), rx, y0 + 1460.0, col_w, 24.0, COL_SILVER, Align::Left, false);
         self.draw_rule_bar(rt, brush, rx, y0 + 1502.0, col_w, vram_p, if vram_p >= 85.0 { acc } else { COL_WHITE });
 
         self.draw_hairline(rt, brush, mx, y0 + 1562.0, iw, COL_RULE);
         self.draw_text(rt, brush, &self.fonts.f14, "SYSTEM DRAW", mx, y0 + 1608.0, 220.0, 22.0, COL_MUTED, Align::Left, false);
         self.draw_text(rt, brush, &self.fonts.f14, "CPU + GPU PACKAGE", mx, y0 + 1638.0, 220.0, 22.0, COL_DIM, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f44, &format!("{}W", total_w), mx, y0 + 1604.0, iw, 54.0, COL_WHITE, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f44, &format!("{:.0}W", m.total_power()), mx, y0 + 1604.0, iw, 54.0, COL_WHITE, Align::Right, false);
     }
 
     // ==================== PAGE 1: 02 / BRAUN ====================
@@ -844,12 +894,12 @@ impl MonolithRenderer {
         if has_fps {
             self.draw_text(rt, brush, &self.fonts.f16_semi, "01  FRAME RATE", mx, y0 + 28.0, 240.0, 24.0, COL_WHITE, Align::Left, false);
             self.draw_pill(rt, brush, mx + iw, y0 + 24.0, 68.0, "ETW", acc, acc);
-            let v = format!("{}", m.fps.round() as i32);
+            let v = format!("{}", m.reading(crate::metrics::FPS,m.fps.round()));
             self.draw_text(rt, brush, &self.fonts.f96, &v, mx - 4.0, y0 + 58.0, 210.0, 120.0, COL_WHITE, Align::Left, false);
             let ux = mx + if m.fps >= 99.5 { 154.0 } else if m.fps >= 9.5 { 108.0 } else { 62.0 };
             self.draw_text(rt, brush, &self.fonts.f20, "FPS", ux, y0 + 132.0, 60.0, 28.0, COL_MUTED, Align::Left, false);
             let side = if m.fps_1p_low > 1.0 {
-                format!("1% LOW\n{} FPS", m.fps_1p_low.round() as i32)
+                format!("1% LOW\n{} FPS", m.reading(crate::metrics::FPS_1P_LOW,m.fps_1p_low.round()))
             } else {
                 "1% LOW\n-- FPS".to_string()
             };
@@ -859,11 +909,11 @@ impl MonolithRenderer {
         } else {
             self.draw_text(rt, brush, &self.fonts.f16_semi, "01  SYS POWER", mx, y0 + 28.0, 240.0, 24.0, COL_WHITE, Align::Left, false);
             self.draw_pill(rt, brush, mx + iw, y0 + 24.0, 68.0, "IDLE", COL_RULE, COL_SILVER);
-            let v = format!("{}", total_w);
+            let v = format!("{:.0}", m.total_power());
             self.draw_text(rt, brush, &self.fonts.f96, &v, mx - 4.0, y0 + 58.0, 210.0, 120.0, COL_WHITE, Align::Left, false);
             let ux = mx + if total_w >= 100 { 154.0 } else if total_w >= 10 { 108.0 } else { 62.0 };
             self.draw_text(rt, brush, &self.fonts.f20, "W", ux, y0 + 132.0, 40.0, 28.0, COL_MUTED, Align::Left, false);
-            let side = format!("CPU {}W\nGPU {}W", m.cpu_power_w.round() as i32, m.gpu_power_w.round() as i32);
+            let side = format!("CPU {}W\nGPU {}W", m.reading(crate::metrics::CPU_POWER_W,m.cpu_power_w.round()), m.reading(crate::metrics::GPU_POWER_W,m.gpu_power_w.round()));
             self.draw_text(rt, brush, &self.fonts.f16, &side, mx, y0 + 92.0, iw, 58.0, COL_SILVER, Align::Right, false);
             self.draw_ruler(rt, brush, mx, y0 + 198.0, iw, 54.0, total_w as f32 / 400.0, 1.1, acc);
             self.draw_scale5(rt, brush, mx, y0 + 260.0, iw, ["0", "100", "200", "300", "400W"], false);
@@ -874,11 +924,11 @@ impl MonolithRenderer {
         let ct = m.cpu_temp.round() as i32;
         let cpu_hot_frac = ((snap.cpu_alert_c - 20.0) / 80.0).clamp(0.4, 0.95);
         self.draw_text(rt, brush, &self.fonts.f16_semi, &format!("02  CPU / {}", snap.cpu_short), mx, y0 + 334.0, 220.0, 24.0, COL_WHITE, Align::Left, false);
-        self.draw_pill(rt, brush, mx + iw, y0 + 330.0, 152.0, &format!("{:.2} GHz / {}W", m.cpu_clock_mhz / 1000.0, m.cpu_power_w.round() as i32), COL_RULE, COL_SILVER);
-        self.draw_text(rt, brush, &self.fonts.f96, &format!("{}", ct), mx - 4.0, y0 + 366.0, 180.0, 120.0, if m.cpu_temp >= snap.cpu_alert_c { COL_RED } else { COL_WHITE }, Align::Left, false);
+        self.draw_pill(rt, brush, mx + iw, y0 + 330.0, 152.0, &format!("{:.2} GHz / {}W", m.reading(crate::metrics::CPU_CLOCK_MHZ,m.cpu_clock_mhz / 1000.0), m.reading(crate::metrics::CPU_POWER_W,m.cpu_power_w.round())), COL_RULE, COL_SILVER);
+        self.draw_text(rt, brush, &self.fonts.f96, &format!("{}", m.reading(crate::metrics::CPU_TEMP,ct as f32)), mx - 4.0, y0 + 366.0, 180.0, 120.0, if m.cpu_temp >= snap.cpu_alert_c { COL_RED } else { COL_WHITE }, Align::Left, false);
         let cdx = mx + if ct >= 100 { 150.0 } else if ct >= 10 { 104.0 } else { 58.0 };
         self.draw_text(rt, brush, &self.fonts.f24, "°C", cdx, y0 + 388.0, 44.0, 32.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f16, &format!("LOAD  {}%\nTCTL  {}", m.cpu_usage.round() as i32, if m.cpu_temp >= snap.cpu_alert_c { "HOT" } else { "OK" }), mx, y0 + 400.0, iw, 58.0, COL_SILVER, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f16, &format!("LOAD  {}%\nTCTL  {}", m.reading(crate::metrics::CPU_USAGE,m.cpu_usage.round()), if m.valid & crate::metrics::CPU_TEMP == 0 {"--"} else if m.cpu_temp >= snap.cpu_alert_c { "HOT" } else { "OK" }), mx, y0 + 400.0, iw, 58.0, COL_SILVER, Align::Right, false);
         self.draw_ruler(rt, brush, mx, y0 + 504.0, iw, 54.0, (m.cpu_temp - 20.0) / 80.0, cpu_hot_frac, acc);
         self.draw_scale5(rt, brush, mx, y0 + 566.0, iw, ["20°", "40°", "60°", "80°", "100°"], true);
         self.draw_hairline(rt, brush, mx, y0 + 608.0, iw, COL_RULE_DIM);
@@ -890,11 +940,11 @@ impl MonolithRenderer {
         let gt = m.gpu_temp.round() as i32;
         let gpu_hot_frac = ((snap.gpu_alert_c - 20.0) / 80.0).clamp(0.4, 0.95);
         self.draw_text(rt, brush, &self.fonts.f16_semi, &format!("03  GPU / {}", snap.gpu_short), mx, y0 + 856.0, 220.0, 24.0, COL_WHITE, Align::Left, false);
-        self.draw_pill(rt, brush, mx + iw, y0 + 852.0, 152.0, &format!("{} MHz / {}W", m.gpu_clock_mhz.round() as i32, m.gpu_power_w.round() as i32), COL_RULE, COL_SILVER);
-        self.draw_text(rt, brush, &self.fonts.f96, &format!("{}", gt), mx - 4.0, y0 + 888.0, 180.0, 120.0, if m.gpu_temp >= snap.gpu_alert_c { COL_RED } else { COL_WHITE }, Align::Left, false);
+        self.draw_pill(rt, brush, mx + iw, y0 + 852.0, 152.0, &format!("{} MHz / {}W", m.reading(crate::metrics::GPU_CLOCK_MHZ,m.gpu_clock_mhz.round()), m.reading(crate::metrics::GPU_POWER_W,m.gpu_power_w.round())), COL_RULE, COL_SILVER);
+        self.draw_text(rt, brush, &self.fonts.f96, &format!("{}", m.reading(crate::metrics::GPU_TEMP,gt as f32)), mx - 4.0, y0 + 888.0, 180.0, 120.0, if m.gpu_temp >= snap.gpu_alert_c { COL_RED } else { COL_WHITE }, Align::Left, false);
         let gdx = mx + if gt >= 100 { 150.0 } else if gt >= 10 { 104.0 } else { 58.0 };
         self.draw_text(rt, brush, &self.fonts.f24, "°C", gdx, y0 + 910.0, 44.0, 32.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f16, &format!("LOAD  {}%\nEDGE  {}", m.gpu_usage.round() as i32, if m.gpu_temp >= snap.gpu_alert_c { "HOT" } else { "OK" }), mx, y0 + 922.0, iw, 58.0, COL_SILVER, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f16, &format!("LOAD  {}%\nEDGE  {}", m.reading(crate::metrics::GPU_USAGE,m.gpu_usage.round()), if m.valid & crate::metrics::GPU_TEMP == 0 {"--"} else if m.gpu_temp >= snap.gpu_alert_c { "HOT" } else { "OK" }), mx, y0 + 922.0, iw, 58.0, COL_SILVER, Align::Right, false);
         self.draw_ruler(rt, brush, mx, y0 + 1026.0, iw, 54.0, (m.gpu_temp - 20.0) / 80.0, gpu_hot_frac, acc);
         self.draw_scale5(rt, brush, mx, y0 + 1088.0, iw, ["20°", "40°", "60°", "80°", "100°"], true);
         self.draw_hairline(rt, brush, mx, y0 + 1130.0, iw, COL_RULE_DIM);
@@ -906,7 +956,7 @@ impl MonolithRenderer {
         let ram_f = if m.ram_total_gb > 0.1 { (m.ram_used_gb / m.ram_total_gb).clamp(0.0, 1.0) } else { 0.0 };
         let vram_f = if m.vram_total_gb > 0.1 { (m.vram_used_gb / m.vram_total_gb).clamp(0.0, 1.0) } else { 0.0 };
         self.draw_text(rt, brush, &self.fonts.f16_semi, "04  MEMORY", mx, y0 + 1380.0, 160.0, 24.0, COL_WHITE, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f14, &format!("RAM {:.1}G / VRAM {:.1}G", m.ram_used_gb, m.vram_used_gb), mx, y0 + 1382.0, iw, 22.0, COL_SILVER, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f14, &format!("RAM {:.1}G / VRAM {:.1}G", m.reading(crate::metrics::RAM_USED_GB,m.ram_used_gb), m.reading(crate::metrics::VRAM_USED_GB,m.vram_used_gb)), mx, y0 + 1382.0, iw, 22.0, COL_SILVER, Align::Right, false);
 
         let r_on = (ram_f * 32.0).round() as usize;
         let v_on = (vram_f * 32.0).round() as usize;
@@ -918,13 +968,13 @@ impl MonolithRenderer {
             self.fill_rect(rt, brush, sx, y0 + 1466.0, 8.0, 24.0, vc);
         }
 
-        self.draw_text(rt, brush, &self.fonts.f14, &format!("RAM  {}%   {:.1} / {:.0} GB", (ram_f * 100.0).round() as i32, m.ram_used_gb, m.ram_total_gb), mx, y0 + 1514.0, iw, 22.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f14, &format!("VRAM  {}%  {:.1} / {:.0} GB", (vram_f * 100.0).round() as i32, m.vram_used_gb, m.vram_total_gb), mx, y0 + 1544.0, iw, 22.0, COL_MUTED, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f14, &format!("RAM  {}%   {:.1} / {:.0} GB", m.reading(crate::metrics::RAM_USED_GB | crate::metrics::RAM_TOTAL_GB,(ram_f * 100.0).round()), m.reading(crate::metrics::RAM_USED_GB,m.ram_used_gb), m.reading(crate::metrics::RAM_TOTAL_GB,m.ram_total_gb)), mx, y0 + 1514.0, iw, 22.0, COL_MUTED, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f14, &format!("VRAM  {}%  {:.1} / {:.0} GB", m.reading(crate::metrics::VRAM_USED_GB | crate::metrics::VRAM_TOTAL_GB,(vram_f * 100.0).round()), m.reading(crate::metrics::VRAM_USED_GB,m.vram_used_gb), m.reading(crate::metrics::VRAM_TOTAL_GB,m.vram_total_gb)), mx, y0 + 1544.0, iw, 22.0, COL_MUTED, Align::Left, false);
 
         self.draw_hairline(rt, brush, mx, y0 + 1592.0, iw, COL_RULE);
         self.draw_text(rt, brush, &self.fonts.f14, "TOTAL POWER", mx, y0 + 1630.0, 200.0, 22.0, COL_MUTED, Align::Left, false);
         self.draw_text(rt, brush, &self.fonts.f14, "CS-440 MK.II", mx, y0 + 1658.0, 200.0, 22.0, COL_DIM, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f44, &format!("{}W", total_w), mx, y0 + 1622.0, iw, 54.0, COL_WHITE, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f44, &format!("{:.0}W", m.total_power()), mx, y0 + 1622.0, iw, 54.0, COL_WHITE, Align::Right, false);
     }
 
     // ==================== PAGE 2: 03 / MATRIX ====================
@@ -1099,20 +1149,20 @@ impl MonolithRenderer {
         if has_fps {
             self.draw_text(rt, brush, &self.fonts.f13_mono, "FPS // ETW", mx, y0 + 32.0, 180.0, 20.0, COL_MUTED, Align::Left, false);
             let low = if m.fps_1p_low > 1.0 {
-                format!("1% LOW  {}", m.fps_1p_low.round() as i32)
+                format!("1% LOW  {}", m.reading(crate::metrics::FPS_1P_LOW,m.fps_1p_low.round()))
             } else {
                 "1% LOW  --".to_string()
             };
             self.draw_text(rt, brush, &self.fonts.f13_mono, &low, mx, y0 + 32.0, iw, 20.0, acc, Align::Right, false);
-            let s = format!("{} FPS", m.fps.round() as i32);
+            let s = format!("{} FPS", m.reading(crate::metrics::FPS,m.fps.round()));
             let idx = s.find(' ').map(|i| i + 1);
             self.draw_dot_text(rt, brush, mx, y0 + 76.0, &s, 9.0, 3.0, idx, acc);
             self.draw_dot_bar(rt, brush, mx, y0 + 182.0, m.fps / 240.0, 32, acc);
         } else {
             self.draw_text(rt, brush, &self.fonts.f13_mono, "POWER // IDLE", mx, y0 + 32.0, 180.0, 20.0, COL_MUTED, Align::Left, false);
-            let sub = format!("CPU {}W  GPU {}W", m.cpu_power_w.round() as i32, m.gpu_power_w.round() as i32);
+            let sub = format!("CPU {}W  GPU {}W", m.reading(crate::metrics::CPU_POWER_W,m.cpu_power_w.round()), m.reading(crate::metrics::GPU_POWER_W,m.gpu_power_w.round()));
             self.draw_text(rt, brush, &self.fonts.f13_mono, &sub, mx, y0 + 32.0, iw, 20.0, COL_SILVER, Align::Right, false);
-            let s = format!("{} W", total_w);
+            let s = format!("{:.0} W", m.total_power());
             let idx = s.find(' ').map(|i| i + 1);
             self.draw_dot_text(rt, brush, mx, y0 + 76.0, &s, 9.0, 3.0, idx, acc);
             self.draw_dot_bar(rt, brush, mx, y0 + 182.0, total_w as f32 / 400.0, 32, acc);
@@ -1123,11 +1173,11 @@ impl MonolithRenderer {
         let ct = m.cpu_temp.round() as i32;
         let cpu_alarm = m.cpu_temp >= snap.cpu_alert_c;
         self.draw_text(rt, brush, &self.fonts.f13_mono, &format!("CPU // {}", snap.cpu_short), mx, y0 + 290.0, 200.0, 20.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f13_mono, &format!("{:.2} GHZ  {}W", m.cpu_clock_mhz / 1000.0, m.cpu_power_w.round() as i32), mx, y0 + 290.0, iw, 20.0, COL_SILVER, Align::Right, false);
-        let cstr = format!("{}°C", ct);
+        self.draw_text(rt, brush, &self.fonts.f13_mono, &format!("{:.2} GHZ  {}W", m.reading(crate::metrics::CPU_CLOCK_MHZ,m.cpu_clock_mhz / 1000.0), m.reading(crate::metrics::CPU_POWER_W,m.cpu_power_w.round())), mx, y0 + 290.0, iw, 20.0, COL_SILVER, Align::Right, false);
+        let cstr = format!("{}°C", m.reading(crate::metrics::CPU_TEMP,ct as f32));
         let cacc = if cpu_alarm { Some(0) } else { cstr.chars().position(|c| c == '°') };
         self.draw_dot_text(rt, brush, mx, y0 + 336.0, &cstr, 8.0, 3.0, cacc, if cpu_alarm { COL_RED } else { acc });
-        self.draw_text(rt, brush, &self.fonts.f16, &format!("LOAD  {}%\nTCTL  {}", m.cpu_usage.round() as i32, if cpu_alarm { "HOT" } else { "OK" }), mx, y0 + 342.0, iw, 58.0, COL_SILVER, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f16, &format!("LOAD  {}%\nTCTL  {}", m.reading(crate::metrics::CPU_USAGE,m.cpu_usage.round()), if m.valid & crate::metrics::CPU_TEMP == 0 {"--"} else if cpu_alarm { "HOT" } else { "OK" }), mx, y0 + 342.0, iw, 58.0, COL_SILVER, Align::Right, false);
         self.draw_dot_hist(rt, brush, mx, y0 + 444.0, &snap.hist_cpu, 72.0, acc);
         self.draw_text(rt, brush, &self.fonts.f13_mono, "LOAD EQUALIZER // 32-SAMPLE MATRIX", mx, y0 + 672.0, iw, 20.0, COL_DIM, Align::Left, false);
         self.draw_hairline(rt, brush, mx, y0 + 720.0, iw, COL_RULE);
@@ -1136,11 +1186,11 @@ impl MonolithRenderer {
         let gt = m.gpu_temp.round() as i32;
         let gpu_alarm = m.gpu_temp >= snap.gpu_alert_c;
         self.draw_text(rt, brush, &self.fonts.f13_mono, &format!("GPU // {}", snap.gpu_short), mx, y0 + 754.0, 200.0, 20.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f13_mono, &format!("{} MHZ  {}W", m.gpu_clock_mhz.round() as i32, m.gpu_power_w.round() as i32), mx, y0 + 754.0, iw, 20.0, COL_SILVER, Align::Right, false);
-        let gstr = format!("{}°C", gt);
+        self.draw_text(rt, brush, &self.fonts.f13_mono, &format!("{} MHZ  {}W", m.reading(crate::metrics::GPU_CLOCK_MHZ,m.gpu_clock_mhz.round()), m.reading(crate::metrics::GPU_POWER_W,m.gpu_power_w.round())), mx, y0 + 754.0, iw, 20.0, COL_SILVER, Align::Right, false);
+        let gstr = format!("{}°C", m.reading(crate::metrics::GPU_TEMP,gt as f32));
         let gacc = if gpu_alarm { Some(0) } else { gstr.chars().position(|c| c == '°') };
         self.draw_dot_text(rt, brush, mx, y0 + 800.0, &gstr, 8.0, 3.0, gacc, if gpu_alarm { COL_RED } else { acc });
-        self.draw_text(rt, brush, &self.fonts.f16, &format!("LOAD  {}%\nVRAM  {:.1}G", m.gpu_usage.round() as i32, m.vram_used_gb), mx, y0 + 806.0, iw, 58.0, COL_SILVER, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f16, &format!("LOAD  {}%\nVRAM  {:.1}G", m.reading(crate::metrics::GPU_USAGE,m.gpu_usage.round()), m.reading(crate::metrics::VRAM_USED_GB,m.vram_used_gb)), mx, y0 + 806.0, iw, 58.0, COL_SILVER, Align::Right, false);
         self.draw_dot_hist(rt, brush, mx, y0 + 908.0, &snap.hist_gpu, 80.0, acc);
         self.draw_text(rt, brush, &self.fonts.f13_mono, "GPU ENGINE // 32-SAMPLE MATRIX", mx, y0 + 1136.0, iw, 20.0, COL_DIM, Align::Left, false);
         self.draw_hairline(rt, brush, mx, y0 + 1184.0, iw, COL_RULE);
@@ -1148,18 +1198,18 @@ impl MonolithRenderer {
         // Memory
         let ram_f = if m.ram_total_gb > 0.1 { m.ram_used_gb / m.ram_total_gb } else { 0.0 };
         let vram_f = if m.vram_total_gb > 0.1 { m.vram_used_gb / m.vram_total_gb } else { 0.0 };
-        self.draw_text(rt, brush, &self.fonts.f13_mono, &format!("RAM // {:.1} / {:.0} GB", m.ram_used_gb, m.ram_total_gb), mx, y0 + 1226.0, 280.0, 20.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f16_semi, &format!("{}%", (ram_f * 100.0).round() as i32), mx, y0 + 1224.0, iw, 22.0, COL_WHITE, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f13_mono, &format!("RAM // {:.1} / {:.0} GB", m.reading(crate::metrics::RAM_USED_GB,m.ram_used_gb), m.reading(crate::metrics::RAM_TOTAL_GB,m.ram_total_gb)), mx, y0 + 1226.0, 280.0, 20.0, COL_MUTED, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f16_semi, &format!("{}%", m.reading(crate::metrics::RAM_USED_GB | crate::metrics::RAM_TOTAL_GB,(ram_f * 100.0).round())), mx, y0 + 1224.0, iw, 22.0, COL_WHITE, Align::Right, false);
         self.draw_dot_bar(rt, brush, mx, y0 + 1268.0, ram_f, 32, acc);
 
-        self.draw_text(rt, brush, &self.fonts.f13_mono, &format!("VRAM // {:.1} / {:.0} GB", m.vram_used_gb, m.vram_total_gb), mx, y0 + 1368.0, 280.0, 20.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f16_semi, &format!("{}%", (vram_f * 100.0).round() as i32), mx, y0 + 1366.0, iw, 22.0, COL_WHITE, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f13_mono, &format!("VRAM // {:.1} / {:.0} GB", m.reading(crate::metrics::VRAM_USED_GB,m.vram_used_gb), m.reading(crate::metrics::VRAM_TOTAL_GB,m.vram_total_gb)), mx, y0 + 1368.0, 280.0, 20.0, COL_MUTED, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f16_semi, &format!("{}%", m.reading(crate::metrics::VRAM_USED_GB | crate::metrics::VRAM_TOTAL_GB,(vram_f * 100.0).round())), mx, y0 + 1366.0, iw, 22.0, COL_WHITE, Align::Right, false);
         self.draw_dot_bar(rt, brush, mx, y0 + 1410.0, vram_f, 30, acc);
 
         self.draw_hairline(rt, brush, mx, y0 + 1520.0, iw, COL_RULE);
         self.draw_text(rt, brush, &self.fonts.f13_mono, "TOTAL POWER // PACKAGE", mx, y0 + 1580.0, 260.0, 20.0, COL_MUTED, Align::Left, false);
         self.draw_text(rt, brush, &self.fonts.f13_mono, "NOTHING MATRIX EDITION", mx, y0 + 1612.0, 260.0, 20.0, COL_DIM, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f44, &format!("{}W", total_w), mx, y0 + 1574.0, iw, 54.0, COL_WHITE, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f44, &format!("{:.0}W", m.total_power()), mx, y0 + 1574.0, iw, 54.0, COL_WHITE, Align::Right, false);
     }
 
     // ==================== PAGE 3: 04 / AVIONICS HUD ====================
@@ -1232,11 +1282,11 @@ impl MonolithRenderer {
         self.draw_text(rt, brush, &self.fonts.f14, "01", rx, y0 + 82.0, 30.0, 20.0, acc, Align::Left, false);
         if has_fps {
             self.draw_text(rt, brush, &self.fonts.f14, "FRAME RATE", rx + 32.0, y0 + 82.0, 220.0, 20.0, COL_MUTED, Align::Left, false);
-            self.draw_text(rt, brush, &self.fonts.f96, &format!("{}", m.fps.round() as i32), rx - 4.0, y0 + 100.0, 220.0, 120.0, COL_WHITE, Align::Left, false);
+            self.draw_text(rt, brush, &self.fonts.f96, &format!("{}", m.reading(crate::metrics::FPS,m.fps.round())), rx - 4.0, y0 + 100.0, 220.0, 120.0, COL_WHITE, Align::Left, false);
             let ux = rx + if m.fps >= 99.5 { 154.0 } else if m.fps >= 9.5 { 108.0 } else { 62.0 };
             self.draw_text(rt, brush, &self.fonts.f20, "FPS", ux, y0 + 174.0, 60.0, 26.0, COL_MUTED, Align::Left, false);
             let meta = if m.fps_1p_low > 1.0 {
-                format!("1% LOW {}   ETW ACTIVE", m.fps_1p_low.round() as i32)
+                format!("1% LOW {}   ETW ACTIVE", m.reading(crate::metrics::FPS_1P_LOW,m.fps_1p_low.round()))
             } else {
                 "1% LOW --   ETW ACTIVE".to_string()
             };
@@ -1244,10 +1294,10 @@ impl MonolithRenderer {
             self.draw_thin_bar(rt, brush, rx, y0 + 282.0, rw, (m.fps / 240.0) * 100.0, acc);
         } else {
             self.draw_text(rt, brush, &self.fonts.f14, "SYSTEM POWER", rx + 32.0, y0 + 82.0, 220.0, 20.0, COL_MUTED, Align::Left, false);
-            self.draw_text(rt, brush, &self.fonts.f96, &format!("{}", total_w), rx - 4.0, y0 + 100.0, 220.0, 120.0, COL_WHITE, Align::Left, false);
+            self.draw_text(rt, brush, &self.fonts.f96, &format!("{:.0}", m.total_power()), rx - 4.0, y0 + 100.0, 220.0, 120.0, COL_WHITE, Align::Left, false);
             let ux = rx + if total_w >= 100 { 154.0 } else if total_w >= 10 { 108.0 } else { 62.0 };
             self.draw_text(rt, brush, &self.fonts.f20, "W", ux, y0 + 174.0, 40.0, 26.0, COL_MUTED, Align::Left, false);
-            self.draw_text(rt, brush, &self.fonts.f16, &format!("CPU {}W   GPU {}W", m.cpu_power_w.round() as i32, m.gpu_power_w.round() as i32), rx, y0 + 244.0, rw, 24.0, COL_SILVER, Align::Left, false);
+            self.draw_text(rt, brush, &self.fonts.f16, &format!("CPU {}W   GPU {}W", m.reading(crate::metrics::CPU_POWER_W,m.cpu_power_w.round()), m.reading(crate::metrics::GPU_POWER_W,m.gpu_power_w.round())), rx, y0 + 244.0, rw, 24.0, COL_SILVER, Align::Left, false);
             self.draw_thin_bar(rt, brush, rx, y0 + 282.0, rw, (total_w as f32 / 400.0) * 100.0, COL_WHITE);
         }
 
@@ -1255,10 +1305,10 @@ impl MonolithRenderer {
         let ct = m.cpu_temp.round() as i32;
         self.draw_text(rt, brush, &self.fonts.f14, "02", rx, y0 + 456.0, 30.0, 20.0, acc, Align::Left, false);
         self.draw_text(rt, brush, &self.fonts.f14, &snap.cpu_full, rx + 32.0, y0 + 456.0, 240.0, 20.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f96, &format!("{}", ct), rx - 4.0, y0 + 474.0, 180.0, 120.0, if m.cpu_temp >= snap.cpu_alert_c { COL_RED } else { COL_WHITE }, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f96, &format!("{}", m.reading(crate::metrics::CPU_TEMP,ct as f32)), rx - 4.0, y0 + 474.0, 180.0, 120.0, if m.cpu_temp >= snap.cpu_alert_c { COL_RED } else { COL_WHITE }, Align::Left, false);
         let cdx = rx + if ct >= 100 { 150.0 } else if ct >= 10 { 104.0 } else { 58.0 };
         self.draw_text(rt, brush, &self.fonts.f24, "°C", cdx, y0 + 496.0, 44.0, 32.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f16, &format!("LOAD {}%  {:.2}GHz  {}W", m.cpu_usage.round() as i32, m.cpu_clock_mhz / 1000.0, m.cpu_power_w.round() as i32), rx, y0 + 616.0, rw, 24.0, COL_SILVER, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f16, &format!("LOAD {}%  {:.2}GHz  {}W", m.reading(crate::metrics::CPU_USAGE,m.cpu_usage.round()), m.reading(crate::metrics::CPU_CLOCK_MHZ,m.cpu_clock_mhz / 1000.0), m.reading(crate::metrics::CPU_POWER_W,m.cpu_power_w.round())), rx, y0 + 616.0, rw, 24.0, COL_SILVER, Align::Left, false);
         self.draw_thin_bar(rt, brush, rx, y0 + 652.0, rw, m.cpu_usage, if cpu_hot { acc } else { COL_WHITE });
         self.draw_scope(rt, brush, rx, y0 + 678.0, rw, 170.0, &snap.hist_cpu, COL_WHITE);
 
@@ -1266,22 +1316,22 @@ impl MonolithRenderer {
         let gt = m.gpu_temp.round() as i32;
         self.draw_text(rt, brush, &self.fonts.f14, "03", rx, y0 + 968.0, 30.0, 20.0, acc, Align::Left, false);
         self.draw_text(rt, brush, &self.fonts.f14, &snap.gpu_full, rx + 32.0, y0 + 968.0, 240.0, 20.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f96, &format!("{}", gt), rx - 4.0, y0 + 986.0, 180.0, 120.0, if m.gpu_temp >= snap.gpu_alert_c { COL_RED } else { COL_WHITE }, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f96, &format!("{}", m.reading(crate::metrics::GPU_TEMP,gt as f32)), rx - 4.0, y0 + 986.0, 180.0, 120.0, if m.gpu_temp >= snap.gpu_alert_c { COL_RED } else { COL_WHITE }, Align::Left, false);
         let gdx = rx + if gt >= 100 { 150.0 } else if gt >= 10 { 104.0 } else { 58.0 };
         self.draw_text(rt, brush, &self.fonts.f24, "°C", gdx, y0 + 1008.0, 44.0, 32.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f16, &format!("LOAD {}%  {}MHz  {}W", m.gpu_usage.round() as i32, m.gpu_clock_mhz.round() as i32, m.gpu_power_w.round() as i32), rx, y0 + 1128.0, rw, 24.0, COL_SILVER, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f16, &format!("LOAD {}%  {}MHz  {}W", m.reading(crate::metrics::GPU_USAGE,m.gpu_usage.round()), m.reading(crate::metrics::GPU_CLOCK_MHZ,m.gpu_clock_mhz.round()), m.reading(crate::metrics::GPU_POWER_W,m.gpu_power_w.round())), rx, y0 + 1128.0, rw, 24.0, COL_SILVER, Align::Left, false);
         self.draw_thin_bar(rt, brush, rx, y0 + 1164.0, rw, m.gpu_usage, if gpu_hot { acc } else { COL_WHITE });
         self.draw_scope(rt, brush, rx, y0 + 1190.0, rw, 170.0, &snap.hist_gpu, acc);
 
         // Node 04 Memory & Power
         self.draw_text(rt, brush, &self.fonts.f14, "04", rx, y0 + 1470.0, 30.0, 20.0, acc, Align::Left, false);
         self.draw_text(rt, brush, &self.fonts.f14, "MEMORY & POWER", rx + 32.0, y0 + 1470.0, 240.0, 20.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f16, &format!("RAM   {:.1}/{:.0}G  {}%", m.ram_used_gb, m.ram_total_gb, ram_p.round() as i32), rx, y0 + 1514.0, rw, 24.0, COL_WHITE, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f16, &format!("RAM   {:.1}/{:.0}G  {}%", m.reading(crate::metrics::RAM_USED_GB,m.ram_used_gb), m.reading(crate::metrics::RAM_TOTAL_GB,m.ram_total_gb), m.reading(crate::metrics::RAM_USED_GB | crate::metrics::RAM_TOTAL_GB,ram_p.round())), rx, y0 + 1514.0, rw, 24.0, COL_WHITE, Align::Left, false);
         self.draw_thin_bar(rt, brush, rx, y0 + 1546.0, rw, ram_p, if ram_p >= 85.0 { acc } else { COL_WHITE });
-        self.draw_text(rt, brush, &self.fonts.f16, &format!("VRAM  {:.1}/{:.0}G  {}%", m.vram_used_gb, m.vram_total_gb, vram_p.round() as i32), rx, y0 + 1576.0, rw, 24.0, COL_WHITE, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f16, &format!("VRAM  {:.1}/{:.0}G  {}%", m.reading(crate::metrics::VRAM_USED_GB,m.vram_used_gb), m.reading(crate::metrics::VRAM_TOTAL_GB,m.vram_total_gb), m.reading(crate::metrics::VRAM_USED_GB | crate::metrics::VRAM_TOTAL_GB,vram_p.round())), rx, y0 + 1576.0, rw, 24.0, COL_WHITE, Align::Left, false);
         self.draw_thin_bar(rt, brush, rx, y0 + 1608.0, rw, vram_p, if vram_p >= 85.0 { acc } else { COL_WHITE });
         self.draw_text(rt, brush, &self.fonts.f14, "TOTAL DRAW", rx, y0 + 1662.0, 150.0, 22.0, COL_MUTED, Align::Left, false);
-        self.draw_text(rt, brush, &self.fonts.f44, &format!("{}W", total_w), rx, y0 + 1644.0, rw, 54.0, COL_WHITE, Align::Right, false);
+        self.draw_text(rt, brush, &self.fonts.f44, &format!("{:.0}W", m.total_power()), rx, y0 + 1644.0, rw, 54.0, COL_WHITE, Align::Right, false);
     }
 
     // ==================== PAGE 4: 05 / CONTROL ====================
@@ -1392,16 +1442,8 @@ impl MonolithRenderer {
         self.draw_text(rt, brush, &self.fonts.f14, "04", mx, y0 + 1150.0, 34.0, 22.0, acc, Align::Left, false);
         self.draw_text(rt, brush, &self.fonts.f16_semi, "SPECIFICATION", mx + 34.0, y0 + 1148.0, 200.0, 24.0, COL_WHITE, Align::Left, false);
 
-        let cpu_short = if snap.cpu_source.len() > 24 {
-            &snap.cpu_source[..24]
-        } else {
-            &snap.cpu_source
-        };
-        let gpu_short = if snap.gpu_source.len() > 24 {
-            &snap.gpu_source[..24]
-        } else {
-            &snap.gpu_source
-        };
+        let cpu_short = snap.cpu_source.as_ref();
+        let gpu_short = snap.gpu_source.as_ref();
         let specs = [
             ("ENGINE", "RUST + DIRECT2D"),
             ("CPU SRC", cpu_short),
@@ -1418,5 +1460,31 @@ impl MonolithRenderer {
         }
 
         self.draw_text(rt, brush, &self.fonts.f14, "CASE SUBSCREEN // NATIVE DESKTOP", 0.0, y0 + CONTENT_H - 64.0, LOGICAL_W, 24.0, COL_DIM, Align::Center, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW,DestroyWindow,WS_POPUP};
+    #[test]
+    fn paint_all_pages_with_localized_sources() {
+        unsafe {
+            CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().unwrap();
+            let hwnd=CreateWindowExW(Default::default(),w!("STATIC"),w!(""),WS_POPUP,0,0,216,943,None,None,None,None).unwrap();
+            let mut r=MonolithRenderer::new().unwrap();
+            let mut snap=RenderSnapshot {
+                smooth: crate::metrics::Metrics::demo(1.0), hist_cpu:[50.0;60], hist_gpu:[60.0;60], page:0,
+                active_face:0,brightness:70,accent_rgb:0xff2211,cpu_alert_c:82.0,gpu_alert_c:82.0,
+                cpu_short:"CPU".into(),cpu_full:"CPU".into(),gpu_short:"GPU".into(),gpu_full:"GPU".into(),
+                demo_mode:false,has_data:true,cpu_source:"PawnIO 需要管理员权限".into(),gpu_source:"显卡设备驱动暂时不可用".into(),
+                usb_port:None,sample_count:2
+            };
+            for page in 0..5 { snap.page=page; r.render(hwnd,216,943,&snap); r.render(hwnd,216,943,&snap); assert!(r.rt.is_some()); }
+            drop(r);
+            DestroyWindow(hwnd).unwrap();
+            CoUninitialize();
+        }
     }
 }

@@ -212,11 +212,11 @@ fn main() {
         return;
     }
 
+    assert_eq!(env::var("CARGO_CFG_TARGET_ARCH").as_deref(),Ok("x86_64"),"Windows x64 is required for the embedded COFF resource and PawnIO");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let ico_path = manifest_dir.join("assets").join("monolith.ico");
     let Ok(ico_bytes) = fs::read(&ico_path) else {
-        println!("cargo:warning=assets/monolith.ico not found; skipping icon resource embedding");
-        return;
+        panic!("missing assets/monolith.ico");
     };
 
     match build_rsrc_coff(&ico_bytes) {
@@ -227,7 +227,7 @@ fn main() {
             println!("cargo:rustc-link-arg={}", obj_path.display());
         }
         Err(err) => {
-            println!("cargo:warning=failed to build icon COFF resource: {}", err);
+            panic!("invalid icon resource: {}",err);
         }
     }
 }

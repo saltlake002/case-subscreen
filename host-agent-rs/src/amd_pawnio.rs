@@ -3,13 +3,13 @@ use std::ffi::c_void;
 use std::ptr;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, HANDLE, HMODULE};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
 };
-use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore, GROUP_AFFINITY, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX};
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentThread, ReleaseMutex, SetThreadAffinityMask, WaitForSingleObject,
+    CreateMutexW, GetCurrentThread, ReleaseMutex, SetThreadGroupAffinity, GetThreadGroupAffinity, WaitForSingleObject,
 };
 
 const AMDFAMILY17_BIN: &[u8] = include_bytes!("../assets/AMDFamily17.bin");
@@ -40,7 +40,7 @@ type FnPawnioExecute = unsafe extern "system" fn(
 type FnPawnioClose = unsafe extern "system" fn(HANDLE) -> i32;
 
 struct CoreSample {
-    affinity_mask: usize,
+    affinity: GROUP_AFFINITY,
     prev_mperf: u64,
     prev_aperf: u64,
     initialized: bool,
@@ -53,10 +53,49 @@ pub struct CpuHardwareSample {
     pub clock_mhz: f32,
 }
 
+struct AffinityGuard(HANDLE, GROUP_AFFINITY);
+impl Drop for AffinityGuard {
+    fn drop(&mut self) { unsafe { SetThreadGroupAffinity(self.0, &self.1, ptr::null_mut()); } }
+}
+
+fn physical_cores() -> Vec<CoreSample> {
+    let mut bytes = 0;
+    unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, ptr::null_mut(), &mut bytes); }
+    let mut records = vec![0usize; (bytes as usize).div_ceil(std::mem::size_of::<usize>())];
+    if bytes == 0 || unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, records.as_mut_ptr().cast(), &mut bytes) } == 0 {
+        return Vec::new()
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    // A RelationProcessorCore record has the common header and at least one group mask.
+    while pos + 8 + std::mem::size_of::<windows_sys::Win32::System::SystemInformation::PROCESSOR_RELATIONSHIP>() <= bytes as usize {
+        let record = unsafe { records.as_ptr().cast::<u8>().add(pos).cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() };
+        let size = unsafe { (*record).Size } as usize;
+        if size == 0 || size > bytes as usize - pos { break }
+        let mut affinity = unsafe { (*record).Anonymous.Processor.GroupMask[0] };
+        let (mut allowed, mut system) = (0, 0);
+        let mut current: GROUP_AFFINITY = unsafe { std::mem::zeroed() };
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess,GetProcessAffinityMask};
+            if GetThreadGroupAffinity(GetCurrentThread(), &mut current) != 0 && current.Group == affinity.Group &&
+               GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) != 0 && allowed != 0 {
+                affinity.Mask &= allowed;
+            }
+        }
+        if affinity.Mask != 0 {
+            affinity.Mask &= affinity.Mask.wrapping_neg();
+            out.push(CoreSample { affinity, prev_mperf:0, prev_aperf:0, initialized:false });
+        }
+        pos += size;
+    }
+    out
+}
+
 pub struct AmdPawnIoReader {
     dll: HMODULE,
     handle: HANDLE,
     pci_mutex: HANDLE,
+    retry_mutex: Instant,
     fn_execute: Option<FnPawnioExecute>,
     fn_close: Option<FnPawnioClose>,
     family: u32,
@@ -65,9 +104,7 @@ pub struct AmdPawnIoReader {
     p0_mhz: f64,
     prev_energy: u32,
     prev_energy_time: Option<Instant>,
-    last_temp_c: f32,
     last_power_w: f32,
-    last_clock_mhz: f32,
     cores: Vec<CoreSample>,
     pub status: String,
     pub cpu_brand: String,
@@ -82,6 +119,7 @@ impl AmdPawnIoReader {
             dll: ptr::null_mut(),
             handle: ptr::null_mut(),
             pci_mutex: ptr::null_mut(),
+            retry_mutex: Instant::now(),
             fn_execute: None,
             fn_close: None,
             family: 0,
@@ -90,9 +128,7 @@ impl AmdPawnIoReader {
             p0_mhz: read_registry_base_mhz(),
             prev_energy: 0,
             prev_energy_time: None,
-            last_temp_c: 0.0,
             last_power_w: 0.0,
-            last_clock_mhz: 0.0,
             cores: Vec::new(),
             status: String::new(),
             cpu_brand: String::new(),
@@ -179,28 +215,15 @@ impl AmdPawnIoReader {
                 }
             }
 
-            // Build physical core list (step by 2 when SMT is active; cap at 64 threads)
-            let mut si: SYSTEM_INFO = std::mem::zeroed();
-            GetSystemInfo(&mut si);
-            let n_logical = (si.dwNumberOfProcessors as usize).clamp(1, 64);
-            let step = if n_logical >= 4 && n_logical % 2 == 0 { 2 } else { 1 };
-            for cpu_idx in (0..n_logical).step_by(step) {
-                self.cores.push(CoreSample {
-                    affinity_mask: 1usize << cpu_idx,
-                    prev_mperf: 0,
-                    prev_aperf: 0,
-                    initialized: false,
-                });
-            }
+            self.cores = physical_cores();
 
             // Prime energy and clock counters
             if let Some(e) = self.read_msr(MSR_PKG_ENERGY_STAT) {
                 self.prev_energy = (e & 0xFFFF_FFFF) as u32;
                 self.prev_energy_time = Some(Instant::now());
             }
-            let _ = self.read_clock_mhz();
-
             self.active = true;
+            let _ = self.read_clock_mhz();
             let gen_name = match self.family {
                 0x1A => "Zen 5",
                 0x19 => "Zen 3/4",
@@ -241,8 +264,13 @@ impl AmdPawnIoReader {
         }
     }
 
-    fn read_smn(&self, addr: u64) -> Option<u32> {
+    fn read_smn(&mut self, addr: u64) -> Option<u32> {
         let execute = self.fn_execute?;
+        if self.pci_mutex.is_null() && Instant::now() >= self.retry_mutex {
+            let name: Vec<u16> = r"Global\Access_PCI".encode_utf16().chain(Some(0)).collect();
+            self.pci_mutex = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+            self.retry_mutex = Instant::now() + std::time::Duration::from_secs(30);
+        }
         let locked = if !self.pci_mutex.is_null() {
             // WAIT_OBJECT_0 (0x0) and WAIT_ABANDONED (0x80) both grant mutex ownership.
             // If WAIT_TIMEOUT occurs, skip this tick rather than racing PCI config registers.
@@ -253,7 +281,7 @@ impl AmdPawnIoReader {
                 return None;
             }
         } else {
-            false
+            return None;
         };
 
         let input = [addr];
@@ -284,7 +312,7 @@ impl AmdPawnIoReader {
 
     fn read_temp_c(&mut self) -> f32 {
         let Some(raw) = self.read_smn(SMN_THM_TCON_CUR_TMP) else {
-            return self.last_temp_c;
+            return f32::NAN;
         };
         let range_offset = (raw & TEMP_RANGE_SEL_MASK) != 0
             || (raw & TEMP_TJ_SEL_MASK) == TEMP_TJ_SEL_MASK;
@@ -294,19 +322,17 @@ impl AmdPawnIoReader {
         }
         temp += self.tctl_offset;
         let clamped = temp.clamp(0.0, 140.0);
-        if clamped > 1.0 {
-            self.last_temp_c = clamped;
-        }
-        self.last_temp_c
+        if clamped > 1.0 { clamped } else { f32::NAN }
     }
 
     fn read_power_w(&mut self) -> f32 {
         if self.energy_unit_j <= 0.0 {
-            return 0.0;
+            return f32::NAN;
         }
+        self.last_power_w = f32::NAN;
         let now = Instant::now();
         let Some(raw) = self.read_msr(MSR_PKG_ENERGY_STAT) else {
-            return self.last_power_w;
+            return f32::NAN;
         };
         let cur = (raw & 0xFFFF_FFFF) as u32;
         if let Some(prev_t) = self.prev_energy_time {
@@ -333,7 +359,7 @@ impl AmdPawnIoReader {
 
     fn read_clock_mhz(&mut self) -> f32 {
         if !self.active || self.cores.is_empty() {
-            return self.p0_mhz as f32;
+            return f32::NAN;
         }
 
         let thread = unsafe { GetCurrentThread() };
@@ -342,12 +368,14 @@ impl AmdPawnIoReader {
         let mut fallback_sum = 0.0f64;
         let mut fallback_cnt = 0usize;
 
-        let orig_mask = unsafe { SetThreadAffinityMask(thread, self.cores[0].affinity_mask) };
+        let mut original: GROUP_AFFINITY = unsafe { std::mem::zeroed() };
+        if unsafe { GetThreadGroupAffinity(thread, &mut original) } == 0 { return f32::NAN }
+        let _restore = AffinityGuard(thread, original);
 
         for i in 0..self.cores.len() {
-            let mask = self.cores[i].affinity_mask;
-            unsafe {
-                SetThreadAffinityMask(thread, mask);
+            if unsafe { SetThreadGroupAffinity(thread, &self.cores[i].affinity, ptr::null_mut()) } == 0 {
+                self.cores[i].initialized = false;
+                continue;
             }
             let mperf = self.read_msr(MSR_MPERF_RO);
             let aperf = self.read_msr(MSR_APERF_RO);
@@ -358,7 +386,7 @@ impl AmdPawnIoReader {
                 let m = self
                     .read_msr(MSR_HARDWARE_PSTATE_STATUS)
                     .map(|v| decode_pstate_mhz(self.family, v))
-                    .unwrap_or(self.p0_mhz);
+                    .unwrap_or(f64::NAN);
                 if m > 400.0 && m < 7500.0 {
                     fallback_sum += m;
                     fallback_cnt += 1;
@@ -373,7 +401,7 @@ impl AmdPawnIoReader {
                 if core.initialized && mp > core.prev_mperf && ap > core.prev_aperf {
                     let dm = mp - core.prev_mperf;
                     let da = ap - core.prev_aperf;
-                    if dm > 0 && dm < 20_000_000_000 && da < 20_000_000_000 {
+                    if dm > 0 {
                         // On AMD Ryzen, MPERF counts at P0 base frequency and APERF counts at actual C0 frequency
                         // (including Precision Boost above P0).
                         let ratio = (da as f64) / (dm as f64);
@@ -395,32 +423,23 @@ impl AmdPawnIoReader {
             }
         }
 
-        if orig_mask != 0 {
-            unsafe {
-                SetThreadAffinityMask(thread, orig_mask);
-            }
-        }
-
         let mhz = if weight_total > 0.0 {
             (weighted_sum / weight_total) as f32
         } else if fallback_cnt > 0 {
             (fallback_sum / fallback_cnt as f64) as f32
         } else {
-            self.p0_mhz as f32
+            f32::NAN
         };
 
-        if mhz > 0.0 {
-            self.last_clock_mhz = mhz;
-        }
-        self.last_clock_mhz
+        mhz
     }
 
     pub fn sample(&mut self) -> CpuHardwareSample {
         if !self.active {
             return CpuHardwareSample {
-                temp_c: 0.0,
-                power_w: 0.0,
-                clock_mhz: self.p0_mhz as f32,
+                temp_c: f32::NAN,
+                power_w: f32::NAN,
+                clock_mhz: f32::NAN,
             };
         }
         CpuHardwareSample {
@@ -515,16 +534,11 @@ fn detect_tctl_offset(brand: &str) -> f32 {
 }
 
 fn load_pawnio_dll() -> HMODULE {
-    let candidates = [
-        r"C:\Program Files\PawnIO\PawnIOLib.dll",
-        r"PawnIOLib.dll",
-    ];
-    for path in candidates {
-        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-        let h = unsafe { LoadLibraryW(wide.as_ptr()) };
-        if !h.is_null() {
-            return h;
-        }
+    use std::os::windows::ffi::OsStrExt;
+    if let Some(root) = crate::program_files() {
+        let path = root.join(r"PawnIO\PawnIOLib.dll");
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        return unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
     }
     ptr::null_mut()
 }

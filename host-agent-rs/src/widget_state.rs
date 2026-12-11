@@ -4,7 +4,67 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-static INI_LOCK: Mutex<()> = Mutex::new(());
+use std::sync::{Condvar, OnceLock};
+use std::time::{Duration, Instant};
+
+struct Preferences {
+    value: WidgetPrefs,
+    dirty_since: Option<Instant>,
+    last_change: Instant,
+    stopping: bool,
+    next_retry: Option<Instant>,
+    writer: Option<std::thread::JoinHandle<()>>,
+}
+pub static SAVE_FAILED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+static PREFS: OnceLock<(Mutex<Preferences>, Condvar)> = OnceLock::new();
+fn preferences() -> &'static (Mutex<Preferences>, Condvar) {
+    PREFS.get_or_init(|| (Mutex::new(Preferences {
+        value: WidgetPrefs::load_unlocked(), dirty_since: None,
+        last_change: Instant::now(), stopping: false, next_retry:None, writer: None,
+    }), Condvar::new()))
+}
+fn write_preferences() {
+    let (lock, wake) = preferences();
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut backoff=Duration::from_secs(1);
+    loop {
+        if let Some(first) = state.dirty_since {
+            let deadline = (first + Duration::from_secs(2)).min(state.last_change + Duration::from_millis(400));
+            let deadline=state.next_retry.map_or(deadline,|retry|deadline.max(retry));
+            if !state.stopping && Instant::now() < deadline {
+                state = wake.wait_timeout(state, deadline.saturating_duration_since(Instant::now())).unwrap_or_else(|e| e.into_inner()).0;
+                continue;
+            }
+            let prefs = state.value.clone();
+            state.dirty_since = None;
+            drop(state);
+            let result = prefs.write_all_unlocked();
+            state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            SAVE_FAILED.store(result.is_err(),std::sync::atomic::Ordering::Release);
+            if let Err(error)=result {
+                if state.stopping {
+                    eprintln!("配置保存失败：{error}");
+                    break;
+                }
+                state.next_retry=Some(Instant::now()+backoff);
+                backoff=(backoff*2).min(Duration::from_secs(60));
+                state.dirty_since.get_or_insert(Instant::now());
+                state.last_change = Instant::now();
+            } else { state.next_retry=None; backoff=Duration::from_secs(1); }
+        } else if state.stopping { break }
+        else { state = wake.wait(state).unwrap_or_else(|e| e.into_inner()); }
+    }
+}
+pub fn flush_on_exit() {
+    if let Some((lock, wake)) = PREFS.get() {
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.stopping = true;
+        wake.notify_one();
+        let thread = state.writer.take();
+        drop(state);
+        if let Some(t) = thread { let _ = t.join(); }
+    }
+}
 
 pub const LOGICAL_W: f32 = 440.0;
 pub const LOGICAL_H: f32 = 1920.0;
@@ -21,7 +81,7 @@ pub const ACCENT_PRESETS: [(u32, &str); 5] = [
     (0x22C55E, "PHOSPHOR"),
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WidgetPrefs {
     pub x: i32,
     pub y: i32,
@@ -84,8 +144,22 @@ impl WidgetPrefs {
     }
 
     pub fn load() -> Self {
-        let _guard = INI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        Self::load_unlocked()
+        preferences().0.lock().unwrap_or_else(|e| e.into_inner()).value.clone()
+    }
+
+    pub fn update(change: impl FnOnce(&mut WidgetPrefs)) -> Self {
+        let (lock,wake) = preferences();
+        let mut state=lock.lock().unwrap_or_else(|e| e.into_inner());
+        let before=state.value.clone();
+        change(&mut state.value);
+        if before != state.value {
+            let now=Instant::now();
+            state.dirty_since.get_or_insert(now);
+            state.last_change=now;
+            if state.writer.is_none() { state.writer=Some(std::thread::spawn(write_preferences)); }
+            wake.notify_one();
+        }
+        state.value.clone()
     }
 
     fn load_unlocked() -> Self {
@@ -174,12 +248,12 @@ impl WidgetPrefs {
         prefs
     }
 
-    fn write_all_unlocked(&self) {
+    fn write_all_unlocked(&self) -> std::io::Result<()> {
         let Some(path) = Self::config_path() else {
-            return;
+            return Ok(());
         };
         if let Some(dir) = path.parent() {
-            let _ = fs::create_dir_all(dir);
+            fs::create_dir_all(dir)?;
         }
         let body = format!(
             "x={}\ny={}\nwidth={}\nactive_face={}\nbrightness={}\nopacity={}\ntopmost={}\naccent_rgb={:06X}\ncpu_alert_c={}\ngpu_alert_c={}\ntaskbar_enabled={}\ntaskbar_x={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_locked={}\ntaskbar_hide_fullscreen={}\n",
@@ -201,19 +275,14 @@ impl WidgetPrefs {
             if self.taskbar_hide_fullscreen { 1 } else { 0 },
         );
         // Atomic write via sibling temp file so concurrent/crash writes never truncate widget.ini.
-        let tmp = path.with_extension("ini.tmp");
-        if fs::write(&tmp, &body).is_ok() {
-            if fs::rename(&tmp, &path).is_err() {
-                let _ = fs::write(&path, &body);
-                let _ = fs::remove_file(&tmp);
-            }
-        }
+        let tmp = path.with_extension(format!("ini.{}.tmp",std::process::id()));
+        fs::write(&tmp, &body)?;
+        fs::rename(&tmp, &path).inspect_err(|_| { let _ = fs::remove_file(&tmp); })
     }
 
     /// Saves vertical desktop-widget settings while preserving current taskbar keys on disk.
     pub fn save(&self) {
-        let _guard = INI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut merged = Self::load_unlocked();
+        Self::update(|merged| {
         merged.x = self.x;
         merged.y = self.y;
         merged.width = self.width;
@@ -221,23 +290,25 @@ impl WidgetPrefs {
         merged.brightness = self.brightness;
         merged.opacity = self.opacity;
         merged.topmost = self.topmost;
+        merged.click_through = self.click_through;
+        merged.page = self.page;
+        merged.has_saved_pos = self.has_saved_pos;
         merged.accent_rgb = self.accent_rgb;
         merged.cpu_alert_c = self.cpu_alert_c;
         merged.gpu_alert_c = self.gpu_alert_c;
-        merged.write_all_unlocked();
+        });
     }
 
     /// Saves taskbar pixel-strip settings while preserving current vertical-widget keys on disk.
     pub fn save_taskbar_fields(&self) {
-        let _guard = INI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut merged = Self::load_unlocked();
+        Self::update(|merged| {
         merged.taskbar_enabled = self.taskbar_enabled;
         merged.taskbar_x = self.taskbar_x;
         merged.taskbar_style = self.taskbar_style;
         merged.taskbar_compact = self.taskbar_compact;
         merged.taskbar_locked = self.taskbar_locked;
         merged.taskbar_hide_fullscreen = self.taskbar_hide_fullscreen;
-        merged.write_all_unlocked();
+        });
     }
 }
 
@@ -301,6 +372,7 @@ pub fn format_gpu_nameplates(raw_gpu: &str) -> (String, String) {
     (short, full)
 }
 
+#[derive(Clone)]
 pub struct RenderSnapshot {
     pub smooth: Metrics,
     pub hist_cpu: [f32; HISTORY_LEN],
@@ -367,9 +439,11 @@ impl SmoothTelemetry {
             return true;
         }
 
+        let validity_changed = self.smooth.valid != raw.valid;
+        self.smooth.valid = raw.valid;
         let dt = dt_sec.clamp(0.005, 0.25);
         let alpha = 1.0 - (-dt / 0.14).exp();
-        let mut changed = false;
+        let mut changed = validity_changed;
         let step = |c: &mut f32, t: f32, eps: f32| -> bool {
             let diff = (t - *c).abs();
             if diff == 0.0 {
@@ -428,9 +502,9 @@ impl SmoothTelemetry {
             changed |= step(&mut self.smooth.fps_1p_low, raw.fps_1p_low, 0.4);
         }
 
-        self.hist_accum_sec += dt;
+        self.hist_accum_sec += dt_sec.max(0.0);
         if self.hist_accum_sec >= 1.0 {
-            self.hist_accum_sec -= 1.0;
+            self.hist_accum_sec %= 1.0;
             self.hist_cpu.pop_front();
             self.hist_cpu.push_back(raw.cpu_usage.clamp(0.0, 100.0));
             self.hist_gpu.pop_front();
