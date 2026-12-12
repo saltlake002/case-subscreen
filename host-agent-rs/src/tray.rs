@@ -73,7 +73,7 @@ pub fn notify_existing_open_studio() -> bool {
     }
 }
 
-unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tip: &str) {
+unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tip: &str) -> bool {
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
@@ -82,7 +82,7 @@ unsafe fn add_tray_icon(hwnd: HWND, hicon: HICON, tip: &str) {
     nid.uCallbackMessage = WM_TRAY_ICON;
     nid.hIcon = hicon;
     fill_tooltip(&mut nid, tip);
-    Shell_NotifyIconW(NIM_ADD, &nid);
+    Shell_NotifyIconW(NIM_ADD, &nid) != 0
 }
 
 pub fn request_tray_quit() {
@@ -122,6 +122,7 @@ pub enum ControlCmd {
     RescanUsb,
     UsbDeviceChanged,
     DisplayChanged,
+    DeviceReady,
     RefreshInventory,
     LeaseUsb(crate::serial_link::LeaseRequest),
     OpenStudio,
@@ -210,6 +211,7 @@ struct TrayContext {
     studio: StudioHandle,
     taskbar: TaskbarHandle,
     hicon: HICON,
+    tray_added: bool,
     last_tooltip: String,
 }
 
@@ -421,13 +423,33 @@ pub(crate) fn autostart_command(mode: &str) -> Option<(std::path::PathBuf, Strin
     autostart_command_for(mode, None, None, false, false)
 }
 
+fn encode_powershell_utf16_b64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
 fn spawn_elevated_install_script(cmd: String, ps: std::path::PathBuf, err_msg: &'static str) {
     thread::spawn(move || unsafe {
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
         use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+        let encoded = encode_powershell_utf16_b64(&cmd);
         let args = to_wide(&format!(
-            "-NoProfile -ExecutionPolicy Bypass -Command {}",
-            crate::windows_process::quote(&cmd)
+            "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {encoded}"
         ));
         let path = crate::windows_process::wide(ps.as_os_str());
         let verb = to_wide("runas");
@@ -648,21 +670,47 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             if wparam == TIMER_TOOLTIP_ID {
-                let mut guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(ctx) = guard.as_mut() {
-                    let tip = {
-                        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-                        format_tooltip(&st)
-                    };
-                    if tip != ctx.last_tooltip {
-                        ctx.last_tooltip = tip;
+                let work = {
+                    let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.as_ref().map(|ctx| {
+                        let tip = {
+                            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                            format_tooltip(&st)
+                        };
+                        (ctx.hicon, ctx.tray_added, ctx.last_tooltip.clone(), tip)
+                    })
+                };
+                if let Some((hicon, tray_added, prev_tip, tip)) = work {
+                    let mut next_added = tray_added;
+                    let mut next_tip = prev_tip.clone();
+                    if !tray_added {
+                        // Self-heal when boot Task Scheduler launches before explorer.exe creates Shell_TrayWnd
+                        if add_tray_icon(hwnd, hicon, &tip) {
+                            next_added = true;
+                            next_tip = tip;
+                        }
+                    } else if tip != prev_tip {
                         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
                         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
                         nid.hWnd = hwnd;
                         nid.uID = TRAY_UID;
                         nid.uFlags = NIF_TIP;
-                        fill_tooltip(&mut nid, &ctx.last_tooltip);
-                        Shell_NotifyIconW(NIM_MODIFY, &nid);
+                        fill_tooltip(&mut nid, &tip);
+                        if Shell_NotifyIconW(NIM_MODIFY, &nid) != 0 {
+                            next_tip = tip;
+                        } else if add_tray_icon(hwnd, hicon, &tip) {
+                            // Explorer restarted or dropped our icon despite TaskbarCreated
+                            next_tip = tip;
+                        } else {
+                            next_added = false;
+                        }
+                    }
+                    if next_added != tray_added || next_tip != prev_tip {
+                        let mut guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(ctx) = guard.as_mut() {
+                            ctx.tray_added = next_added;
+                            ctx.last_tooltip = next_tip;
+                        }
                     }
                 }
             }
@@ -765,12 +813,19 @@ unsafe extern "system" fn wnd_proc(
                 let icon_and_tip = {
                     let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
                     guard.as_ref().map(|ctx| {
-                        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                         (ctx.hicon, format_tooltip(&st))
                     })
                 };
                 if let Some((hicon, tip)) = icon_and_tip {
-                    add_tray_icon(hwnd, hicon, &tip);
+                    let ok = add_tray_icon(hwnd, hicon, &tip);
+                    let mut guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ctx) = guard.as_mut() {
+                        ctx.tray_added = ok;
+                        if ok {
+                            ctx.last_tooltip = tip;
+                        }
+                    }
                 }
                 return 0;
             }
@@ -856,6 +911,21 @@ pub fn run_tray_loop(
 
         let hicon = create_tray_icon();
 
+        let initial_tip = "CaseSubscreen（左键打开控制中心 / 右键菜单）";
+        let tb_msg = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
+        WM_TASKBAR_CREATED.store(tb_msg, Ordering::Relaxed);
+        if tb_msg != 0 {
+            // Allow Medium-IL explorer.exe TaskbarCreated broadcast to reach our elevated tray window (UIPI).
+            let _ = ChangeWindowMessageFilterEx(hwnd, tb_msg, MSGFLT_ALLOW, ptr::null_mut());
+        }
+        let open_ipc = open_studio_ipc_msg();
+        if open_ipc != 0 {
+            // Allow non-elevated second-instance launches to ask the elevated tray daemon
+            // to open/focus Monolith Studio (no parameters accepted; UI focus only).
+            let _ = ChangeWindowMessageFilterEx(hwnd, open_ipc, MSGFLT_ALLOW, ptr::null_mut());
+        }
+
+        let added = add_tray_icon(hwnd, hicon, initial_tip);
         {
             let mut guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(TrayContext {
@@ -866,22 +936,11 @@ pub fn run_tray_loop(
                 studio,
                 taskbar,
                 hicon,
-                last_tooltip: String::new(),
+                tray_added: added,
+                last_tooltip: if added { initial_tip.to_string() } else { String::new() },
             });
         }
         TRAY_HWND.store(hwnd as isize, Ordering::Release);
-        WM_TASKBAR_CREATED.store(
-            RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()),
-            Ordering::Relaxed,
-        );
-        let open_ipc = open_studio_ipc_msg();
-        if open_ipc != 0 {
-            // Allow non-elevated second-instance launches to ask the elevated tray daemon
-            // to open/focus Monolith Studio (no parameters accepted; UI focus only).
-            let _ = ChangeWindowMessageFilterEx(hwnd, open_ipc, MSGFLT_ALLOW, ptr::null_mut());
-        }
-
-        add_tray_icon(hwnd, hicon, "CaseSubscreen（左键打开控制中心 / 右键菜单）");
 
         SetTimer(hwnd, TIMER_TOOLTIP_ID, 2000, None);
 

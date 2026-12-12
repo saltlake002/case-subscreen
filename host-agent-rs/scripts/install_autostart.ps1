@@ -4,7 +4,8 @@ param(
     [ValidateSet('Install','Update','Remove','Check')][string]$Mode = 'Install',
     [ValidatePattern('^(|[A-Fa-f0-9]{64})$')][string]$ExpectedHash,
     [switch]$Restart,
-    [switch]$OpenStudio
+    [switch]$OpenStudio,
+    [string]$ReadyPidFile
 )
 $ErrorActionPreference = 'Stop'
 $name = 'CaseSubscreenAgent'
@@ -39,9 +40,14 @@ if (!(New-Object Security.Principal.WindowsPrincipal($user)).IsInRole([Security.
     $flags = ''
     if ($Restart) { $flags += ' -Restart' }
     if ($OpenStudio) { $flags += ' -OpenStudio' }
+    if ($ReadyPidFile) { $flags += " -ReadyPidFile '$($ReadyPidFile.Replace("'","''"))'" }
     $cmd = "& { $source } -Mode '$Mode' -ExePath '$(([string]$ExePath).Replace("'","''"))' -ExpectedHash '$ExpectedHash'$flags"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
-    $process = Start-Process -FilePath "$PSHOME\powershell.exe" -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList "-NoProfile -EncodedCommand $encoded"
+    $process = Start-Process -FilePath "$PSHOME\powershell.exe" -Verb RunAs -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -EncodedCommand $encoded"
+    # Do NOT use Start-Process -Wait: in PowerShell 5.1 it waits on descendant processes too,
+    # which hangs forever once the elevated script launches the resident case-subscreen-agent daemon.
+    $null = $process.Handle
+    $process.WaitForExit()
     if ($process.ExitCode) { throw "安装或计划任务修改失败 ($($process.ExitCode))" }
     return
 }
@@ -89,23 +95,65 @@ if ($Mode -eq 'Install' -or $hasTask) {
     Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
 }
 if ($Restart) {
-    if (-not ('CaseSubscreenWin32' -as [type])) {
-        Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class CaseSubscreenWin32 { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, string t); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); }'
+    if (-not ('CaseSubscreenWin32V2' -as [type])) {
+        Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class CaseSubscreenWin32V2 { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, IntPtr t); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid); }'
     }
+    $oldPids = @(Get-Process -Name 'case-subscreen-agent' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
     $h = [IntPtr]::Zero
     do {
-        $h = [CaseSubscreenWin32]::FindWindowExW([IntPtr]::Zero, $h, 'CaseSubscreenTrayWnd', $null)
-        if ($h -ne [IntPtr]::Zero) { [void][CaseSubscreenWin32]::PostMessageW($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+        $h = [CaseSubscreenWin32V2]::FindWindowExW([IntPtr]::Zero, $h, 'CaseSubscreenTrayWnd', [IntPtr]::Zero)
+        if ($h -ne [IntPtr]::Zero) { [void][CaseSubscreenWin32V2]::PostMessageW($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
     } while ($h -ne [IntPtr]::Zero)
     $deadline = (Get-Date).AddSeconds(6)
-    while ((Get-Date) -lt $deadline -and (Get-Process -Name 'case-subscreen-agent' -ErrorAction SilentlyContinue)) {
+    while ($oldPids.Count -gt 0 -and (Get-Date) -lt $deadline) {
+        $alive = @($oldPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+        if ($alive.Count -eq 0) { break }
         Start-Sleep -Milliseconds 100
+    }
+    if ($oldPids.Count -gt 0) {
+        $stillAlive = @($oldPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+        if ($stillAlive.Count -gt 0) {
+            Stop-Process -Id $stillAlive -Force -ErrorAction SilentlyContinue
+            $killDeadline = (Get-Date).AddSeconds(2)
+            while ((Get-Date) -lt $killDeadline) {
+                $rem = @($stillAlive | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+                if ($rem.Count -eq 0) { break }
+                Start-Sleep -Milliseconds 100
+            }
+        }
     }
     Get-ChildItem -LiteralPath $dir -Filter '*.tmp.previous' -ErrorAction SilentlyContinue | ForEach-Object {
         try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {}
     }
     $launchArgs = @('--relaunch')
     if ($OpenStudio) { $launchArgs += '--studio' }
-    Start-Process -FilePath $destination -WorkingDirectory $dir -ArgumentList $launchArgs
+    $newProc = Start-Process -FilePath $destination -WorkingDirectory $dir -ArgumentList $launchArgs -PassThru
+    $readyDeadline = (Get-Date).AddSeconds(5)
+    $trayReady = $false
+    while ((Get-Date) -lt $readyDeadline) {
+        if ($newProc.HasExited) {
+            throw "新实例启动后立即退出（退出码 $($newProc.ExitCode)），可能旧实例未释放单实例锁。"
+        }
+        $w = [IntPtr]::Zero
+        do {
+            $w = [CaseSubscreenWin32V2]::FindWindowExW([IntPtr]::Zero, $w, 'CaseSubscreenTrayWnd', [IntPtr]::Zero)
+            if ($w -ne [IntPtr]::Zero) {
+                [uint32]$wpid = 0
+                [void][CaseSubscreenWin32V2]::GetWindowThreadProcessId($w, [ref]$wpid)
+                if ($wpid -eq [uint32]$newProc.Id) {
+                    $trayReady = $true
+                    break
+                }
+            }
+        } while ($w -ne [IntPtr]::Zero)
+        if ($trayReady) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not $trayReady) {
+        throw "新实例（PID $($newProc.Id)）在 5 秒内未完成托盘就绪交接。"
+    }
+    if ($ReadyPidFile) {
+        [IO.File]::WriteAllText($ReadyPidFile, [string]$newProc.Id)
+    }
 }
 Write-Host "已完成：$destination"

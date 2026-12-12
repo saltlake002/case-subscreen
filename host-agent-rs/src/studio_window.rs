@@ -1668,6 +1668,74 @@ struct InventorySnapshot {
     install_status: InstallStatus,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct StudioDisplayKey {
+    port: Option<Arc<str>>,
+    cpu_temp_i: Option<i32>,
+    gpu_temp_i: Option<i32>,
+    fps_or_pwr: (bool, Option<i32>),
+    cpu_short: Arc<str>,
+    gpu_short: Arc<str>,
+    cpu_full: Arc<str>,
+    gpu_full: Arc<str>,
+    active_face: u8,
+    accent_rgb: u32,
+    cpu_alert_c: u8,
+    gpu_alert_c: u8,
+    brightness: u8,
+    opacity: u8,
+    taskbar_visible: bool,
+    taskbar_hide_fs: bool,
+    taskbar_style: u8,
+    widget_visible: bool,
+    widget_topmost: bool,
+    widget_click_through: bool,
+    demo_mode: bool,
+}
+
+impl StudioDisplayKey {
+    fn from_state(st: &SharedState) -> Self {
+        let m = st.metrics;
+        let opt_i = |mask: u16, v: f32| -> Option<i32> {
+            (m.valid & mask == mask && v.is_finite()).then(|| v.round() as i32)
+        };
+        let fps_or_pwr = if m.fps > 0.5 {
+            (true, opt_i(crate::metrics::FPS, m.fps))
+        } else {
+            (
+                false,
+                opt_i(
+                    crate::metrics::CPU_POWER_W | crate::metrics::GPU_POWER_W,
+                    m.cpu_power_w + m.gpu_power_w,
+                ),
+            )
+        };
+        Self {
+            port: st.connected_port.clone(),
+            cpu_temp_i: opt_i(crate::metrics::CPU_TEMP, m.cpu_temp),
+            gpu_temp_i: opt_i(crate::metrics::GPU_TEMP, m.gpu_temp),
+            fps_or_pwr,
+            cpu_short: st.cpu_short.clone(),
+            gpu_short: st.gpu_short.clone(),
+            cpu_full: st.cpu_full.clone(),
+            gpu_full: st.gpu_full.clone(),
+            active_face: st.widget_active_face,
+            accent_rgb: st.accent_rgb,
+            cpu_alert_c: st.cpu_alert_c,
+            gpu_alert_c: st.gpu_alert_c,
+            brightness: st.widget_brightness,
+            opacity: st.widget_opacity,
+            taskbar_visible: st.taskbar_visible,
+            taskbar_hide_fs: st.taskbar_hide_fullscreen,
+            taskbar_style: st.taskbar_style,
+            widget_visible: st.widget_visible,
+            widget_topmost: st.widget_topmost,
+            widget_click_through: st.widget_click_through,
+            demo_mode: st.demo_mode,
+        }
+    }
+}
+
 struct StudioRuntime {
     hwnd: HWND,
     hwnd_slot: Arc<AtomicIsize>,
@@ -1696,6 +1764,7 @@ struct StudioRuntime {
     pending_status: Arc<Mutex<Option<String>>>,
     status_msg: String,
     last_sample: u64,
+    last_display_key: Option<StudioDisplayKey>,
 }
 
 #[derive(Default)]
@@ -2326,6 +2395,8 @@ unsafe extern "system" fn studio_wnd_proc(
                         let w = (rc.right - rc.left).max(1) as u32;
                         let h = (rc.bottom - rc.top).max(1) as u32;
                         let st = rt.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        rt.last_sample = st.sample_count;
+                        rt.last_display_key = Some(StudioDisplayKey::from_state(&st));
                         let view = StudioView {
                             tab: rt.tab,
                             hover: rt.hover,
@@ -2363,10 +2434,24 @@ unsafe extern "system" fn studio_wnd_proc(
                         .ok()
                         .and_then(|mut g| {
                             let rt = g.as_mut()?;
-                            let seq = rt.state.lock().unwrap_or_else(|e| e.into_inner()).sample_count;
-                            let changed = seq != rt.last_sample;
-                            rt.last_sample = seq;
-                            Some(changed)
+                            let (seq, key) = {
+                                let st = rt.state.lock().unwrap_or_else(|e| e.into_inner());
+                                (st.sample_count, StudioDisplayKey::from_state(&st))
+                            };
+                            let key_changed = rt.last_display_key.as_ref() != Some(&key);
+                            let sample_changed = seq != rt.last_sample;
+                            if rt.tab == 1 {
+                                rt.last_sample = seq;
+                                rt.last_display_key = Some(key);
+                                Some(sample_changed || key_changed)
+                            } else if key_changed {
+                                rt.last_sample = seq;
+                                rt.last_display_key = Some(key);
+                                Some(true)
+                            } else {
+                                rt.last_sample = seq;
+                                Some(false)
+                            }
                         })
                         .unwrap_or(false)
                 });
@@ -2708,6 +2793,7 @@ fn run_studio_thread(
         pending_status: Arc::new(Mutex::new(None)),
         status_msg: "READY · 所有更改均实时生效并持久化保存".to_string(),
         last_sample: 0,
+        last_display_key: None,
     };
     rt.request_async_inventory();
 

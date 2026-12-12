@@ -30,13 +30,13 @@ $lockingDev = Get-Process -Name 'case-subscreen-agent' -ErrorAction SilentlyCont
 }
 if ($lockingDev) {
     Write-Host '[0/3] 检测到开发目录实例正在运行，先优雅关闭以解除文件占用...' -ForegroundColor Yellow
-    if (-not ('CaseSubscreenDeployWin32' -as [type])) {
-        Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class CaseSubscreenDeployWin32 { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, string t); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); }'
+    if (-not ('CaseSubscreenDeployWin32V2' -as [type])) {
+        Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class CaseSubscreenDeployWin32V2 { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowExW(IntPtr p, IntPtr a, string c, IntPtr t); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); }'
     }
     $h = [IntPtr]::Zero
     do {
-        $h = [CaseSubscreenDeployWin32]::FindWindowExW([IntPtr]::Zero, $h, 'CaseSubscreenTrayWnd', $null)
-        if ($h -ne [IntPtr]::Zero) { [void][CaseSubscreenDeployWin32]::PostMessageW($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+        $h = [CaseSubscreenDeployWin32V2]::FindWindowExW([IntPtr]::Zero, $h, 'CaseSubscreenTrayWnd', [IntPtr]::Zero)
+        if ($h -ne [IntPtr]::Zero) { [void][CaseSubscreenDeployWin32V2]::PostMessageW($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
     } while ($h -ne [IntPtr]::Zero)
     $deadline = (Get-Date).AddSeconds(6)
     while ((Get-Date) -lt $deadline -and (Get-Process -Id $lockingDev.Id -ErrorAction SilentlyContinue)) {
@@ -82,27 +82,49 @@ if ($oldHash -and $oldHash -eq $newHash) {
     Write-Host "      版本变更：$($oldHash.Substring(0, 8)) -> $($newHash.Substring(0, 8))" -ForegroundColor Green
 }
 
+$readyPidFile = $null
 $params = @{
     Mode         = $mode
     ExePath      = $releaseExe
     ExpectedHash = $newHash
 }
-if (-not $NoRestart) { $params['Restart'] = $true }
+if (-not $NoRestart) {
+    $readyPidFile = Join-Path ([IO.Path]::GetTempPath()) ("casesubscreen-deploy-" + [guid]::NewGuid().ToString('N') + '.pid')
+    $params['Restart'] = $true
+    $params['ReadyPidFile'] = $readyPidFile
+}
 if ($OpenStudio) { $params['OpenStudio'] = $true }
 
-& $installScript @params
+try {
+    & $installScript @params
 
-$deployedHash = (Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash
-if ($deployedHash -ne $newHash) {
-    throw "部署后校验失败：期望 $newHash，实际 $deployedHash"
-}
+    $deployedHash = (Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash
+    if ($deployedHash -ne $newHash) {
+        throw "部署后校验失败：期望 $newHash，实际 $deployedHash"
+    }
 
-Write-Host "`n✅ 部署完成：$installedExe" -ForegroundColor Green
-Write-Host "   SHA-256 : $deployedHash"
-if (-not $NoRestart) {
-    Start-Sleep -Milliseconds 400
-    $running = Get-Process -Name 'case-subscreen-agent' -ErrorAction SilentlyContinue
-    if ($running) {
-        Write-Host "   运行中  : PID $(($running.Id) -join ', ')" -ForegroundColor Cyan
+    $verifiedPid = $null
+    if (-not $NoRestart) {
+        if (-not $readyPidFile -or -not (Test-Path -LiteralPath $readyPidFile)) {
+            throw '提权安装脚本未返回已就绪的新实例 PID。'
+        }
+        $pidText = (Get-Content -LiteralPath $readyPidFile -Raw).Trim()
+        if (-not ($pidText -match '^\d+$')) {
+            throw "无效的就绪 PID 返回值：$pidText"
+        }
+        $verifiedPid = [int]$pidText
+        if (-not (Get-Process -Id $verifiedPid -ErrorAction SilentlyContinue)) {
+            throw "新实例（PID $verifiedPid）在部署确认阶段已退出。"
+        }
+    }
+
+    Write-Host "`n✅ 部署完成：$installedExe" -ForegroundColor Green
+    Write-Host "   SHA-256 : $deployedHash"
+    if ($verifiedPid) {
+        Write-Host "   已接管  : PID $verifiedPid (托盘窗口已验证就绪)" -ForegroundColor Cyan
+    }
+} finally {
+    if ($readyPidFile -and (Test-Path -LiteralPath $readyPidFile)) {
+        Remove-Item -LiteralPath $readyPidFile -Force -ErrorAction SilentlyContinue
     }
 }

@@ -310,11 +310,15 @@ fn install_panic_logger() {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let line = format!("[unix={}] PANIC at {}: {}\n", ts, loc, msg);
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+            let _ = std::fs::write(&path, line.as_bytes());
+        } else {
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+        }
     }));
 }
 
@@ -394,6 +398,7 @@ fn main() {
     let worker_widget = widget.clone();
     let worker_studio = studio.clone();
     let worker_taskbar = taskbar.clone();
+    let worker_tx = tx.clone();
     let explicit_port = cfg.port.clone();
     let sample_interval = Duration::from_secs_f64(1.0 / cfg.hz);
     let worker = thread::spawn(move || {
@@ -401,14 +406,16 @@ fn main() {
         let mut demo = cfg.demo;
         let start = Instant::now();
         let mut next = start;
-        let mut engine = None;
+        let mut engine: Option<collector::AsyncClient> = None;
         while !worker_stop.load(Ordering::Acquire) {
             if Instant::now() >= next {
                 let sampled_at = Instant::now();
                 let m = if demo {
                     Metrics::demo(start.elapsed().as_secs_f32())
                 } else {
-                    let e = engine.get_or_insert_with(|| collector::Client::new(false,sample_interval));
+                    let e = engine.get_or_insert_with(|| {
+                        collector::AsyncClient::new(sample_interval, Some(worker_tx.clone()))
+                    });
                     e.sample()
                 };
                 let frame: Arc<str> = Arc::from(m.encode_frame());
@@ -455,6 +462,11 @@ fn main() {
                 },
                 Ok(ControlCmd::RefreshInventory) => worker_studio.refresh_inventory(),
                 Ok(ControlCmd::DisplayChanged) => { if let Some(e)=engine.as_mut(){e.display_changed();} },
+                Ok(ControlCmd::DeviceReady) => {
+                    if !demo {
+                        next = Instant::now();
+                    }
+                }
                 Ok(ControlCmd::LeaseUsb(req)) => link.lease(req),
                 Ok(ControlCmd::OpenStudio) => worker_studio.open_or_focus(),
                 Ok(ControlCmd::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => {

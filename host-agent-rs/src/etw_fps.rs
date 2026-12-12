@@ -398,19 +398,73 @@ pub struct EtwFpsMonitor {
     lost: u32,
 }
 
+fn session_identity(diagnostic: bool) -> Option<(String, GUID)> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut login = 0;
+    if unsafe { ProcessIdToSessionId(pid, &mut login) } == 0 {
+        return None;
+    }
+    let name = format!(
+        "CaseSubscreenEtwV2-{login}-{}",
+        if diagnostic { "diagnostic" } else { "resident" }
+    );
+    let mut guid = GUID {
+        data1: 0xa7be340d,
+        data2: 0x9c84,
+        data3: 0x461a,
+        data4: [0xb7, 0x90, 0, 0, 0, 0, 0, 0],
+    };
+    guid.data4[2] = diagnostic as u8;
+    guid.data4[4..].copy_from_slice(&login.to_le_bytes());
+    Some((name, guid))
+}
+
+/// Stops a leftover CaseSubscreen ETW session if no live worker holds its owner mutex
+/// and the kernel session GUID matches ours (e.g. after a hung worker was terminated).
+pub fn cleanup_unowned_session(diagnostic: bool) {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let Some((name, guid)) = session_identity(diagnostic) else {
+        return;
+    };
+    let lock = to_wide_null(&format!("Local\\{name}-owner"));
+    let owner = unsafe { CreateMutexW(ptr::null(), 0, lock.as_ptr()) };
+    if owner.is_null() {
+        return;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(owner) };
+        return;
+    }
+    let name_w = to_wide_null(&name);
+    let mut query = SessionPropsBuf::new(&name_w);
+    unsafe {
+        if ControlTraceW(
+            CONTROLTRACE_HANDLE { Value: 0 },
+            name_w.as_ptr(),
+            query.as_mut_ptr(),
+            EVENT_TRACE_CONTROL_QUERY,
+        ) == ERROR_SUCCESS
+            && guid_eq(&(*query.as_mut_ptr()).Wnode.Guid, &guid)
+        {
+            stop_named_session(&name_w);
+        }
+        CloseHandle(owner);
+    }
+}
+
 impl EtwFpsMonitor {
     pub fn new(diagnostic: bool) -> Self {
         use windows_sys::Win32::Foundation::GetLastError;
-        use windows_sys::Win32::System::{RemoteDesktop::ProcessIdToSessionId, Threading::CreateMutexW};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
         let mut monitor = Self {
             available: false, source: "ETW unavailable".into(), owner: 0, diagnostic,
             retry_at: std::time::Instant::now() + std::time::Duration::from_secs(30),
             session_handle: 0, trace_handle: 0, worker: None, last_health: std::time::Instant::now(), lost:0,
         };
         let pid = unsafe { GetCurrentProcessId() };
-        let mut login = 0;
-        if unsafe { ProcessIdToSessionId(pid, &mut login) } == 0 { return monitor }
-        let name = format!("CaseSubscreenEtwV2-{login}-{}", if diagnostic { "diagnostic" } else { "resident" });
+        let Some((name, guid)) = session_identity(diagnostic) else { return monitor };
         let lock = to_wide_null(&format!("Local\\{name}-owner"));
         let owner = unsafe { CreateMutexW(ptr::null(), 0, lock.as_ptr()) };
         if owner.is_null() { return monitor }
@@ -429,9 +483,6 @@ impl EtwFpsMonitor {
         *global_tracker().lock().unwrap_or_else(|e| e.into_inner()) = EtwTracker::new();
         let name_w = to_wide_null(&name);
         let mut props = SessionPropsBuf::new(&name_w);
-        let mut guid = GUID { data1: 0xa7be340d, data2: 0x9c84, data3: 0x461a, data4: [0xb7,0x90,0,0,0,0,0,0] };
-        guid.data4[2] = diagnostic as u8;
-        guid.data4[4..].copy_from_slice(&login.to_le_bytes());
         let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
         unsafe { (*props.as_mut_ptr()).Wnode.Guid = guid; }
         let mut status = unsafe { StartTraceW(&mut handle, name_w.as_ptr(), props.as_mut_ptr()) };

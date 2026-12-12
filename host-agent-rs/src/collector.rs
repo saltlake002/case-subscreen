@@ -63,6 +63,7 @@ struct Worker {
     input: ChildStdin,
     replies: mpsc::Receiver<String>,
     pending: Option<Instant>,
+    diagnostic: bool,
 }
 impl Worker {
     fn start(diagnostic: bool) -> std::io::Result<Self> {
@@ -94,6 +95,7 @@ impl Worker {
             input,
             replies,
             pending: None,
+            diagnostic,
         })
     }
 }
@@ -101,15 +103,27 @@ impl Drop for Worker {
     fn drop(&mut self) {
         let _ = writeln!(self.input, "quit");
         let until = Instant::now() + Duration::from_millis(150);
+        let mut exited = false;
         while Instant::now() < until {
             if self.child.try_wait().ok().flatten().is_some() {
-                return;
+                exited = true;
+                break;
             }
             thread::sleep(Duration::from_millis(5));
         }
-        let _ = self.child.kill();
-        // Never wait indefinitely for a kernel driver on the agent thread.
-        let _ = self.child.try_wait();
+        if !exited {
+            let _ = self.child.kill();
+            let kill_wait = Instant::now() + Duration::from_millis(60);
+            while Instant::now() < kill_wait {
+                if self.child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // Always clean up any orphaned ETW session left behind if the worker was killed
+        // or exited before running EtwFpsMonitor::stop().
+        crate::etw_fps::cleanup_unowned_session(self.diagnostic);
     }
 }
 // A queued reply proves the worker is responsive even if the parent woke late.
@@ -160,9 +174,6 @@ impl Client {
             names: Default::default(),
         }
     }
-    pub fn display_changed(&mut self) {
-        self.rescan = true;
-    }
     fn read_device(&mut self) -> Result<Metrics, ()> {
         let now = Instant::now();
         if self.worker.is_none() {
@@ -188,27 +199,14 @@ impl Client {
         };
         self.device_sample_at = sent;
         worker.pending = None;
-        let mut parts = line.split('\t');
-        let mut values = [f32::NAN; 14];
-        let mut numbers = parts.next().ok_or(())?.split_ascii_whitespace();
-        for v in &mut values {
-            *v =
-                f32::from_bits(u32::from_str_radix(numbers.next().ok_or(())?, 16).map_err(|_| ())?);
-        }
-        if let Some(cpu) = parts.next() {
-            let names = [
-                cpu,
-                parts.next().ok_or(())?,
-                parts.next().ok_or(())?,
-                parts.next().ok_or(())?,
-                parts.next().ok_or(())?,
-            ];
+        let (metrics, names_opt) = parse_worker_line(&line)?;
+        if let Some(names) = names_opt {
             if self.names[2] != names[2] {
                 self.sensors.invalidate_gpu();
             }
-            self.names = names.map(str::to_owned);
+            self.names = names;
         }
-        Ok(Metrics::from_fields(values))
+        Ok(metrics)
     }
     pub fn sample(&mut self) -> Metrics {
         let mut sample = self.read_device().unwrap_or_else(|_| {
@@ -223,6 +221,195 @@ impl Client {
         (sample.ram_used_gb, sample.ram_total_gb) = self.sys.read_ram_gb();
         self.sensors.update_at(sample, Instant::now(),self.device_sample_at)
     }
+}
+
+struct DeviceSnapshot {
+    sensors: metrics::SensorCache,
+    names: [String; 5],
+    rescan: bool,
+    stop: bool,
+}
+
+impl DeviceSnapshot {
+    fn new() -> Self {
+        Self {
+            sensors: metrics::SensorCache::new(),
+            names: Default::default(),
+            rescan: false,
+            stop: false,
+        }
+    }
+
+    fn apply_worker_reply(&mut self, m: Metrics, names_opt: Option<[String; 5]>, at: Instant) {
+        if let Some(names) = names_opt {
+            if self.names[2] != names[2] {
+                self.sensors.invalidate_gpu();
+            }
+            self.names = names;
+        }
+        let _ = self.sensors.update_at(m, at, at);
+    }
+
+    fn sample_with_host(&mut self, cpu_usage: f32, ram_used_gb: f32, ram_total_gb: f32, now: Instant) -> Metrics {
+        let mut host = Metrics::missing();
+        host.cpu_usage = cpu_usage;
+        host.ram_used_gb = ram_used_gb;
+        host.ram_total_gb = ram_total_gb;
+        self.sensors.update_at(host, now, now)
+    }
+}
+
+/// Non-blocking resident collector facade: runs the isolated `--collector-worker` process on a
+/// dedicated supervisor thread so slow/wedged vendor drivers NEVER stall main scheduling or
+/// control commands (`SetPage`, `SetBrightness`, `LeaseUsb`, `Quit`).
+pub struct AsyncClient {
+    shared: Arc<(Mutex<DeviceSnapshot>, std::sync::Condvar)>,
+    supervisor: Option<thread::JoinHandle<()>>,
+    sys: SysInfoReader,
+    names: [String; 5],
+}
+
+fn parse_worker_line(line: &str) -> Result<(Metrics, Option<[String; 5]>), ()> {
+    let mut parts = line.split('\t');
+    let mut values = [f32::NAN; 14];
+    let mut numbers = parts.next().ok_or(())?.split_ascii_whitespace();
+    for v in &mut values {
+        *v = f32::from_bits(u32::from_str_radix(numbers.next().ok_or(())?, 16).map_err(|_| ())?);
+    }
+    let names = if let Some(cpu) = parts.next() {
+        Some(
+            [
+                cpu,
+                parts.next().ok_or(())?,
+                parts.next().ok_or(())?,
+                parts.next().ok_or(())?,
+                parts.next().ok_or(())?,
+            ]
+            .map(str::to_owned),
+        )
+    } else {
+        None
+    };
+    Ok((Metrics::from_fields(values), names))
+}
+
+impl AsyncClient {
+    pub fn new(interval: Duration, wake_on_first: Option<mpsc::Sender<ControlCmd>>) -> Self {
+        let shared = Arc::new((Mutex::new(DeviceSnapshot::new()), std::sync::Condvar::new()));
+        let bg = Arc::clone(&shared);
+        let supervisor = thread::spawn(move || {
+            let (lock, cv) = &*bg;
+            let mut worker: Option<Worker> = None;
+            let mut retry = Instant::now();
+            let mut next_tick = Instant::now();
+            let mut notified_first = false;
+            loop {
+                let (stop, rescan) = {
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let r = std::mem::take(&mut st.rescan);
+                    (st.stop, r)
+                };
+                if stop {
+                    break;
+                }
+
+                let mut failed = false;
+                if worker.is_none() {
+                    if Instant::now() >= retry {
+                        match Worker::start(false) {
+                            Ok(w) => worker = Some(w),
+                            Err(_) => failed = true,
+                        }
+                    }
+                }
+                if let Some(w) = worker.as_mut() {
+                    if w.pending.is_none() {
+                        let req = if rescan { "rescan" } else { "sample" };
+                        if writeln!(w.input, "{req}").is_err() {
+                            failed = true;
+                        } else {
+                            w.pending = Some(Instant::now());
+                        }
+                    }
+                    if !failed {
+                        let sent = w.pending.unwrap();
+                        loop {
+                            if lock.lock().unwrap_or_else(|e| e.into_inner()).stop {
+                                break;
+                            }
+                            match receive_reply(&w.replies, sent, Duration::from_millis(60)) {
+                                Ok(Some(line)) => {
+                                    w.pending = None;
+                                    match parse_worker_line(&line) {
+                                        Ok((m, names_opt)) => {
+                                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                            st.apply_worker_reply(m, names_opt, Instant::now());
+                                            drop(st);
+                                            if !notified_first {
+                                                notified_first = true;
+                                                if let Some(tx) = &wake_on_first {
+                                                    let _ = tx.send(ControlCmd::DeviceReady);
+                                                }
+                                            }
+                                        }
+                                        Err(()) => failed = true,
+                                    }
+                                    break;
+                                }
+                                Ok(None) => continue,
+                                Err(()) => {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if failed {
+                    worker = None;
+                    retry = Instant::now() + BACKOFF;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.sensors = metrics::SensorCache::new();
+                    st.names = ["采集进程无响应", "", "采集进程无响应", "", "采集进程无响应"]
+                        .map(str::to_owned);
+                }
+
+                next_tick = (next_tick + interval).max(Instant::now() + Duration::from_millis(20));
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !st.stop && !st.rescan {
+                    let wait = next_tick.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        break;
+                    }
+                    st = cv.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner()).0;
+                }
+            }
+            drop(worker);
+        });
+        Self {
+            shared,
+            supervisor: Some(supervisor),
+            sys: SysInfoReader::new(),
+            names: Default::default(),
+        }
+    }
+
+    pub fn display_changed(&mut self) {
+        let (lock, cv) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).rescan = true;
+        cv.notify_one();
+    }
+
+    pub fn sample(&mut self) -> Metrics {
+        let cpu_usage = self.sys.read_cpu_usage();
+        let (ram_used_gb, ram_total_gb) = self.sys.read_ram_gb();
+        let now = Instant::now();
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let out = st.sample_with_host(cpu_usage, ram_used_gb, ram_total_gb, now);
+        self.names = st.names.clone();
+        out
+    }
+
     pub fn publish_sources(&self, st: &mut SharedState) {
         if st.cpu_source.as_ref() != self.names[0] {
             st.cpu_source = Arc::from(self.names[0].as_str());
@@ -239,5 +426,49 @@ impl Client {
         if st.fps_source.as_ref() != self.names[4] {
             st.fps_source = Arc::from(self.names[4].as_str());
         }
+    }
+}
+
+impl Drop for AsyncClient {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+        cv.notify_one();
+        if let Some(h) = self.supervisor.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn fast_fps_reply_preserves_hardware_sample() {
+        let t0 = Instant::now();
+        let mut snap = DeviceSnapshot::new();
+
+        // First reply at t0 includes hardware sensors (GPU 43°C) + FPS
+        let mut hw = Metrics::missing();
+        hw.gpu_temp = 43.0;
+        hw.gpu_power_w = 22.0;
+        hw.fps = 120.0;
+        snap.apply_worker_reply(hw, None, t0);
+
+        // Subsequent 10 Hz replies before the 950 ms hardware gate carry only FPS (hardware = NaN)
+        let mut fps_only = Metrics::missing();
+        fps_only.fps = 144.0;
+        snap.apply_worker_reply(fps_only, None, t0 + Duration::from_millis(100));
+        snap.apply_worker_reply(fps_only, None, t0 + Duration::from_millis(200));
+
+        // Main thread samples 230 ms later: GPU reading must still be valid (43°C) and FPS updated (144)
+        let merged = snap.sample_with_host(15.0, 12.5, 32.0, t0 + Duration::from_millis(230));
+        assert_ne!(merged.valid & metrics::GPU_TEMP, 0);
+        assert_eq!(merged.gpu_temp, 43.0);
+        assert_ne!(merged.valid & metrics::FPS, 0);
+        assert_eq!(merged.fps, 144.0);
+        assert_ne!(merged.valid & metrics::CPU_USAGE, 0);
+        assert_eq!(merged.cpu_usage, 15.0);
     }
 }
