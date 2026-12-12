@@ -202,6 +202,7 @@ const BTN_TASKBAR_STYLE: RectF = RectF::new(241.0, 584.0, 334.0, 43.0);
 const TOGGLE_STRIP: RectF = RectF::new(595.0, 496.0, 334.0, 44.0);
 const TOGGLE_TOPMOST: RectF = RectF::new(595.0, 540.0, 334.0, 44.0);
 const TOGGLE_CLICKTHROUGH: RectF = RectF::new(595.0, 584.0, 334.0, 43.0);
+const TOGGLE_LIGHT_THEME: RectF = RectF::new(584.0, 646.0, 172.0, 28.0);
 const TOGGLE_DEMO: RectF = RectF::new(766.0, 646.0, 164.0, 28.0);
 
 // Tab 1 (DEVICE & LINK) geometry
@@ -1126,11 +1127,28 @@ impl StudioRenderer {
             b,
             &self.fonts.mono_sm,
             &format!("{}  ·  {}", cpu_full, gpu_full),
-            RectF::new(240.0, 648.0, 514.0, 22.0),
+            RectF::new(240.0, 648.0, 336.0, 22.0),
             COL_MUTED,
             Align::Left,
             true,
         );
+        {
+            let r = TOGGLE_LIGHT_THEME;
+            let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+            self.fill_rect(rt, b, r, if hov { COL_HOVER } else { COL_SURFACE });
+            self.stroke_rect(rt, b, r, if hov { COL_SILVER } else { COL_RULE }, 1.0);
+            self.text(
+                rt,
+                b,
+                &self.fonts.mono_sm,
+                if st.light_theme { "副屏白色主题" } else { "副屏纯黑主题" },
+                RectF::new(r.x + 12.0, r.y, r.w - 58.0, r.h),
+                if st.light_theme || hov { COL_WHITE } else { COL_SILVER },
+                Align::Left,
+                true,
+            );
+            self.draw_rocker(rt, b, r.x + r.w - 44.0, r.y + (r.h - 18.0) * 0.5, st.light_theme, false, accent);
+        }
         {
             let r = TOGGLE_DEMO;
             let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
@@ -1268,12 +1286,13 @@ impl StudioRenderer {
         }
 
         // Right diagnostic status + buttons
-        let link_str = match &st.connected_port {
-            Some(p) => format!("CONNECTED ({})", p),
-            None => "STANDBY · POLLING".to_string(),
+        let link_str = match (&st.connected_port, &st.device_firmware) {
+            (Some(p), Some(fw)) => format!("{}  ·  {}", p, fw),
+            (Some(p), None) => format!("CONNECTED ({})", p),
+            _ => "STANDBY · POLLING".to_string(),
         };
-        self.text(rt, b, &self.fonts.mono_sm, "USB LINK", RectF::new(636.0, 294.0, 90.0, 18.0), COL_MUTED, Align::Left, true);
-        self.text(rt, b, &self.fonts.mono_sm, &link_str, RectF::new(726.0, 294.0, 204.0, 18.0), if st.connected_port.is_some() { COL_GREEN } else { COL_WHITE }, Align::Right, true);
+        self.text(rt, b, &self.fonts.mono_sm, "USB / FW", RectF::new(636.0, 294.0, 82.0, 18.0), COL_MUTED, Align::Left, true);
+        self.text(rt, b, &self.fonts.mono_sm, &link_str, RectF::new(718.0, 294.0, 212.0, 18.0), if st.connected_port.is_some() { COL_GREEN } else { COL_WHITE }, Align::Right, true);
 
         self.text(rt, b, &self.fonts.mono_sm, "PRIVILEGE", RectF::new(636.0, 322.0, 90.0, 18.0), COL_MUTED, Align::Left, true);
         self.text(
@@ -1296,15 +1315,27 @@ impl StudioRenderer {
             true,
             Some(accent),
         );
-        self.draw_button(
-            rt,
-            b,
-            BTN_ELEVATE_ADMIN,
-            if rt_state.is_admin { "ALREADY ADMINISTRATOR / 已是管理员权限" } else { "ELEVATE TO ADMIN / 以管理员身份重启" },
-            hover.map(|(x, y)| BTN_ELEVATE_ADMIN.contains(x, y)).unwrap_or(false),
-            !rt_state.is_admin,
-            if rt_state.is_admin { None } else { Some(COL_AMBER) },
-        );
+        if rt_state.is_admin {
+            self.draw_button(
+                rt,
+                b,
+                BTN_ELEVATE_ADMIN,
+                if st.rot180 { "FLIP 180° (PPA) · 当前: 180° 倒装" } else { "FLIP 180° (PPA) · 当前: 0° 正装" },
+                hover.map(|(x, y)| BTN_ELEVATE_ADMIN.contains(x, y)).unwrap_or(false),
+                true,
+                if st.rot180 { Some(accent) } else { None },
+            );
+        } else {
+            self.draw_button(
+                rt,
+                b,
+                BTN_ELEVATE_ADMIN,
+                "ELEVATE TO ADMIN / 以管理员身份重启",
+                hover.map(|(x, y)| BTN_ELEVATE_ADMIN.contains(x, y)).unwrap_or(false),
+                true,
+                Some(COL_AMBER),
+            );
+        }
 
         // 03 LIVE PROTOCOL FRAME
         self.draw_section_header(rt, b, 474.0, "03 · LIVE TELEMETRY FRAME / 实时下行协议帧 ($M)", "115200 8N1 · XOR CHECKSUM");
@@ -2144,6 +2175,13 @@ impl StudioRuntime {
                     act.invalidate = true;
                     return act;
                 }
+                if TOGGLE_LIGHT_THEME.contains(lx, ly) {
+                    let next = !st.light_theme;
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).light_theme = next;
+                    let _ = self.tx.send(ControlCmd::SetLightTheme(next));
+                    act.invalidate = true;
+                    return act;
+                }
                 if TOGGLE_DEMO.contains(lx, ly) {
                     let next = !st.demo_mode;
                     self.state.lock().unwrap_or_else(|e| e.into_inner()).demo_mode = next;
@@ -2160,9 +2198,20 @@ impl StudioRuntime {
                     act.invalidate = true;
                     return act;
                 }
-                if BTN_ELEVATE_ADMIN.contains(lx, ly) && !self.is_admin {
-                    relaunch_elevated_async(self.tx.clone(), true);
-                    self.status_msg = "已弹出 UAC 提权确认（同意后自动以管理员重启并恢复控制中心）".to_string();
+                if BTN_ELEVATE_ADMIN.contains(lx, ly) {
+                    if !self.is_admin {
+                        relaunch_elevated_async(self.tx.clone(), true);
+                        self.status_msg = "已弹出 UAC 提权确认（同意后自动以管理员重启并恢复控制中心）".to_string();
+                    } else {
+                        let next = !st.rot180;
+                        self.state.lock().unwrap_or_else(|e| e.into_inner()).rot180 = next;
+                        let _ = self.tx.send(ControlCmd::SetRot180(next));
+                        self.status_msg = if next {
+                            "已切换副屏为 180° 倒装（PPA 硬件零开销）".to_string()
+                        } else {
+                            "已恢复副屏为 0° 正装方向".to_string()
+                        };
+                    }
                     act.invalidate = true;
                     return act;
                 }
@@ -2187,7 +2236,7 @@ impl StudioRuntime {
                         let script = self.project_root.join("tools").join("backup_factory_flash.ps1");
                         if script.exists() {
                             let cmd = format!(
-                                "& '{}' -Port '{}'",
+                                "& '{}' -Port '{}'; Write-Host ''; Read-Host '备份完成，按回车键关闭窗口' | Out-Null",
                                 script.display().to_string().replace('\'', "''"),
                                 port
                             );
@@ -2214,12 +2263,15 @@ impl StudioRuntime {
                     {
                         let script = self.project_root.join("tools").join("restore_factory_flash.ps1");
                         if script.exists() {
-                            let cmd=format!(
+                            let backups_dir = self.project_root.join("backups").display().to_string().replace('\'', "''");
+                            let cmd = format!(
                                 "Add-Type -AssemblyName System.Windows.Forms; $picker=New-Object Windows.Forms.OpenFileDialog; \
-                                 $picker.Filter='Flash backup (*.bin)|*.bin'; $picker.InitialDirectory='{}'; \
-                                 if($picker.ShowDialog() -eq 'OK') {{ & '{}' -Port '{}' -BackupFile $picker.FileName }}",
-                                self.project_root.join("backups").display().to_string().replace('\'',"''"),
-                                script.display().to_string().replace('\'',"''"),port);
+                                 $picker.Filter='Flash backup (*.bin)|*.bin'; \
+                                 if (Test-Path -LiteralPath '{backups_dir}') {{ $picker.InitialDirectory='{backups_dir}' }}; \
+                                 if ($picker.ShowDialog() -eq 'OK') {{ & '{}' -Port '{}' -BackupFile $picker.FileName; Write-Host ''; Read-Host '恢复流程结束，按回车键关闭窗口' | Out-Null }}",
+                                script.display().to_string().replace('\'', "''"),
+                                port
+                            );
                             match self.launch_maintenance(&cmd, &self.project_root) {
                                 Ok(()) => {
                                     self.status_msg = format!(
@@ -2240,14 +2292,30 @@ impl StudioRuntime {
                 }
                 if BTN_FLASH_MONOLITH.contains(lx, ly) {
                     if let Some(port) = self.selected_port.clone() {
+                        let flash_script = self.project_root.join("tools").join("flash_monolith.ps1");
                         let build_dir = self.project_root.join("firmware").join("build");
                         let flash_args = build_dir.join("flash_args");
-                        if flash_args.exists() {
+                        if flash_script.exists() && flash_args.exists() {
+                            let cmd = format!(
+                                "& '{}' -Port '{}'; Write-Host ''; Read-Host '按回车键关闭窗口' | Out-Null",
+                                flash_script.display().to_string().replace('\'', "''"),
+                                port
+                            );
+                            match self.launch_maintenance(&cmd, &self.project_root) {
+                                Ok(()) => {
+                                    self.status_msg = format!(
+                                        "正在交接串口并启动 Monolith 刷机/OTA ({}) — 请在终端查看进度",
+                                        port
+                                    );
+                                }
+                                Err(e) => self.status_msg = e,
+                            }
+                        } else if flash_args.exists() {
                             let py_exe = resolve_esptool_python();
                             let cmd = format!(
                                 "Write-Host '=== CaseSubscreen Monolith Firmware Flash ({}) ===' -ForegroundColor Cyan; \
                                  . '{}'; Invoke-WithPortLease '{}' {{ & '{}' -m esptool --chip esp32p4 -p '{}' -b 460800 --before default-reset --after hard-reset write-flash '@flash_args'; \
-                                 if ($LASTEXITCODE -ne 0) {{ throw '刷写失败' }} }}; Write-Host '`n烧录流程结束。如成功，拔插或等待自动重启即可生效。' -ForegroundColor Green",
+                                 if ($LASTEXITCODE -ne 0) {{ throw '刷写失败' }} }}; Write-Host '`n烧录流程结束。如成功，拔插或切换至右侧 USB 口即可生效。' -ForegroundColor Green; Write-Host ''; Read-Host '按回车键关闭窗口' | Out-Null",
                                 port,
                                 self.project_root.join("tools/with_port_lease.ps1").display().to_string().replace('\'',"''"), port,
                                 py_exe.replace('\'', "''"),

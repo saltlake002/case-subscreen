@@ -35,11 +35,12 @@
 - **按需生命周期**：Monolith Studio 关闭即销毁渲染目标并退出线程；系统托盘支持 `TaskbarCreated`（Explorer 重启自恢复）；`widget.ini` 支持进程内互斥锁与临时文件原子落盘。
 - **单文件自带高清多分辨率图标**：纯 Rust `build.rs` 直接生成 Windows x64 COFF `.rsrc` 图标段嵌入 `.exe`，零外部 `windres.exe` / `rc.exe` 依赖。
 
-### 4. ESP32-P4 实体副屏固件（LVGL 9）
-- 原生竖屏 **`440×1920` RGB888 @ 60Hz**（MIPI-DSI 2-Lane，APLL `71.57 MHz`，PPA 硬件脏区加速 + 双缓冲防撕裂）。
-- 共享 `I2C1` Sitronix `0x55` 触摸驱动（安全保护同总线 AXP2101 电源芯片与共用复位脚）。
-- 25 kHz PWM 无级调光与 NVS 表盘/亮度掉电记忆。
-- USB 2.0 CDC 仅需 `~75 B/s`（1 Hz）极简行协议，ESP32-P4 本地 30 Hz 指数阻尼插值渲染，断连自动切离线优雅演示。
+### 4. ESP32-P4 实体副屏固件 v3.0（LVGL 9 · 60Hz 无顶栏）
+- 原生竖屏 **`440×1920` RGB888 @ 60Hz**（MIPI-DSI 2-Lane，APLL `71.57 MHz`，PPA 硬件脏区加速 + 双缓冲防撕裂 + **PPA 零开销 180° 硬件倒装翻转**）。
+- **双底色主题**：默认 **Pure Black `#000000`**（最大限度抑制 IPS LCD 泛灰）与 **Gallery White `#FFFFFF`** 美术馆纸白主题，副屏触控与 PC Studio 实时双向同步。
+- **CIE 1931 感知调光 + LEDC 25kHz 硬件淡入淡出**：开机 550ms 优雅淡入，锁屏/休眠/关机断流 45 秒自动零漏光息屏（`DISPOFF` + 背光 0），解锁/来包/轻触屏幕任意处 320ms 平滑唤醒。
+- **双 OTA 分区（`ota_0` + `ota_1`）+ 右侧 `USB` 口免拔线 2 秒高速 OTA**：4KB 流控分块 + 硬件 PSA SHA-256 逐字节校验 + 屏幕实时进度条 + 启动自检失败自动回滚，装进机箱后永不再拔线换口。
+- 共享 `I2C1` Sitronix `0x55` 5 点触控（同步 180° 镜像、防误触锁长按 2 秒解锁），本地 **60Hz VSync 锁相**插值与每 10 分钟 `±1px` 无感防残影。
 
 ---
 
@@ -64,12 +65,12 @@ flowchart LR
     end
 
     subgraph MCU["ESP32-P4X + FL51277 440x1920 60Hz"]
-        CDC["TinyUSB CDC ACM\n$M / $P / $B / $PING"]
-        UI["LVGL 9 Monolith UI\n30 Hz Damping · 5 Pages · NVS"]
-        CDC --> UI
+        CDC["TinyUSB HS CDC ACM\n$M / $P / $B / $C / $N / $S / $OTA / $STATE"]
+        UI["LVGL 9 Monolith v3.0\n60 Hz · Pure Black / White · PPA 180° · Dual OTA"]
+        CDC <--> UI
     end
 
-    W -- "USB 2.0 CDC 115200 8N1 (~75 B/s)" --> CDC
+    W <-- "USB 2.0 HS CDC (~75 B/s + 2s USB OTA)" --> CDC
 ```
 
 ---
@@ -138,10 +139,11 @@ cargo build --release
 > **重要**：首次刷机前，建议先通过 Studio 的 `03 FIRMWARE LAB` 或 [tools/backup_factory_flash.ps1](tools/backup_factory_flash.ps1) 对原厂 Flash 做整片备份。
 
 ```powershell
-# 激活 ESP-IDF 6.1 环境后
-cd firmware
-idf.py build
-idf.py -p COMx flash monitor
+# 首次刷入双 OTA 分区表（插左侧 UART 口执行一次）：
+.\tools\flash_monolith.ps1 -Port COM3
+
+# 之后插在右侧 USB 口即可免拔线 2 秒高速 OTA（或在 Studio 03 页一键点击刷机）：
+.\tools\flash_monolith.ps1 -Port COM4
 ```
 
 更完整的硬件核对、原厂备份与恢复步骤请参阅 [docs/ARRIVAL_CHECKLIST.md](docs/ARRIVAL_CHECKLIST.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
@@ -154,10 +156,15 @@ idf.py -p COMx flash monitor
 
 | 帧类型 | 示例 | 说明 |
 | :--- | :--- | :--- |
-| 实时监控帧 (`$M`) | `$M,18.2,47.5,4850,38.4,12.0,39.0,2120,28.0,2.40,16.0,14.20,32.0,144,118*XX\n` | CPU占用/温度/频率/功耗、GPU占用/温度/频率/功耗、VRAM、RAM、FPS、1% Low |
-| 切换表盘 (`$P`) | `$P,0*XX\n` | `0=SWISS`, `1=BRAUN`, `2=MATRIX`, `3=AVIONICS`, `4=CONTROL` |
-| 远程调光 (`$B`) | `$B,45*XX\n` | 背光亮度百分比 `15..100`（自动写入 NVS 记忆） |
-| 自动发现握手 | PC 发 `$PING\n` → 副屏回 `$PONG,case-subscreen\n` | 上位机仅自动探测 USB 串口，且 `RTS=0` 防误复位 |
+| 实时监控帧 (`$M`) | `$M,18.2,47.5,4850,38.4,12.0,39.0,2120,28.0,2.40,16.0,14.20,32.0,144,118*XX\n` | CPU/GPU/VRAM/RAM/FPS/1% Low 实时遥测 |
+| 切换表盘 (`$P`) | `$P,2*XX\n` | `0=SWISS`, `1=BRAUN`, `2=MATRIX`, `3=AVIONICS`, `4=CONTROL` |
+| 远程调光 (`$B`) | `$B,45*XX\n` | CIE 1931 硬件渐变背光 `0..100`（NVS 记忆） |
+| 主题与红警 (`$C`) | `$C,E52521,82,82*XX\n` | 6 位信号色 + CPU/GPU 红警阈值（`60..100°C`） |
+| 硬件铭牌 (`$N`) | `$N,9850X3D,RYZEN 7 9850X3D,RX 7800 XT,RADEON RX 7800 XT*XX\n` | 自动识别的硬件型号铭牌 |
+| 电源/方向/明暗 (`$S`) | `$S,SLEEP*XX` / `$S,WAKE*XX` / `$S,ROT,1*XX` / `$S,LIGHT,1*XX` | 锁屏零漏光睡眠、PPA 180° 翻转、纯黑/白色主题 |
+| 双向状态回传 (`$STATE`) | `$STATE,2,75,1,0*XX\n` | 副屏触控修改表盘/亮度/明暗/方向后反向同步回 PC Studio |
+| 免拔线 USB OTA (`$OTA_BEGIN`) | `$OTA_BEGIN,<bytes>,<sha256>*XX\n` | 右侧 USB 口 4KB 流控高速写入另一 OTA 分区并校验重启 |
+| 自动发现握手 | PC 发 `$PING\n` → 副屏回 `$PONG,case-subscreen,440x1920,v3.0,ota_1\n` | 上位机自动探测 USB 串口（`RTS=0` 防误复位）并展示运行 OTA 槽位 |
 
 ---
 

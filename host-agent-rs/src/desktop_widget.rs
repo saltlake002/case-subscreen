@@ -42,6 +42,7 @@ const WM_W_SET_ACCENT: u32 = WM_APP + 18;
 const WM_W_SET_ALERTS: u32 = WM_APP + 20;
 const WM_W_WAKE: u32 = WM_APP + 21;
 const WM_W_LOCKED: u32 = WM_APP + 22;
+const WM_W_SET_LIGHT: u32 = WM_APP + 23;
 const WM_W_QUIT: u32 = WM_APP + 19;
 
 // Right-click menu IDs
@@ -228,6 +229,12 @@ impl WidgetHandle {
             prefs.gpu_alert_c = g;
             });
             sync_prefs_to_shared(&self.state, &prefs, false);
+        }
+    }
+
+    pub fn set_light_theme(&self, light: bool) {
+        if !self.post_if_open(WM_W_SET_LIGHT, if light { 1 } else { 0 }, 0) {
+            WidgetPrefs::save_light_theme(light);
         }
     }
 
@@ -518,6 +525,7 @@ impl WidgetRuntime {
             active_face: self.prefs.active_face,
             brightness: self.prefs.brightness,
             accent_rgb: self.prefs.accent_rgb,
+            light_theme: self.prefs.light_theme,
             cpu_alert_c: self.prefs.cpu_alert_c as f32,
             gpu_alert_c: self.prefs.gpu_alert_c as f32,
             cpu_short: st.cpu_short,
@@ -947,7 +955,8 @@ unsafe extern "system" fn widget_wnd_proc(
             LRESULT(0)
         }
         WM_W_SHOW | WM_W_HIDE | WM_W_TOGGLE | WM_W_SET_PAGE | WM_W_SET_BL | WM_W_TOGGLE_TOP
-        | WM_W_SET_CLICKTHROUGH | WM_W_SET_OPACITY | WM_W_SET_ACCENT | WM_W_SET_ALERTS => {
+        | WM_W_SET_CLICKTHROUGH | WM_W_SET_OPACITY | WM_W_SET_ACCENT | WM_W_SET_ALERTS
+        | WM_W_SET_LIGHT => {
             let act = WIDGET_RT.with(|cell| {
                 cell.try_borrow_mut()
                     .ok()
@@ -1003,6 +1012,15 @@ unsafe extern "system" fn widget_wnd_proc(
                             WM_W_SET_ALERTS => {
                                 rt.prefs.cpu_alert_c = ((wparam.0 >> 8) as u8).clamp(60, 100);
                                 rt.prefs.gpu_alert_c = ((wparam.0 & 0xFF) as u8).clamp(60, 100);
+                                rt.mark_dirty_save();
+                                rt.sync_shared_flags();
+                                WinAction {
+                                    invalidate: true,
+                                    ..Default::default()
+                                }
+                            }
+                            WM_W_SET_LIGHT => {
+                                rt.prefs.light_theme = wparam.0 != 0;
                                 rt.mark_dirty_save();
                                 rt.sync_shared_flags();
                                 WinAction {

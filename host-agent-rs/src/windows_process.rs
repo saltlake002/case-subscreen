@@ -1,10 +1,15 @@
 use std::path::{Path, PathBuf};
 use std::os::windows::ffi::OsStrExt;
 use std::{ffi::OsStr, ptr};
-use windows_sys::Win32::Foundation::{CloseHandle,HANDLE};
-use windows_sys::Win32::Security::{GetTokenInformation,TokenLinkedToken,TOKEN_LINKED_TOKEN,TOKEN_QUERY};
-use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Security::{
+    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenLinkedToken, TokenPrimary,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_LINKED_TOKEN, TOKEN_QUERY,
+};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
 pub fn powershell() -> Result<PathBuf,String> {
     let mut buf = [0u16; 260];
@@ -126,41 +131,228 @@ pub fn sha256_file_hex(path: &Path) -> Option<String> {
     Some(out)
 }
 
+pub fn encode_powershell_utf16_b64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn maintenance_script(body: &str, directory: &Path) -> String {
+    let dir = directory.to_string_lossy().replace('\'', "''");
+    format!(
+        "$ErrorActionPreference='Stop'; \
+         Set-Location -LiteralPath '{dir}'; \
+         try {{ {body} }} catch {{ \
+             Write-Host ''; \
+             Write-Host \"[ERROR] $($_.Exception.Message)\" -ForegroundColor Red; \
+             Read-Host '发生错误，按回车键关闭窗口' | Out-Null; \
+             exit 1 \
+         }}"
+    )
+}
+
+const PRIMARY_TOKEN_ACCESS: u32 = TOKEN_ASSIGN_PRIMARY
+    | TOKEN_DUPLICATE
+    | TOKEN_QUERY
+    | TOKEN_ADJUST_DEFAULT
+    | TOKEN_ADJUST_SESSIONID;
+
+/// Acquires a Medium-IL primary token for launching interactive maintenance scripts from an
+/// elevated agent without `SeTcbPrivilege`.
+///
+/// Prefers the desktop shell (`explorer.exe`) token duplicated to `TokenPrimary` (Microsoft's
+/// recommended pattern), because `TokenLinkedToken` without `SeTcbPrivilege` returns an
+/// identification-level impersonation token that `CreateProcessWithTokenW` rejects (often with
+/// `ERROR_DIRECTORY` / `ERROR_ACCESS_DENIED`).
+unsafe fn interactive_user_primary_token() -> Result<Handle, String> {
+    let shell_hwnd = GetShellWindow();
+    if !shell_hwnd.is_null() {
+        let mut shell_pid: u32 = 0;
+        GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+        if shell_pid != 0 {
+            let proc_raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid);
+            if !proc_raw.is_null() {
+                let shell_proc = Handle(proc_raw);
+                let mut tok_raw = ptr::null_mut();
+                if OpenProcessToken(shell_proc.0, TOKEN_DUPLICATE, &mut tok_raw) != 0 {
+                    let shell_tok = Handle(tok_raw);
+                    let mut primary = ptr::null_mut();
+                    if DuplicateTokenEx(
+                        shell_tok.0,
+                        PRIMARY_TOKEN_ACCESS,
+                        ptr::null(),
+                        SecurityImpersonation,
+                        TokenPrimary,
+                        &mut primary,
+                    ) != 0
+                    {
+                        return Ok(Handle(primary));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut raw = ptr::null_mut();
+    if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) == 0 {
+        return Err(error());
+    }
+    let token = Handle(raw);
+    let mut linked: TOKEN_LINKED_TOKEN = std::mem::zeroed();
+    let mut size = 0;
+    if GetTokenInformation(
+        token.0,
+        TokenLinkedToken,
+        (&mut linked as *mut TOKEN_LINKED_TOKEN).cast(),
+        std::mem::size_of_val(&linked) as u32,
+        &mut size,
+    ) == 0
+    {
+        let cause = std::io::Error::last_os_error();
+        if cause.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NO_SUCH_LOGON_SESSION as i32) {
+            return Err("当前管理员会话没有关联的普通用户令牌。请在普通用户会话中运行 Agent 后再执行维护。".into());
+        }
+        return Err(format!("无法获取维护所需的普通用户令牌：{cause}"));
+    }
+    let limited = Handle(linked.LinkedToken);
+    let mut primary = ptr::null_mut();
+    if DuplicateTokenEx(
+        limited.0,
+        PRIMARY_TOKEN_ACCESS,
+        ptr::null(),
+        SecurityImpersonation,
+        TokenPrimary,
+        &mut primary,
+    ) != 0
+    {
+        return Ok(Handle(primary));
+    }
+    Err("无法从桌面 Shell 获取普通用户主令牌（请确认资源管理器正在运行）。".into())
+}
+
+fn maintenance_cmdline(ps: &Path, script_path: &Path) -> String {
+    format!(
+        "{} -STA -NoProfile -ExecutionPolicy Bypass -File {}",
+        quote(&ps.to_string_lossy()),
+        quote(&script_path.to_string_lossy())
+    )
+}
+
+struct TempScriptGuard(PathBuf);
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_temp_maintenance_script(script: &str) -> Result<TempScriptGuard, String> {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("CaseSubscreen"))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&base);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = base.join(format!("maint-{}-{seq}.ps1", std::process::id()));
+    // UTF-8 BOM ensures Windows PowerShell 5.1 parses Chinese prompts/paths cleanly without mojibake.
+    let mut bytes = Vec::with_capacity(3 + script.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(script.as_bytes());
+    std::fs::write(&path, bytes).map_err(|e| format!("写入临时维护脚本失败：{e}"))?;
+    Ok(TempScriptGuard(path))
+}
+
 /// Always run editable maintenance scripts at interactive user integrity.
-pub fn maintenance(body: &str, directory: &Path) -> Result<(),String> {
+pub fn maintenance(body: &str, directory: &Path) -> Result<(), String> {
+    if !directory.is_dir() {
+        return Err(format!("维护工作目录不存在：{}", directory.display()));
+    }
     let ps = powershell()?;
-    let body = format!("$ErrorActionPreference='Stop'; {body}");
+    let script = maintenance_script(body, directory);
+    // CreateProcessWithTokenW enforces a 1024-char legacy limit on lpCommandLine (returns
+    // E_INVALIDARG / 0x80070057 if exceeded). Using a short UTF-8 BOM -File keeps lpCommandLine
+    // ~160 chars while supporting arbitrary script length and UTF-8 Chinese messages.
+    let _guard = write_temp_maintenance_script(&script)?;
+    let cmdline = maintenance_cmdline(&ps, &_guard.0);
     let exe = wide(ps.as_os_str());
-    let cwd = wide(directory.as_os_str());
-    let mut args = wide(OsStr::new(&format!("{} -STA -NoProfile -ExecutionPolicy Bypass -Command {}",quote(&ps.to_string_lossy()),quote(&body))));
+    // Pass a universally accessible local System32 directory to CreateProcessWithTokenW so
+    // `seclogon` never fails with ERROR_DIRECTORY (267); PowerShell immediately `Set-Location`s
+    // into `directory` in the interactive user context.
+    let safe_cwd = wide(ps.parent().unwrap_or(directory).as_os_str());
+    let mut args = wide(OsStr::new(&cmdline));
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of_val(&si) as u32;
     unsafe {
         let ok = if crate::sys_info::is_elevated() {
-            let mut raw = ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw)==0 { return Err(error()) }
-            let token = Handle(raw);
-            let mut linked: TOKEN_LINKED_TOKEN = std::mem::zeroed();
-            let mut size = 0;
-            if GetTokenInformation(token.0,TokenLinkedToken,(&mut linked as *mut TOKEN_LINKED_TOKEN).cast(),std::mem::size_of_val(&linked) as u32,&mut size)==0 {
-                let cause=std::io::Error::last_os_error();
-                if cause.raw_os_error()==Some(windows_sys::Win32::Foundation::ERROR_NO_SUCH_LOGON_SESSION as i32) {
-                    return Err("当前管理员会话没有关联的普通用户令牌。请在普通用户会话中运行 Agent 后再执行维护。".into())
-                }
-                return Err(format!("无法获取维护所需的普通用户令牌：{cause}"))
+            let primary = interactive_user_primary_token()?;
+            let first = CreateProcessWithTokenW(
+                primary.0,
+                LOGON_WITH_PROFILE,
+                exe.as_ptr(),
+                args.as_mut_ptr(),
+                CREATE_NEW_CONSOLE,
+                ptr::null(),
+                safe_cwd.as_ptr(),
+                &si,
+                &mut pi,
+            );
+            if first != 0 {
+                first
+            } else {
+                let mut retry_args = wide(OsStr::new(&cmdline));
+                CreateProcessWithTokenW(
+                    primary.0,
+                    0,
+                    exe.as_ptr(),
+                    retry_args.as_mut_ptr(),
+                    CREATE_NEW_CONSOLE,
+                    ptr::null(),
+                    safe_cwd.as_ptr(),
+                    &si,
+                    &mut pi,
+                )
             }
-            let limited = Handle(linked.LinkedToken);
-            CreateProcessWithTokenW(limited.0,0,exe.as_ptr(),args.as_mut_ptr(),CREATE_NEW_CONSOLE,ptr::null(),cwd.as_ptr(),&si,&mut pi)
         } else {
-            CreateProcessW(exe.as_ptr(),args.as_mut_ptr(),ptr::null(),ptr::null(),0,CREATE_NEW_CONSOLE,ptr::null(),cwd.as_ptr(),&si,&mut pi)
+            CreateProcessW(
+                exe.as_ptr(),
+                args.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                CREATE_NEW_CONSOLE,
+                ptr::null(),
+                safe_cwd.as_ptr(),
+                &si,
+                &mut pi,
+            )
         };
-        if ok==0 { return Err(error()) }
-        let child=Handle(pi.hProcess); let _thread=Handle(pi.hThread);
-        WaitForSingleObject(child.0,INFINITE);
-        let mut code=0;
-        if GetExitCodeProcess(child.0,&mut code)==0 { return Err(error()) }
-        if code!=0 { return Err(format!("设备操作退出码 {code}")) }
+        if ok == 0 {
+            return Err(error());
+        }
+        let child = Handle(pi.hProcess);
+        let _thread = Handle(pi.hThread);
+        WaitForSingleObject(child.0, INFINITE);
+        let mut code = 0;
+        if GetExitCodeProcess(child.0, &mut code) == 0 {
+            return Err(error());
+        }
+        if code != 0 {
+            return Err(format!("设备操作退出码 {code}"));
+        }
     }
     Ok(())
 }
@@ -200,5 +392,29 @@ mod tests {
             hex(sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
             "248D6A61D20638B8E5C026930C3E6039A33CE45964FF2167F6ECEDD419DB06C1"
         );
+    }
+
+    #[test]
+    fn powershell_utf16_b64_matches_standard() {
+        // "hi" -> UTF-16LE [0x68, 0x00, 0x69, 0x00] -> Base64 "aABpAA=="
+        assert_eq!(encode_powershell_utf16_b64("hi"), "aABpAA==");
+    }
+
+    #[test]
+    fn maintenance_script_escapes_single_quotes_and_sets_location() {
+        let s = maintenance_script("Write-Host 'ok'", Path::new(r"D:\O'Brien\case-subscreen"));
+        assert!(s.contains("Set-Location -LiteralPath 'D:\\O''Brien\\case-subscreen'"));
+        assert!(s.contains("Write-Host 'ok'"));
+        assert!(s.contains("exit 1"));
+    }
+
+    #[test]
+    fn maintenance_cmdline_stays_well_under_create_process_with_token_limit() {
+        let cmd = maintenance_cmdline(
+            Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            Path::new(r"C:\Users\admin\AppData\Local\CaseSubscreen\maint-12345-1.ps1"),
+        );
+        assert!(cmd.len() < 256, "cmdline too long for CreateProcessWithTokenW: {}", cmd.len());
+        assert!(cmd.contains(" -File "));
     }
 }

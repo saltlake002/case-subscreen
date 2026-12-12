@@ -47,10 +47,10 @@ const fn with_alpha(col: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: col.r, g: col.g, b: col.b, a }
 }
 
-const COL_BG: D2D1_COLOR_F = hex_color(0x070709, 1.0);
-const COL_BG_PURE: D2D1_COLOR_F = hex_color(0x030304, 1.0);
-const COL_BG_BRAUN: D2D1_COLOR_F = hex_color(0x0A0A0D, 1.0);
-const COL_BG_HUD: D2D1_COLOR_F = hex_color(0x050608, 1.0);
+const COL_BG: D2D1_COLOR_F = hex_color(0x000000, 1.0);
+const COL_BG_PURE: D2D1_COLOR_F = hex_color(0x000000, 1.0);
+const COL_BG_BRAUN: D2D1_COLOR_F = hex_color(0x000000, 1.0);
+const COL_BG_HUD: D2D1_COLOR_F = hex_color(0x000000, 1.0);
 const COL_SPINE_BG: D2D1_COLOR_F = hex_color(0x0B0C10, 1.0);
 const COL_SURFACE: D2D1_COLOR_F = hex_color(0x111216, 1.0);
 const COL_SURFACE_HI: D2D1_COLOR_F = hex_color(0x1A1C22, 1.0);
@@ -71,7 +71,38 @@ const COL_RED: D2D1_COLOR_F = hex_color(0xE52521, 1.0);
 
 #[inline]
 fn accent_col(snap: &RenderSnapshot) -> D2D1_COLOR_F {
-    hex_color(snap.accent_rgb, 1.0)
+    let rgb = snap.accent_rgb & 0x00FF_FFFF;
+    if snap.light_theme {
+        let r = (rgb >> 16) & 0xFF;
+        let g = (rgb >> 8) & 0xFF;
+        let b = rgb & 0xFF;
+        if r * 299 + g * 587 + b * 114 > 200_000 {
+            return hex_color(0x141416, 1.0);
+        }
+        return match rgb {
+            0xF59E0B => hex_color(0xD97706, 1.0),
+            0x38BDF8 => hex_color(0x0284C7, 1.0),
+            0x22C55E => hex_color(0x16A34A, 1.0),
+            _ => hex_color(rgb, 1.0),
+        };
+    }
+    hex_color(rgb, 1.0)
+}
+
+#[inline]
+fn map_theme_color(col: D2D1_COLOR_F, light: bool) -> D2D1_COLOR_F {
+    if !light {
+        return col;
+    }
+    let max_c = col.r.max(col.g).max(col.b);
+    let min_c = col.r.min(col.g).min(col.b);
+    if (max_c - min_c) <= 0.06 {
+        let l = (0.299 * col.r + 0.587 * col.g + 0.114 * col.b).clamp(0.0, 1.0);
+        let mapped = ((1.0 - l).powf(1.25) * 0.94 + 0.06).clamp(0.06, 1.0);
+        D2D1_COLOR_F { r: mapped, g: mapped, b: mapped, a: col.a }
+    } else {
+        col
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -268,13 +299,14 @@ fn dirty_bands(old: &RenderSnapshot, new: &RenderSnapshot) -> DirtyBands {
 pub struct MonolithRenderer {
     previous:Option<RenderSnapshot>,
     text_buffer: std::cell::RefCell<crate::d2d_loader::TextBuffer>,
+    light: std::cell::Cell<bool>,
     d2d: ID2D1Factory,
     #[allow(dead_code)]
     dw: IDWriteFactory,
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     fonts: Fonts,
-    chrome: Option<(u8, u8, u32, bool, bool, u32, u32)>,
+    chrome: Option<(u8, u8, u32, bool, bool, bool, u32, u32)>,
     pixel_w: u32,
     pixel_h: u32,
 }
@@ -323,6 +355,7 @@ impl MonolithRenderer {
 
         Ok(Self {
             text_buffer: Default::default(),
+            light: std::cell::Cell::new(false),
             d2d,
             dw,
             rt: None,
@@ -408,7 +441,7 @@ impl MonolithRenderer {
         };
 
         unsafe {
-            let key = (snap.page, snap.brightness, snap.accent_rgb, snap.demo_mode, snap.has_data, w, h);
+            let key = (snap.page, snap.brightness, snap.accent_rgb, snap.light_theme, snap.demo_mode, snap.has_data, w, h);
             let whole = force_full || self.chrome != Some(key) || self.previous.is_none();
             let bands = if whole {
                 let mut b = DirtyBands::default();
@@ -456,12 +489,13 @@ impl MonolithRenderer {
         whole: bool,
         clip: (f32, f32),
     ) {
-        let bg = match snap.page {
+        self.light.set(snap.light_theme);
+        let bg = self.tcol(match snap.page {
             1 => COL_BG_BRAUN,
             2 => COL_BG_PURE,
             3 => COL_BG_HUD,
             _ => COL_BG,
-        };
+        });
         unsafe { rt.Clear(Some(&bg)); }
 
         // Page body in logical y = HEADER_H .. HEADER_H + CONTENT_H
@@ -476,11 +510,14 @@ impl MonolithRenderer {
         // Shared Bottom 5-Tab Bar
         if whole { self.draw_footer(rt, brush, snap); }
 
-        // Subtle hardware dimming overlay when brightness < 100%
+        // Subtle hardware dimming overlay when brightness < 100% (always dark veil, never inverted)
         if snap.brightness < 100 {
             let dim_alpha = ((100 - snap.brightness) as f32 / 100.0) * 0.72;
             let dim_col = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: dim_alpha };
-            self.fill_rect(rt, brush, 0.0, 0.0, LOGICAL_W, LOGICAL_H, dim_col);
+            unsafe {
+                brush.SetColor(&dim_col);
+                rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: LOGICAL_W, bottom: LOGICAL_H }, brush);
+            }
         }
 
         // Subtle machined titanium 1px hairline border + faint top edge sheen
@@ -491,6 +528,11 @@ impl MonolithRenderer {
     }
 
     // ==================== Primitive Drawing Helpers ====================
+
+    #[inline]
+    fn tcol(&self, col: D2D1_COLOR_F) -> D2D1_COLOR_F {
+        map_theme_color(col, self.light.get())
+    }
 
     fn fill_rect(
         &self,
@@ -505,6 +547,7 @@ impl MonolithRenderer {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
+        let col = self.tcol(col);
         unsafe {
             brush.SetColor(&col);
             rt.FillRectangle(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, brush);
@@ -523,6 +566,7 @@ impl MonolithRenderer {
         col: D2D1_COLOR_F,
         stroke_w: f32,
     ) {
+        let col = self.tcol(col);
         unsafe {
             brush.SetColor(&col);
             rt.DrawRectangle(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, brush, stroke_w, None);
@@ -540,6 +584,7 @@ impl MonolithRenderer {
         col: D2D1_COLOR_F,
         width: f32,
     ) {
+        let col = self.tcol(col);
         unsafe {
             brush.SetColor(&col);
             rt.DrawLine(D2D_POINT_2F { x: x1, y: y1 }, D2D_POINT_2F { x: x2, y: y2 }, brush, width, None);
@@ -555,6 +600,7 @@ impl MonolithRenderer {
         r: f32,
         col: D2D1_COLOR_F,
     ) {
+        let col = self.tcol(col);
         unsafe {
             brush.SetColor(&col);
             let el = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r };
@@ -578,6 +624,7 @@ impl MonolithRenderer {
             return;
         }
         let r = r.min(w * 0.5).min(h * 0.5);
+        let col = self.tcol(col);
         unsafe {
             brush.SetColor(&col);
             let rr = D2D1_ROUNDED_RECT {
@@ -604,6 +651,7 @@ impl MonolithRenderer {
     ) {
         let i = sw * 0.5;
         let r = (r - i).max(0.0).min((w - sw) * 0.5).min((h - sw) * 0.5);
+        let col = self.tcol(col);
         unsafe {
             brush.SetColor(&col);
             let rr = D2D1_ROUNDED_RECT {
@@ -650,6 +698,7 @@ impl MonolithRenderer {
             } else {
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR
             });
+            let col = self.tcol(col);
             brush.SetColor(&col);
             let rect = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
             rt.DrawText(wide, fmt, &rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -711,6 +760,7 @@ impl MonolithRenderer {
         tracking: f32,
     ) {
         let Some(layout) = self.text_layout(fmt, text, w + tracking, h, align, v_center, tracking) else { return };
+        let col = self.tcol(col);
         unsafe {
             brush.SetColor(&col);
             rt.DrawTextLayout(D2D_POINT_2F { x, y }, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
@@ -783,6 +833,8 @@ impl MonolithRenderer {
             }
             let total = mn.width + if lu.is_some() { gap + mu.width } else { 0.0 };
             let xs = if right { x - total } else { x };
+            let ncol = self.tcol(ncol);
+            let ucol = self.tcol(ucol);
             brush.SetColor(&ncol);
             rt.DrawTextLayout(D2D_POINT_2F { x: xs, y }, &ln, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             if let Some(lu) = &lu {
@@ -957,9 +1009,10 @@ impl MonolithRenderer {
                     sink.AddLine(D2D_POINT_2F { x: last.x, y: bot });
                     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                     if sink.Close().is_ok() {
+                        let sc = self.tcol(col);
                         let stops = [
-                            D2D1_GRADIENT_STOP { position: 0.0, color: with_alpha(col, 0.30) },
-                            D2D1_GRADIENT_STOP { position: 1.0, color: with_alpha(col, 0.0) },
+                            D2D1_GRADIENT_STOP { position: 0.0, color: with_alpha(sc, if self.light.get() { 0.20 } else { 0.30 }) },
+                            D2D1_GRADIENT_STOP { position: 1.0, color: with_alpha(sc, 0.0) },
                         ];
                         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                             startPoint: D2D_POINT_2F { x, y: top },
@@ -971,7 +1024,8 @@ impl MonolithRenderer {
                         match grad {
                             Ok(gb) => rt.FillGeometry(&geo, &gb, None),
                             Err(_) => {
-                                brush.SetColor(&with_alpha(col, 0.10));
+                                let sc = self.tcol(col);
+                                brush.SetColor(&with_alpha(sc, 0.10));
                                 rt.FillGeometry(&geo, brush, None);
                             }
                         }
@@ -984,7 +1038,8 @@ impl MonolithRenderer {
                     Self::add_smooth(&sink, &pts, top, bot);
                     sink.EndFigure(D2D1_FIGURE_END_OPEN);
                     if sink.Close().is_ok() {
-                        brush.SetColor(&col);
+                        let sc = self.tcol(col);
+                        brush.SetColor(&sc);
                         rt.DrawGeometry(&geo, brush, 2.0, None);
                     }
                 }
@@ -1942,19 +1997,20 @@ mod tests {
             let mut r=MonolithRenderer::new().unwrap();
             let mut snap=RenderSnapshot {
                 smooth: crate::metrics::Metrics::demo(1.0), hist_cpu:[50.0;60], hist_gpu:[60.0;60], page:0,
-                active_face:0,brightness:70,accent_rgb:0xff2211,cpu_alert_c:82.0,gpu_alert_c:82.0,
+                active_face:0,brightness:70,accent_rgb:0xff2211,light_theme:false,cpu_alert_c:82.0,gpu_alert_c:82.0,
                 cpu_short:"CPU".into(),cpu_full:"CPU".into(),gpu_short:"GPU".into(),gpu_full:"GPU".into(),
                 demo_mode:false,has_data:true,cpu_source:"PawnIO 需要管理员权限".into(),gpu_source:"显卡设备驱动暂时不可用".into(),
                 usb_port:None,sample_count:2
             };
-            for page in 0..5 {
-                snap.page = page;
-                assert!(r.render(hwnd, 216, 943, &snap, false));
-                // Incremental tick with identical snapshot skips redundant work
-                assert!(!r.render(hwnd, 216, 943, &snap, false));
-                // OS-requested WM_PAINT (force_full=true) MUST always submit a full frame
-                assert!(r.render(hwnd, 216, 943, &snap, true));
-                assert!(r.rt.is_some());
+            for light in [false, true] {
+                snap.light_theme = light;
+                for page in 0..5 {
+                    snap.page = page;
+                    assert!(r.render(hwnd, 216, 943, &snap, false));
+                    assert!(!r.render(hwnd, 216, 943, &snap, false));
+                    assert!(r.render(hwnd, 216, 943, &snap, true));
+                    assert!(r.rt.is_some());
+                }
             }
             drop(r);
             DestroyWindow(hwnd).unwrap();
@@ -1974,7 +2030,7 @@ mod tests {
         }
         RenderSnapshot {
             smooth, hist_cpu, hist_gpu, page,
-            active_face: page.min(3), brightness: 100, accent_rgb: 0xE52521, cpu_alert_c: 82.0, gpu_alert_c: 82.0,
+            active_face: page.min(3), brightness: 100, accent_rgb: 0xE52521, light_theme: false, cpu_alert_c: 82.0, gpu_alert_c: 82.0,
             cpu_short: "9850X3D".into(), cpu_full: "RYZEN 7 9850X3D".into(),
             gpu_short: "RX 7800 XT".into(), gpu_full: "RADEON RX 7800 XT".into(),
             demo_mode: false, has_data: true,

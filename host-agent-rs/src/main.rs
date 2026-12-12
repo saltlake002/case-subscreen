@@ -366,9 +366,12 @@ fn main() {
         return;
     };
 
+    let init_prefs = widget_state::WidgetPrefs::load();
     let state = Arc::new(Mutex::new(SharedState {
         demo_mode: cfg.demo,
         sample_hz: cfg.hz,
+        light_theme: init_prefs.light_theme,
+        rot180: init_prefs.rot180,
         ..Default::default()
     }));
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -410,7 +413,12 @@ fn main() {
     let explicit_port = cfg.port.clone();
     let sample_interval = Duration::from_secs_f64(1.0 / cfg.hz);
     let worker = thread::spawn(move || {
-        let link = Link::start(explicit_port, worker_state.clone(), worker_stop.clone());
+        let link = Link::start(
+            explicit_port,
+            worker_state.clone(),
+            worker_stop.clone(),
+            Some(worker_tx.clone()),
+        );
         let mut demo = cfg.demo;
         let mut session_locked = false;
         let start = Instant::now();
@@ -465,6 +473,33 @@ fn main() {
                 Ok(ControlCmd::SetPage(p)) => { worker_widget.set_page(p); link.set_page(p); }
                 Ok(ControlCmd::SetBrightness(b)) => { worker_widget.set_brightness(b); link.set_brightness(b); }
                 Ok(ControlCmd::SetTheme(rgb, ca, ga)) => { link.set_theme(rgb, ca, ga); }
+                Ok(ControlCmd::SetLightTheme(light)) => {
+                    widget_state::WidgetPrefs::save_light_theme(light);
+                    worker_widget.set_light_theme(light);
+                    link.set_light_theme(light);
+                }
+                Ok(ControlCmd::SetRot180(rot180)) => {
+                    widget_state::WidgetPrefs::save_rot180(rot180);
+                    link.set_rot180(rot180);
+                }
+                Ok(ControlCmd::DeviceStateSync { page, brightness, light_theme, rot180 }) => {
+                    widget_state::WidgetPrefs::save_device_sync(page, brightness, light_theme, rot180);
+                    {
+                        let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if page < 4 {
+                            st.widget_active_face = page;
+                            st.widget_page = page;
+                        }
+                        st.widget_brightness = brightness;
+                        st.light_theme = light_theme;
+                        st.rot180 = rot180;
+                    }
+                    if page < 4 {
+                        worker_widget.set_page(page);
+                    }
+                    worker_widget.set_brightness(brightness);
+                    worker_widget.set_light_theme(light_theme);
+                }
                 Ok(ControlCmd::SetDemo(d)) => {
                     demo = d;
                     if demo { engine = None; }
@@ -481,12 +516,14 @@ fn main() {
                 Ok(ControlCmd::PowerResume) => {
                     session_locked = false;
                     if let Some(e) = engine.as_mut() { e.power_resume(); }
+                    link.set_sleep(false);
                     link.rescan(false);
                     next = Instant::now();
                 }
                 Ok(ControlCmd::SessionLocked(locked)) => {
                     session_locked = locked;
                     if let Some(e) = engine.as_mut() { e.set_session_locked(locked); }
+                    link.set_sleep(locked);
                     if !locked {
                         next = Instant::now();
                     }

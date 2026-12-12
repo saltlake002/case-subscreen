@@ -125,6 +125,9 @@ pub enum ControlCmd {
     SetPage(u8),
     SetBrightness(u8),
     SetTheme(u32, u8, u8),
+    SetLightTheme(bool),
+    SetRot180(bool),
+    DeviceStateSync { page: u8, brightness: u8, light_theme: bool, rot180: bool },
     SetDemo(bool),
     RescanUsb,
     UsbDeviceChanged,
@@ -141,6 +144,7 @@ pub enum ControlCmd {
 #[derive(Clone)]
 pub struct SharedState {
     pub connected_port: Option<Arc<str>>,
+    pub device_firmware: Option<Arc<str>>,
     pub cpu_source: Arc<str>,
     pub gpu_source: Arc<str>,
     pub fps_source: Arc<str>,
@@ -167,6 +171,8 @@ pub struct SharedState {
     pub widget_brightness: u8,
     pub widget_opacity: u8,
     pub accent_rgb: u32,
+    pub light_theme: bool,
+    pub rot180: bool,
     pub cpu_alert_c: u8,
     pub gpu_alert_c: u8,
     pub taskbar_visible: bool,
@@ -179,6 +185,7 @@ impl Default for SharedState {
     fn default() -> Self {
         Self {
             connected_port: None,
+            device_firmware: None,
             cpu_source: Arc::from(""),
             gpu_source: Arc::from(""),
             fps_source: Arc::from("Initializing"),
@@ -202,6 +209,8 @@ impl Default for SharedState {
             widget_brightness: 100,
             widget_opacity: 100,
             accent_rgb: 0xE52521,
+            light_theme: false,
+            rot180: false,
             cpu_alert_c: 82,
             gpu_alert_c: 82,
             taskbar_visible: true,
@@ -432,31 +441,11 @@ pub(crate) fn autostart_command(mode: &str) -> Option<(std::path::PathBuf, Strin
     autostart_command_for(mode, None, None, false, false)
 }
 
-fn encode_powershell_utf16_b64(script: &str) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut bytes = Vec::with_capacity(script.len() * 2);
-    for unit in script.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
-    }
-    out
-}
-
 fn spawn_elevated_install_script(cmd: String, ps: std::path::PathBuf, err_msg: &'static str) {
     thread::spawn(move || unsafe {
         use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
         use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-        let encoded = encode_powershell_utf16_b64(&cmd);
+        let encoded = crate::windows_process::encode_powershell_utf16_b64(&cmd);
         let args = to_wide(&format!(
             "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {encoded}"
         ));

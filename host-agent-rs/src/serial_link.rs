@@ -1,8 +1,8 @@
 use std::ptr;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Devices::Communication::{
-    GetCommState, PurgeComm, SetCommState, SetCommTimeouts, COMMTIMEOUTS, DCB, PURGE_RXCLEAR,
-    PURGE_TXCLEAR,
+    ClearCommError, GetCommState, PurgeComm, SetCommState, SetCommTimeouts, COMMTIMEOUTS, COMSTAT,
+    DCB, PURGE_RXCLEAR, PURGE_TXCLEAR,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -120,8 +120,8 @@ impl SerialPort {
         Ok(())
     }
 
-    fn handshake(&self) -> bool {
-        if self.write_all(b"$PING\n").is_err() { return false }
+    fn handshake(&self) -> Option<String> {
+        if self.write_all(b"$PING\n").is_err() { return None }
         let end = Instant::now() + Duration::from_millis(250);
         let mut line = Vec::with_capacity(128);
         let mut buf = [0u8; 64];
@@ -132,7 +132,11 @@ impl SerialPort {
                 match byte {
                     b'$' => { line.clear(); line.push(byte); }
                     b'\n' => {
-                        if line == b"$PONG,case-subscreen" || line.starts_with(b"$PONG,case-subscreen,") { return true }
+                        if let Ok(s) = std::str::from_utf8(&line) {
+                            if let Some(fw) = parse_pong_firmware(s) {
+                                return Some(fw);
+                            }
+                        }
                         line.clear();
                     }
                     b'\r' => {}
@@ -141,7 +145,40 @@ impl SerialPort {
                 }
             }
         }
-        false
+        None
+    }
+
+    /// Non-blocking drain of queued RX bytes from the USB CDC buffer (zero-wait when empty).
+    fn drain_rx(&self, rx_line: &mut Vec<u8>, mut on_line: impl FnMut(&str)) {
+        let mut stat: COMSTAT = unsafe { std::mem::zeroed() };
+        let mut errs = 0u32;
+        if unsafe { ClearCommError(self.handle, &mut errs, &mut stat) } == 0 || stat.cbInQue == 0 {
+            return;
+        }
+        let mut remaining = (stat.cbInQue as usize).min(1024);
+        let mut buf = [0u8; 128];
+        while remaining > 0 {
+            let want = remaining.min(buf.len()) as u32;
+            let mut got = 0u32;
+            if unsafe { ReadFile(self.handle, buf.as_mut_ptr(), want, &mut got, ptr::null_mut()) } == 0 || got == 0 {
+                break;
+            }
+            remaining = remaining.saturating_sub(got as usize);
+            for &byte in &buf[..got as usize] {
+                match byte {
+                    b'$' => { rx_line.clear(); rx_line.push(byte); }
+                    b'\n' => {
+                        if let Ok(s) = std::str::from_utf8(rx_line) {
+                            on_line(s);
+                        }
+                        rx_line.clear();
+                    }
+                    b'\r' => {}
+                    _ if rx_line.len() < 128 => rx_line.push(byte),
+                    _ => rx_line.clear(),
+                }
+            }
+        }
     }
 
 }
@@ -223,9 +260,10 @@ pub fn list_com_ports() -> Vec<(String, bool)> {
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
-use crate::tray::SharedState;
+use crate::tray::{ControlCmd, SharedState};
 use crate::metrics::{
-    encode_brightness_cmd, encode_nameplates_cmd, encode_page_cmd, encode_theme_cmd,
+    encode_brightness_cmd, encode_light_theme_cmd, encode_nameplates_cmd, encode_page_cmd,
+    encode_rot180_cmd, encode_sleep_cmd, encode_theme_cmd, parse_device_state, parse_pong_firmware,
 };
 
 pub type LeaseRequest = mpsc::Sender<mpsc::Sender<()>>;
@@ -236,6 +274,9 @@ struct Outbox {
     page: Option<u8>,
     brightness: Option<u8>,
     theme: Option<(u32, u8, u8)>,
+    light_theme: Option<bool>,
+    rot180: Option<bool>,
+    sleep: Option<bool>,
     rescan: bool,
     hotplug: bool,
     lease: Option<LeaseRequest>,
@@ -249,18 +290,25 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn start(port: Option<String>, state: Arc<Mutex<SharedState>>, stop: Arc<AtomicBool>) -> Self {
+    pub fn start(
+        port: Option<String>,
+        state: Arc<Mutex<SharedState>>,
+        stop: Arc<AtomicBool>,
+        cmd_tx: Option<mpsc::Sender<ControlCmd>>,
+    ) -> Self {
         let prefs = crate::widget_state::WidgetPrefs::load();
         let outbox = Arc::new(Mutex::new(Outbox {
             page: Some(prefs.page),
             brightness: Some(prefs.brightness),
             theme: Some((prefs.accent_rgb, prefs.cpu_alert_c, prefs.gpu_alert_c)),
+            light_theme: Some(prefs.light_theme),
+            rot180: Some(prefs.rot180),
             ..Default::default()
         }));
         let (wake, rx) = mpsc::sync_channel(1);
         let shared = outbox.clone();
         let stopping = stop.clone();
-        let worker = std::thread::spawn(move || run_link(port, state, shared, rx, stopping));
+        let worker = std::thread::spawn(move || run_link(port, state, shared, rx, stopping, cmd_tx));
         Self {outbox, wake, worker: Some(worker), stop}
     }
 
@@ -274,6 +322,9 @@ impl Link {
     pub fn set_theme(&self, rgb: u32, cpu_alert_c: u8, gpu_alert_c: u8) {
         self.update(|o| o.theme = Some((rgb & 0x00FF_FFFF, cpu_alert_c.clamp(60, 100), gpu_alert_c.clamp(60, 100))));
     }
+    pub fn set_light_theme(&self, light: bool) { self.update(|o| o.light_theme = Some(light)); }
+    pub fn set_rot180(&self, rot180: bool) { self.update(|o| o.rot180 = Some(rot180)); }
+    pub fn set_sleep(&self, sleep: bool) { self.update(|o| o.sleep = Some(sleep)); }
     pub fn rescan(&self, force: bool) { self.update(|o| { o.hotplug = true; o.rescan |= force; }); }
     pub fn lease(&self, req: LeaseRequest) { self.update(|o| { if o.lease.is_none() { o.lease = Some(req); } }); }
 }
@@ -295,23 +346,30 @@ impl Drop for Link {
 }
 
 fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Arc<Mutex<Outbox>>,
-            wake: mpsc::Receiver<()>, stop: Arc<AtomicBool>) {
+            wake: mpsc::Receiver<()>, stop: Arc<AtomicBool>, cmd_tx: Option<mpsc::Sender<ControlCmd>>) {
     let mut port: Option<SerialPort> = None;
     let mut candidates = Vec::new().into_iter();
     let mut next_probe = Instant::now();
     let mut sent = (None, None);
     let mut sent_theme: Option<(u32, u8, u8)> = None;
     let mut sent_names: Option<(Arc<str>, Arc<str>, Arc<str>, Arc<str>)> = None;
+    let mut sent_light: Option<bool> = None;
+    let mut sent_rot180: Option<bool> = None;
+    let mut sent_sleep: Option<bool> = None;
+    let mut rx_line = Vec::with_capacity(128);
     let mut latest = None;
     while !stop.load(Ordering::Acquire) {
-        let (page, brightness, theme, lease, hotplug, reset) = {
+        let (mut page, mut brightness, theme, mut light_theme, mut rot180, sleep, lease, hotplug, reset) = {
             let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(frame) = out.frame.take() { latest = Some(frame); }
-            (out.page, out.brightness, out.theme, out.lease.take(), std::mem::take(&mut out.hotplug), std::mem::take(&mut out.rescan))
+            (out.page, out.brightness, out.theme, out.light_theme, out.rot180, out.sleep, out.lease.take(), std::mem::take(&mut out.hotplug), std::mem::take(&mut out.rescan))
         };
         if reset || lease.is_some() {
             port = None;
-            state.lock().unwrap_or_else(|e| e.into_inner()).connected_port = None;
+            rx_line.clear();
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.connected_port = None;
+            st.device_firmware = None;
         }
         if let Some(req) = lease {
             let (release, done) = mpsc::channel();
@@ -332,18 +390,54 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
             }
             if let Some(p) = candidates.next() {
                 if let Ok(sp) = SerialPort::open(&p, 40) {
-                    if sp.handshake() {
-                        state.lock().unwrap_or_else(|e| e.into_inner()).connected_port = Some(Arc::from(sp.port_name.as_str()));
+                    if let Some(fw) = sp.handshake() {
+                        {
+                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.connected_port = Some(Arc::from(sp.port_name.as_str()));
+                            st.device_firmware = Some(Arc::from(fw.as_str()));
+                        }
                         port = Some(sp);
+                        rx_line.clear();
                         sent = (None, None);
                         sent_theme = None;
                         sent_names = None;
+                        sent_light = None;
+                        sent_rot180 = None;
+                        sent_sleep = None;
                     }
                 }
                 continue;
             }
         }
         if let Some(sp) = &port {
+            // Drain any asynchronous $STATE updates emitted by local touchscreen actions before writing.
+            sp.drain_rx(&mut rx_line, |line| {
+                if let Some((dp, dbl, dlight, drot)) = parse_device_state(line) {
+                    {
+                        let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        out.page = Some(dp);
+                        out.brightness = Some(dbl);
+                        out.light_theme = Some(dlight);
+                        out.rot180 = Some(drot);
+                    }
+                    page = Some(dp);
+                    brightness = Some(dbl);
+                    light_theme = Some(dlight);
+                    rot180 = Some(drot);
+                    sent = (Some(dp), Some(dbl));
+                    sent_light = Some(dlight);
+                    sent_rot180 = Some(drot);
+                    if let Some(tx) = &cmd_tx {
+                        let _ = tx.send(ControlCmd::DeviceStateSync {
+                            page: dp,
+                            brightness: dbl,
+                            light_theme: dlight,
+                            rot180: drot,
+                        });
+                    }
+                }
+            });
+
             let cur_names = {
                 let st = state.lock().unwrap_or_else(|e| e.into_inner());
                 (st.cpu_short.clone(), st.cpu_full.clone(), st.gpu_short.clone(), st.gpu_full.clone())
@@ -368,7 +462,27 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                     sp.write_all(cmd.as_bytes())?;
                     sent_names = Some(cur_names);
                 }
-                if let Some((frame,sampled_at)) = latest.take() {
+                if light_theme != sent_light {
+                    if let Some(l) = light_theme {
+                        sp.write_all(encode_light_theme_cmd(l).as_bytes())?;
+                    }
+                    sent_light = light_theme;
+                }
+                if rot180 != sent_rot180 {
+                    if let Some(r) = rot180 {
+                        sp.write_all(encode_rot180_cmd(r).as_bytes())?;
+                    }
+                    sent_rot180 = rot180;
+                }
+                if sleep != sent_sleep {
+                    if let Some(s) = sleep {
+                        sp.write_all(encode_sleep_cmd(s).as_bytes())?;
+                    }
+                    sent_sleep = sleep;
+                }
+                if sleep == Some(true) {
+                    latest = None;
+                } else if let Some((frame, sampled_at)) = latest.take() {
                     sp.write_all(frame.as_bytes())?;
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     st.timings.lock().unwrap_or_else(|e|e.into_inner()).sent.push(sampled_at.elapsed());
@@ -378,8 +492,10 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
             })();
             if result.is_err() {
                 port = None;
+                rx_line.clear();
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.connected_port = None;
+                st.device_firmware = None;
                 st.tx_errors = st.tx_errors.wrapping_add(1);
             }
         }
@@ -395,7 +511,7 @@ mod tests {
     fn offline_link_acks_maintenance_and_stops() {
         let state = Arc::new(Mutex::new(SharedState::default()));
         let stop=Arc::new(AtomicBool::new(false));
-        let link=Link::start(Some("COM999999".into()),state.clone(),stop);
+        let link=Link::start(Some("COM999999".into()),state.clone(),stop,None);
         for p in 0..100 { link.set_brightness(p); link.publish(Arc::from("$M\n"),Instant::now()); }
         let (req,reply)=mpsc::channel();
         link.lease(req);

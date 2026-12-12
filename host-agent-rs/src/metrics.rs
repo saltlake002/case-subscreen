@@ -211,6 +211,62 @@ pub fn encode_nameplates_cmd(cpu_short: &str, cpu_full: &str, gpu_short: &str, g
     wrap_frame(&body)
 }
 
+pub fn encode_sleep_cmd(sleep: bool) -> String {
+    wrap_frame(if sleep { "S,SLEEP" } else { "S,WAKE" })
+}
+
+pub fn encode_light_theme_cmd(light: bool) -> String {
+    wrap_frame(if light { "S,LIGHT,1" } else { "S,LIGHT,0" })
+}
+
+pub fn encode_rot180_cmd(rot180: bool) -> String {
+    wrap_frame(if rot180 { "S,ROT,1" } else { "S,ROT,0" })
+}
+
+/// Parses `$PONG,case-subscreen,440x1920,v3.0,ota_1` into a compact display label like `"v3.0 · ota_1"`.
+pub fn parse_pong_firmware(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed == "$PONG,case-subscreen" {
+        return Some("v1.0".to_string());
+    }
+    let rest = trimmed.strip_prefix("$PONG,case-subscreen,")?;
+    let mut parts = rest.split(',');
+    let _res = parts.next();
+    let ver = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let slot = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    match (ver, slot) {
+        (Some(v), Some(s)) => Some(format!("{v} · {s}")),
+        (Some(v), None) => Some(v.to_string()),
+        _ => Some("v1.0".to_string()),
+    }
+}
+
+/// Parses and checksum-verifies `$STATE,<page>,<bl>,<light>,<rot180>*XX` emitted on touchscreen edits.
+pub fn parse_device_state(line: &str) -> Option<(u8, u8, bool, bool)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix('$')?;
+    let (body, chk_hex) = rest.split_once('*')?;
+    if chk_hex.len() != 2 {
+        return None;
+    }
+    let expect = u8::from_str_radix(chk_hex, 16).ok()?;
+    if xor_checksum(body) != expect {
+        return None;
+    }
+    let mut parts = body.split(',');
+    if parts.next()? != "STATE" {
+        return None;
+    }
+    let page = parts.next()?.parse::<u8>().ok()?;
+    let bl = parts.next()?.parse::<u8>().ok()?;
+    let light = parts.next()?.parse::<u8>().ok()?;
+    let rot = parts.next()?.parse::<u8>().ok()?;
+    if parts.next().is_some() || page > 4 || bl > 100 || light > 1 || rot > 1 {
+        return None;
+    }
+    Some((page, bl, light == 1, rot == 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +298,36 @@ mod tests {
         let (nbody, nchk) = names.trim().trim_start_matches('$').split_once('*').unwrap();
         assert_eq!(nbody, "N,9850X3D,RYZEN7 9850X3D,GPU,RADEON RX 7800 XT");
         assert_eq!(xor_checksum(nbody), u8::from_str_radix(nchk, 16).unwrap());
+
+        for (flag, expect) in [(true, "S,SLEEP"), (false, "S,WAKE")] {
+            let s = encode_sleep_cmd(flag);
+            let (sb, sc) = s.trim().trim_start_matches('$').split_once('*').unwrap();
+            assert_eq!(sb, expect);
+            assert_eq!(xor_checksum(sb), u8::from_str_radix(sc, 16).unwrap());
+        }
+        for (flag, expect) in [(true, "S,LIGHT,1"), (false, "S,LIGHT,0")] {
+            let s = encode_light_theme_cmd(flag);
+            let (sb, sc) = s.trim().trim_start_matches('$').split_once('*').unwrap();
+            assert_eq!(sb, expect);
+            assert_eq!(xor_checksum(sb), u8::from_str_radix(sc, 16).unwrap());
+        }
+        for (flag, expect) in [(true, "S,ROT,1"), (false, "S,ROT,0")] {
+            let s = encode_rot180_cmd(flag);
+            let (sb, sc) = s.trim().trim_start_matches('$').split_once('*').unwrap();
+            assert_eq!(sb, expect);
+            assert_eq!(xor_checksum(sb), u8::from_str_radix(sc, 16).unwrap());
+        }
+        assert_eq!(
+            parse_pong_firmware("$PONG,case-subscreen,440x1920,v3.0,ota_1").as_deref(),
+            Some("v3.0 · ota_1")
+        );
+        assert_eq!(
+            parse_pong_firmware("$PONG,case-subscreen,440x1920,v1.1").as_deref(),
+            Some("v1.1")
+        );
+        let state_frame = wrap_frame("STATE,2,75,1,1");
+        assert_eq!(parse_device_state(&state_frame), Some((2, 75, true, true)));
+        assert_eq!(parse_device_state("$STATE,2,75,1,1*00\n"), None);
     }
 }
 

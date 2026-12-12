@@ -94,6 +94,8 @@ pub struct WidgetPrefs {
     pub click_through: bool,
     pub has_saved_pos: bool,
     pub accent_rgb: u32,
+    pub light_theme: bool,
+    pub rot180: bool,
     pub cpu_alert_c: u8,
     pub gpu_alert_c: u8,
     pub taskbar_enabled: bool,
@@ -118,6 +120,8 @@ impl Default for WidgetPrefs {
             click_through: false,
             has_saved_pos: false,
             accent_rgb: 0xE52521,
+            light_theme: false,
+            rot180: false,
             cpu_alert_c: 82,
             gpu_alert_c: 82,
             taskbar_enabled: true,
@@ -216,6 +220,8 @@ impl WidgetPrefs {
                         prefs.accent_rgb = n & 0x00FF_FFFF;
                     }
                 }
+                "light_theme" => prefs.light_theme = v == "1" || v.eq_ignore_ascii_case("true"),
+                "rot180" => prefs.rot180 = v == "1" || v.eq_ignore_ascii_case("true"),
                 "cpu_alert_c" => {
                     if let Ok(n) = v.parse::<u8>() {
                         prefs.cpu_alert_c = n.clamp(60, 100);
@@ -256,7 +262,7 @@ impl WidgetPrefs {
             fs::create_dir_all(dir)?;
         }
         let body = format!(
-            "x={}\ny={}\nwidth={}\nactive_face={}\nbrightness={}\nopacity={}\ntopmost={}\naccent_rgb={:06X}\ncpu_alert_c={}\ngpu_alert_c={}\ntaskbar_enabled={}\ntaskbar_x={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_locked={}\ntaskbar_hide_fullscreen={}\n",
+            "x={}\ny={}\nwidth={}\nactive_face={}\nbrightness={}\nopacity={}\ntopmost={}\naccent_rgb={:06X}\nlight_theme={}\nrot180={}\ncpu_alert_c={}\ngpu_alert_c={}\ntaskbar_enabled={}\ntaskbar_x={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_locked={}\ntaskbar_hide_fullscreen={}\n",
             self.x,
             self.y,
             self.width,
@@ -265,6 +271,8 @@ impl WidgetPrefs {
             self.opacity.clamp(55, 100),
             if self.topmost { 1 } else { 0 },
             self.accent_rgb & 0x00FF_FFFF,
+            if self.light_theme { 1 } else { 0 },
+            if self.rot180 { 1 } else { 0 },
             self.cpu_alert_c.clamp(60, 100),
             self.gpu_alert_c.clamp(60, 100),
             if self.taskbar_enabled { 1 } else { 0 },
@@ -278,6 +286,30 @@ impl WidgetPrefs {
         let tmp = path.with_extension(format!("ini.{}.tmp",std::process::id()));
         fs::write(&tmp, &body)?;
         fs::rename(&tmp, &path).inspect_err(|_| { let _ = fs::remove_file(&tmp); })
+    }
+
+    pub fn save_light_theme(light: bool) {
+        Self::update(|merged| {
+            merged.light_theme = light;
+        });
+    }
+
+    pub fn save_rot180(rot180: bool) {
+        Self::update(|merged| {
+            merged.rot180 = rot180;
+        });
+    }
+
+    pub fn save_device_sync(page: u8, brightness: u8, light_theme: bool, rot180: bool) {
+        Self::update(|merged| {
+            if page < 4 {
+                merged.active_face = page;
+                merged.page = page;
+            }
+            merged.brightness = brightness.clamp(15, 100);
+            merged.light_theme = light_theme;
+            merged.rot180 = rot180;
+        });
     }
 
     /// Saves vertical desktop-widget settings while preserving current taskbar keys on disk.
@@ -381,6 +413,7 @@ pub struct RenderSnapshot {
     pub active_face: u8,
     pub brightness: u8,
     pub accent_rgb: u32,
+    pub light_theme: bool,
     pub cpu_alert_c: f32,
     pub gpu_alert_c: f32,
     pub cpu_short: Arc<str>,
