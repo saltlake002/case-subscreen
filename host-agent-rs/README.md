@@ -30,6 +30,17 @@ case-subscreen-agent.exe [选项]
   --console       强制开启控制台日志窗口
 ```
 
+## 本机性能复测
+
+已安装的 Agent 运行时，在本目录执行以下命令。第一条只观察现有进程，第二条需要管理员终端，会在测试进程中另外读取真实硬件约一分钟。请分开运行，避免让诊断负载影响常驻数据。两者均在终端输出 CSV 路径。
+
+```powershell
+.\scripts\measure_resident.ps1 -Seconds 120 -Step 5
+cargo test --release --locked --offline baseline::readers -- --exact --ignored --nocapture
+```
+
+参见 [9850X3D 与 RX 7800 XT 性能基线](../docs/WINDOWS_AGENT_BASELINE_66486e8.md)，其中记录了窗口状态、采样口径和测量限制。
+
 ## 构建、一键热部署与自启
 
 ```powershell
