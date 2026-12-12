@@ -34,6 +34,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_TRAY_QUIT: u32 = WM_APP + 2;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_APMSUSPEND: usize = 0x0004;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WTS_SESSION_LOCK: usize = 0x7;
+const WTS_SESSION_UNLOCK: usize = 0x8;
 const WM_DEVICECHANGE: u32 = 0x0219;
 const DBT_DEVNODES_CHANGED: usize = 0x0007;
 const DBT_DEVICEARRIVAL: usize = 0x8000;
@@ -122,6 +129,8 @@ pub enum ControlCmd {
     RescanUsb,
     UsbDeviceChanged,
     DisplayChanged,
+    PowerResume,
+    SessionLocked(bool),
     DeviceReady,
     RefreshInventory,
     LeaseUsb(crate::serial_link::LeaseRequest),
@@ -772,6 +781,30 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         0x007e => { send_cmd(ControlCmd::DisplayChanged); 0 }
+        WM_POWERBROADCAST => {
+            if wparam == PBT_APMSUSPEND {
+                send_cmd(ControlCmd::SessionLocked(true));
+                with_taskbar(|t| t.set_session_locked(true));
+                with_widget(|w| w.set_session_locked(true));
+            } else if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
+                send_cmd(ControlCmd::PowerResume);
+                with_taskbar(|t| t.power_resume());
+                with_widget(|w| w.set_session_locked(false));
+            }
+            1
+        }
+        WM_WTSSESSION_CHANGE => {
+            if wparam == WTS_SESSION_LOCK {
+                send_cmd(ControlCmd::SessionLocked(true));
+                with_taskbar(|t| t.set_session_locked(true));
+                with_widget(|w| w.set_session_locked(true));
+            } else if wparam == WTS_SESSION_UNLOCK {
+                send_cmd(ControlCmd::SessionLocked(false));
+                with_taskbar(|t| t.set_session_locked(false));
+                with_widget(|w| w.set_session_locked(false));
+            }
+            0
+        }
         WM_DEVICECHANGE => {
             if wparam == DBT_DEVICEARRIVAL || wparam == DBT_DEVNODES_CHANGED {
                 send_cmd(ControlCmd::UsbDeviceChanged);
@@ -785,6 +818,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            let _ = windows_sys::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification(hwnd);
             TRAY_HWND.store(0, Ordering::Release);
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -943,6 +977,10 @@ pub fn run_tray_loop(
         TRAY_HWND.store(hwnd as isize, Ordering::Release);
 
         SetTimer(hwnd, TIMER_TOOLTIP_ID, 2000, None);
+        let _ = windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification(
+            hwnd,
+            windows_sys::Win32::System::RemoteDesktop::NOTIFY_FOR_THIS_SESSION,
+        );
 
         let _foreground_hook = crate::etw_fps::ForegroundHook::install();
         let mut msg: MSG = std::mem::zeroed();

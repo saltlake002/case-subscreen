@@ -35,7 +35,11 @@ pub fn serve() {
         if request == "quit" {
             break;
         }
-        devices.devices_changed |= request == "rescan";
+        if request == "resume" {
+            devices.on_power_resume();
+        } else {
+            devices.devices_changed |= request == "rescan";
+        }
         let m = devices.sample();
         let names = [
             devices.amd_cpu.status.as_str(),
@@ -227,6 +231,8 @@ struct DeviceSnapshot {
     sensors: metrics::SensorCache,
     names: [String; 5],
     rescan: bool,
+    resume: bool,
+    locked: bool,
     stop: bool,
 }
 
@@ -236,6 +242,8 @@ impl DeviceSnapshot {
             sensors: metrics::SensorCache::new(),
             names: Default::default(),
             rescan: false,
+            resume: false,
+            locked: false,
             stop: false,
         }
     }
@@ -304,10 +312,11 @@ impl AsyncClient {
             let mut next_tick = Instant::now();
             let mut notified_first = false;
             loop {
-                let (stop, rescan) = {
+                let (stop, rescan, resume, locked) = {
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                     let r = std::mem::take(&mut st.rescan);
-                    (st.stop, r)
+                    let p = std::mem::take(&mut st.resume);
+                    (st.stop, r, p, st.locked)
                 };
                 if stop {
                     break;
@@ -324,7 +333,13 @@ impl AsyncClient {
                 }
                 if let Some(w) = worker.as_mut() {
                     if w.pending.is_none() {
-                        let req = if rescan { "rescan" } else { "sample" };
+                        let req = if resume {
+                            "resume"
+                        } else if rescan {
+                            "rescan"
+                        } else {
+                            "sample"
+                        };
                         if writeln!(w.input, "{req}").is_err() {
                             failed = true;
                         } else {
@@ -374,9 +389,14 @@ impl AsyncClient {
                         .map(str::to_owned);
                 }
 
-                next_tick = (next_tick + interval).max(Instant::now() + Duration::from_millis(20));
+                let step = if locked {
+                    interval.max(Duration::from_secs(5))
+                } else {
+                    interval
+                };
+                next_tick = (next_tick + step).max(Instant::now() + Duration::from_millis(20));
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while !st.stop && !st.rescan {
+                while !st.stop && !st.rescan && !st.resume && st.locked == locked {
                     let wait = next_tick.saturating_duration_since(Instant::now());
                     if wait.is_zero() {
                         break;
@@ -398,6 +418,24 @@ impl AsyncClient {
         let (lock, cv) = &*self.shared;
         lock.lock().unwrap_or_else(|e| e.into_inner()).rescan = true;
         cv.notify_one();
+    }
+
+    pub fn power_resume(&mut self) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.sensors = metrics::SensorCache::new();
+        st.resume = true;
+        st.locked = false;
+        cv.notify_one();
+    }
+
+    pub fn set_session_locked(&mut self, locked: bool) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.locked != locked {
+            st.locked = locked;
+            cv.notify_one();
+        }
     }
 
     pub fn sample(&mut self) -> Metrics {

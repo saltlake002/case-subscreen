@@ -41,6 +41,7 @@ const WM_W_SET_OPACITY: u32 = WM_APP + 17;
 const WM_W_SET_ACCENT: u32 = WM_APP + 18;
 const WM_W_SET_ALERTS: u32 = WM_APP + 20;
 const WM_W_WAKE: u32 = WM_APP + 21;
+const WM_W_LOCKED: u32 = WM_APP + 22;
 const WM_W_QUIT: u32 = WM_APP + 19;
 
 // Right-click menu IDs
@@ -232,6 +233,10 @@ impl WidgetHandle {
 
     pub fn notify_sample(&self) {
         let _ = self.post_if_open(WM_W_WAKE, 0, 0);
+    }
+
+    pub fn set_session_locked(&self, locked: bool) {
+        let _ = self.post_if_open(WM_W_LOCKED, if locked { 1 } else { 0 }, 0);
     }
 
     pub fn quit(&self) {
@@ -1012,6 +1017,30 @@ unsafe extern "system" fn widget_wnd_proc(
                     .unwrap_or_default()
             });
             apply_win_action(hwnd, act);
+            LRESULT(0)
+        }
+        WM_W_LOCKED => {
+            let locked = wparam.0 != 0;
+            let need_inv = WIDGET_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        let rt = g.as_mut()?;
+                        if locked {
+                            rt.sleep_timer();
+                            Some(false)
+                        } else if rt.visible {
+                            rt.ensure_timer();
+                            Some(true)
+                        } else {
+                            Some(false)
+                        }
+                    })
+                    .unwrap_or(false)
+            });
+            if need_inv {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_W_QUIT => {

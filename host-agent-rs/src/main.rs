@@ -187,6 +187,14 @@ impl DeviceReaders {
         }
     }
 
+    fn on_power_resume(&mut self) {
+        self.amd_cpu.reset_baselines();
+        let now = Instant::now();
+        self.next_hardware = now;
+        self.devices_changed = true;
+        self.last_enum = now.checked_sub(Duration::from_secs(15)).unwrap_or(now);
+    }
+
     fn sample(&mut self) -> Metrics {
         let now=Instant::now();
         let mut m=Metrics::missing();
@@ -404,10 +412,16 @@ fn main() {
     let worker = thread::spawn(move || {
         let link = Link::start(explicit_port, worker_state.clone(), worker_stop.clone());
         let mut demo = cfg.demo;
+        let mut session_locked = false;
         let start = Instant::now();
         let mut next = start;
         let mut engine: Option<collector::AsyncClient> = None;
         while !worker_stop.load(Ordering::Acquire) {
+            let active_interval = if session_locked {
+                sample_interval.max(Duration::from_secs(5))
+            } else {
+                sample_interval
+            };
             if Instant::now() >= next {
                 let sampled_at = Instant::now();
                 let m = if demo {
@@ -433,14 +447,16 @@ fn main() {
                     }
                     st.taskbar_visible
                 };
-                if taskbar_enabled { worker_taskbar.notify_sample(); }
-                worker_widget.notify_sample();
+                if !session_locked {
+                    if taskbar_enabled { worker_taskbar.notify_sample(); }
+                    worker_widget.notify_sample();
+                }
                 link.publish(frame, sampled_at);
-                next += sample_interval;
+                next += active_interval;
                 let now = Instant::now();
                 if next <= now {
-                    let skipped = ((now - next).as_nanos() / sample_interval.as_nanos() + 1).min(u32::MAX as u128) as u32;
-                    next += sample_interval * skipped;
+                    let skipped = ((now - next).as_nanos() / active_interval.as_nanos() + 1).min(u32::MAX as u128) as u32;
+                    next += active_interval * skipped;
                     let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
                     st.missed_ticks = st.missed_ticks.saturating_add(skipped as u64);
                 }
@@ -462,6 +478,19 @@ fn main() {
                 },
                 Ok(ControlCmd::RefreshInventory) => worker_studio.refresh_inventory(),
                 Ok(ControlCmd::DisplayChanged) => { if let Some(e)=engine.as_mut(){e.display_changed();} },
+                Ok(ControlCmd::PowerResume) => {
+                    session_locked = false;
+                    if let Some(e) = engine.as_mut() { e.power_resume(); }
+                    link.rescan(false);
+                    next = Instant::now();
+                }
+                Ok(ControlCmd::SessionLocked(locked)) => {
+                    session_locked = locked;
+                    if let Some(e) = engine.as_mut() { e.set_session_locked(locked); }
+                    if !locked {
+                        next = Instant::now();
+                    }
+                }
                 Ok(ControlCmd::DeviceReady) => {
                     if !demo {
                         next = Instant::now();
@@ -509,3 +538,6 @@ fn program_files() -> Option<std::path::PathBuf> {
     let end = buffer.iter().position(|c| *c == 0)?;
     (hr >= 0 && end > 0).then(|| std::ffi::OsString::from_wide(&buffer[..end]).into())
 }
+
+#[cfg(test)]
+mod baseline;

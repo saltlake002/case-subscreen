@@ -52,6 +52,8 @@ const WM_TB_SET_HIDE_FS: u32 = WM_APP + 66;
 const WM_TB_SAMPLE: u32 = WM_APP + 67;
 const WM_TB_ZORDER_CHECK: u32 = WM_APP + 68;
 const WM_TB_QUIT: u32 = WM_APP + 69;
+const WM_TB_SET_LOCKED: u32 = WM_APP + 70;
+const WM_TB_POWER_RESUME: u32 = WM_APP + 71;
 
 // Right-click menu IDs
 const TCMD_STYLE_GLASS: usize = 4100;
@@ -119,6 +121,14 @@ impl TaskbarHandle {
 
     pub fn notify_sample(&self) {
         self.post(WM_TB_SAMPLE, 0, 0);
+    }
+
+    pub fn set_session_locked(&self, locked: bool) {
+        self.post(WM_TB_SET_LOCKED, if locked { 1 } else { 0 }, 0);
+    }
+
+    pub fn power_resume(&self) {
+        self.post(WM_TB_POWER_RESUME, 0, 0);
     }
 
     pub fn quit(&self) {
@@ -978,6 +988,7 @@ struct TaskbarRuntime {
     stop_flag: Arc<AtomicBool>,
     prefs: WidgetPrefs,
     visible: bool,
+    session_locked: bool,
     hidden_for_fullscreen: bool,
     fs_click_through: bool,
     light_taskbar: bool,
@@ -1172,6 +1183,28 @@ fn is_desktop_shell_window(hwnd: HWND) -> bool {
     class_name_matches(hwnd, &["Progman", "WorkerW", "Shell_TrayWnd"])
 }
 
+/// Known browser / media player window classes whose fullscreen mode is typically
+/// video playback (YouTube, Bilibili, PotPlayer, VLC, mpv, UWP Movies) rather than a 3D game.
+fn is_video_or_browser_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    class_name_matches(
+        hwnd,
+        &[
+            "Chrome_WidgetWin_1",
+            "MozillaWindowClass",
+            "ApplicationFrameWindow",
+            "PotPlayer64",
+            "PotPlayer",
+            "mpv",
+            "QWidget",
+            "MediaPlayerClassicW",
+            "WMPlayerApp",
+        ],
+    )
+}
+
 fn is_d3d_or_presentation_fullscreen() -> bool {
     use windows_sys::Win32::UI::Shell::{
         SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
@@ -1181,13 +1214,13 @@ fn is_d3d_or_presentation_fullscreen() -> bool {
     hr == 0 && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
 }
 
-/// Returns `(is_fullscreen_or_hidden, shell_overlay_active)`.
+/// Returns `(is_fullscreen_or_hidden, shell_overlay_active, is_video_or_browser_fs)`.
 /// Scoped strictly to the monitor hosting `Shell_TrayWnd` so secondary-monitor fullscreen
 /// apps never falsely hide or click-through the primary taskbar strip.
-fn inspect_shell_state(my_hwnd: HWND) -> (bool, bool) {
+fn inspect_shell_state(my_hwnd: HWND) -> (bool, bool, bool) {
     unsafe {
         let Some((tb, tb_rc)) = query_taskbar_rect() else {
-            return (false, false);
+            return (false, false, false);
         };
         let mon_rc = monitor_rect_for_window(tb).unwrap_or(RECT {
             left: 0,
@@ -1196,28 +1229,29 @@ fn inspect_shell_state(my_hwnd: HWND) -> (bool, bool) {
             bottom: GetSystemMetrics(SM_CYSCREEN).max(480),
         });
         if !IsWindowVisible(tb).as_bool() || tb_rc.top >= mon_rc.bottom - 4 {
-            return (true, false);
+            return (true, false, false);
         }
 
         let fg = GetForegroundWindow();
         if fg.0.is_null() || fg == my_hwnd || fg == tb {
-            return (false, false);
+            return (false, false, false);
         }
         if is_shell_overlay_window(fg) {
-            return (false, true);
+            return (false, true, false);
         }
         if is_desktop_shell_window(fg) || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
-            return (false, false);
+            return (false, false, false);
         }
 
         let tb_mon = MonitorFromWindow(tb, MONITOR_DEFAULTTONEAREST);
         let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         if fg_mon != tb_mon {
-            return (false, false);
+            return (false, false, false);
         }
 
+        let video_cls = is_video_or_browser_window(fg);
         if is_d3d_or_presentation_fullscreen() {
-            return (true, false);
+            return (true, false, video_cls);
         }
 
         let mut fr = RECT::default();
@@ -1227,10 +1261,10 @@ fn inspect_shell_state(my_hwnd: HWND) -> (bool, bool) {
                 && fr.right >= mon_rc.right
                 && fr.bottom >= mon_rc.bottom;
             if covers {
-                return (true, false);
+                return (true, false, video_cls);
             }
         }
-        (false, false)
+        (false, false, false)
     }
 }
 
@@ -1533,7 +1567,7 @@ impl TaskbarRuntime {
     }
 
     fn handle_tick(&mut self, check_shell_now: bool) -> TbWinAction {
-        if self.stop_flag.load(Ordering::Relaxed) || self.in_menu || !self.visible {
+        if self.stop_flag.load(Ordering::Relaxed) || self.in_menu || !self.visible || self.session_locked {
             return TbWinAction::default();
         }
 
@@ -1553,19 +1587,30 @@ impl TaskbarRuntime {
         }
         self.last_shell_check = now;
 
-        let (fs, overlay_active) = inspect_shell_state(self.hwnd);
-        if self.prefs.taskbar_hide_fullscreen {
+        let (fs, overlay_active, video_fs) = inspect_shell_state(self.hwnd);
+        let has_active_fps = {
+            let live = self
+                .state
+                .lock()
+                .map(|st| (st.metrics.valid & crate::metrics::FPS != 0) && st.metrics.fps > 0.5)
+                .unwrap_or(false);
+            live || self.fps_hold_until.is_some_and(|until| now < until)
+        };
+        // Hide in fullscreen either when user enabled Hide-Fullscreen, OR when in Game HUD mode
+        // watching fullscreen browser/media video with no active 3D game FPS.
+        let should_hide = fs && (self.prefs.taskbar_hide_fullscreen || (video_fs && !has_active_fps));
+        if should_hide || self.prefs.taskbar_hide_fullscreen {
             let mut act = TbWinAction::default();
             if self.fs_click_through {
                 self.fs_click_through = false;
                 act.click_through = Some(false);
             }
-            if fs != self.hidden_for_fullscreen {
-                self.hidden_for_fullscreen = fs;
-                act.show = Some(!fs);
-                act.render_now = !fs;
-                act.force_render = !fs;
-                act.reassert_topmost = !fs && !overlay_active;
+            if should_hide != self.hidden_for_fullscreen {
+                self.hidden_for_fullscreen = should_hide;
+                act.show = Some(!should_hide);
+                act.render_now = !should_hide;
+                act.force_render = !should_hide;
+                act.reassert_topmost = !should_hide && !overlay_active;
                 return act;
             }
             if self.hidden_for_fullscreen {
@@ -2165,6 +2210,55 @@ unsafe extern "system" fn taskbar_wnd_proc(
             apply_tb_action(hwnd, act);
             LRESULT(0)
         }
+        WM_TB_SET_LOCKED => {
+            let locked = wparam.0 != 0;
+            let act = TB_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        let rt = g.as_mut()?;
+                        rt.session_locked = locked;
+                        if locked {
+                            let _ = KillTimer(hwnd, TIMER_TASKBAR_ID);
+                            Some(TbWinAction::default())
+                        } else if rt.visible {
+                            rt.light_taskbar = query_system_light_taskbar();
+                            rt.last_render_key = None;
+                            SetTimer(hwnd, TIMER_TASKBAR_ID, 1000, None);
+                            Some(rt.handle_tick(true))
+                        } else {
+                            Some(TbWinAction::default())
+                        }
+                    })
+                    .unwrap_or_default()
+            });
+            apply_tb_action(hwnd, act);
+            LRESULT(0)
+        }
+        WM_TB_POWER_RESUME => {
+            let act = TB_RT.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| {
+                        let rt = g.as_mut()?;
+                        rt.session_locked = false;
+                        rt.hidden_for_fullscreen = false;
+                        rt.light_taskbar = query_system_light_taskbar();
+                        rt.last_render_key = None;
+                        if rt.visible {
+                            SetTimer(hwnd, TIMER_TASKBAR_ID, 1000, None);
+                            let mut a = rt.handle_tick(true);
+                            a.force_render = true;
+                            Some(a)
+                        } else {
+                            Some(TbWinAction::default())
+                        }
+                    })
+                    .unwrap_or_default()
+            });
+            apply_tb_action(hwnd, act);
+            LRESULT(0)
+        }
         WM_TB_QUIT => {
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
@@ -2256,6 +2350,7 @@ fn run_taskbar_thread(
         stop_flag,
         prefs,
         visible: start_visible,
+        session_locked: false,
         hidden_for_fullscreen: false,
         fs_click_through: false,
         light_taskbar: query_system_light_taskbar(),

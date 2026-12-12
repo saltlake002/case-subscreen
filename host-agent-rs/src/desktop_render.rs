@@ -97,31 +97,172 @@ struct Fonts {
     f13_mono: IDWriteTextFormat,
 }
 
-// Conservative bands shared by the four gauges. Coordinates are relative to
-// the body. Overlap deliberately includes the avionics spine and dot labels.
-fn dirty_band(old:&RenderSnapshot,new:&RenderSnapshot)->Option<(f32,f32)> {
-    let mut top=CONTENT_H;
-    let mut bottom=0.0f32;
-    let mut include=|a:f32,b:f32| { top=top.min(a); bottom=bottom.max(b); };
-    if new.page==4 {
-        if old.active_face!=new.active_face { include(430.0,805.0); }
-        if old.usb_port!=new.usb_port || old.sample_count!=new.sample_count { include(1020.0,1125.0); }
-        if old.cpu_source!=new.cpu_source || old.gpu_source!=new.gpu_source {include(1230.0,1565.0);}
-    } else {
-        use crate::metrics::*;
-        let (a,b)=(old.smooth.fields(),new.smooth.fields());
-        let mut changes=old.smooth.valid ^ new.smooth.valid;
-        for i in 0..a.len() { if a[i]!=b[i] {changes|=1<<i;} }
-        if changes & (FPS|FPS_1P_LOW)!=0 {include(0.0,415.0);}
-        if changes & (CPU_POWER_W|GPU_POWER_W)!=0 {include(0.0,CONTENT_H);}
-        if changes & (CPU_USAGE|CPU_TEMP|CPU_CLOCK_MHZ)!=0 || old.hist_cpu!=new.hist_cpu ||
-            old.cpu_alert_c!=new.cpu_alert_c || old.cpu_full!=new.cpu_full || old.cpu_short!=new.cpu_short {include(270.0,960.0);}
-        if changes & (GPU_USAGE|GPU_TEMP|GPU_CLOCK_MHZ)!=0 || old.hist_gpu!=new.hist_gpu ||
-            old.gpu_alert_c!=new.gpu_alert_c || old.gpu_full!=new.gpu_full || old.gpu_short!=new.gpu_short {include(750.0,1480.0);}
-        if new.page==3 && changes & (CPU_USAGE|GPU_USAGE)!=0 {include(455.0,1415.0);}
-        if changes & (VRAM_USED_GB|VRAM_TOTAL_GB|RAM_USED_GB|RAM_TOTAL_GB)!=0 {include(if new.page==2 {775.0} else {1380.0},CONTENT_H);}
+#[inline]
+fn vis_round(v: f32, ok: bool) -> i32 {
+    if ok && v.is_finite() { v.round() as i32 } else { i32::MIN }
+}
+
+#[inline]
+fn vis_scale(v: f32, ok: bool, mult: f32) -> i32 {
+    if ok && v.is_finite() { (v * mult).round() as i32 } else { i32::MIN }
+}
+
+#[inline]
+fn band_intersects(clip: (f32, f32), y_top: f32, y_bot: f32) -> bool {
+    y_bot > clip.0 && y_top < clip.1
+}
+
+fn matrix_hist_changed(old: &[f32; 60], new: &[f32; 60], red_above: f32) -> bool {
+    let q = |v: f32| -> u8 {
+        let vc = v.clamp(0.0, 100.0);
+        let mut rows = ((vc / 100.0) * 14.0).round() as i32;
+        if vc > 0.5 && rows < 1 {
+            rows = 1;
+        }
+        ((rows as u8) & 0x0F) | if vc >= red_above { 0x80 } else { 0 }
+    };
+    let start = old.len().saturating_sub(32);
+    old[start..].iter().zip(&new[start..]).any(|(&a, &b)| q(a) != q(b))
+}
+
+fn scope_hist_changed(old: &[f32; 60], new: &[f32; 60]) -> bool {
+    old.iter().zip(new.iter()).any(|(&a, &b)| {
+        (a.clamp(0.0, 100.0) * 2.0).round() as i32 != (b.clamp(0.0, 100.0) * 2.0).round() as i32
+    })
+}
+
+#[derive(Default)]
+struct DirtyBands {
+    items: [(f32, f32); 4],
+    len: usize,
+}
+
+impl DirtyBands {
+    fn include(&mut self, a: f32, b: f32) {
+        let a = a.clamp(0.0, CONTENT_H);
+        let b = b.clamp(0.0, CONTENT_H);
+        if b <= a {
+            return;
+        }
+        // Merge with any overlapping or near-adjacent band (within 10px)
+        let mut lo = a;
+        let mut hi = b;
+        let mut i = 0;
+        while i < self.len {
+            let (ia, ib) = self.items[i];
+            if hi + 10.0 >= ia && lo <= ib + 10.0 {
+                lo = lo.min(ia);
+                hi = hi.max(ib);
+                self.len -= 1;
+                self.items[i] = self.items[self.len];
+            } else {
+                i += 1;
+            }
+        }
+        if self.len < self.items.len() {
+            self.items[self.len] = (lo, hi);
+            self.len += 1;
+        } else {
+            // Merge into the nearest existing band if already full
+            let mut best = 0;
+            let mut best_gap = f32::MAX;
+            for idx in 0..self.len {
+                let (ia, ib) = self.items[idx];
+                let gap = (lo - ib).max(ia - hi).max(0.0);
+                if gap < best_gap {
+                    best_gap = gap;
+                    best = idx;
+                }
+            }
+            self.items[best].0 = self.items[best].0.min(lo);
+            self.items[best].1 = self.items[best].1.max(hi);
+        }
     }
-    (bottom>top).then_some((HEADER_H+top,HEADER_H+bottom))
+
+    fn as_slice(&self) -> &[(f32, f32)] {
+        &self.items[..self.len]
+    }
+}
+
+/// Computes minimal disjoint dirty Y-bands based strictly on *visible rendered output*.
+/// Sub-unit float jitter (e.g. 25.1W -> 25.4W) produces zero bands and skips WARP rendering.
+fn dirty_bands(old: &RenderSnapshot, new: &RenderSnapshot) -> DirtyBands {
+    let mut out = DirtyBands::default();
+    if new.page == 4 {
+        if old.active_face != new.active_face { out.include(430.0, 805.0); }
+        if old.usb_port != new.usb_port || old.sample_count != new.sample_count { out.include(1020.0, 1125.0); }
+        if old.cpu_source != new.cpu_source || old.gpu_source != new.gpu_source { out.include(1230.0, 1565.0); }
+        return out;
+    }
+
+    use crate::metrics::*;
+    let (om, nm) = (&old.smooth, &new.smooth);
+    let ok = |m: &Metrics, bit: u16| (m.valid & bit) != 0;
+
+    let old_has_fps = om.fps > 1.0;
+    let new_has_fps = nm.fps > 1.0;
+    let fps_changed = old_has_fps != new_has_fps
+        || (new_has_fps && (
+            vis_round(om.fps, ok(om, FPS)) != vis_round(nm.fps, ok(nm, FPS))
+                || vis_round(om.fps_1p_low, ok(om, FPS_1P_LOW)) != vis_round(nm.fps_1p_low, ok(nm, FPS_1P_LOW))
+                || vis_scale(1000.0 / om.fps.max(1.0), ok(om, FPS), 10.0)
+                    != vis_scale(1000.0 / nm.fps.max(1.0), ok(nm, FPS), 10.0)
+                || (new.page == 1 && vis_scale(om.fps, ok(om, FPS), 2.0) != vis_scale(nm.fps, ok(nm, FPS), 2.0))
+        ));
+
+    let cpu_w_changed = vis_round(om.cpu_power_w, ok(om, CPU_POWER_W)) != vis_round(nm.cpu_power_w, ok(nm, CPU_POWER_W));
+    let gpu_w_changed = vis_round(om.gpu_power_w, ok(om, GPU_POWER_W)) != vis_round(nm.gpu_power_w, ok(nm, GPU_POWER_W));
+    let tot_w_changed = vis_round(om.cpu_power_w + om.gpu_power_w, ok(om, CPU_POWER_W | GPU_POWER_W))
+        != vis_round(nm.cpu_power_w + nm.gpu_power_w, ok(nm, CPU_POWER_W | GPU_POWER_W));
+    let any_w_changed = cpu_w_changed || gpu_w_changed || tot_w_changed;
+
+    let temp_mult = if new.page == 1 { 4.0 } else { 1.0 }; // Braun ruler needle has 0.25°C precision
+    let cpu_temp_changed = vis_scale(om.cpu_temp, ok(om, CPU_TEMP), temp_mult) != vis_scale(nm.cpu_temp, ok(nm, CPU_TEMP), temp_mult)
+        || (om.cpu_temp >= old.cpu_alert_c) != (nm.cpu_temp >= new.cpu_alert_c)
+        || old.cpu_alert_c != new.cpu_alert_c;
+    let gpu_temp_changed = vis_scale(om.gpu_temp, ok(om, GPU_TEMP), temp_mult) != vis_scale(nm.gpu_temp, ok(nm, GPU_TEMP), temp_mult)
+        || (om.gpu_temp >= old.gpu_alert_c) != (nm.gpu_temp >= new.gpu_alert_c)
+        || old.gpu_alert_c != new.gpu_alert_c;
+
+    let cpu_usage_changed = vis_round(om.cpu_usage, ok(om, CPU_USAGE)) != vis_round(nm.cpu_usage, ok(nm, CPU_USAGE));
+    let gpu_usage_changed = vis_round(om.gpu_usage, ok(om, GPU_USAGE)) != vis_round(nm.gpu_usage, ok(nm, GPU_USAGE));
+    let cpu_clk_changed = vis_scale(om.cpu_clock_mhz / 1000.0, ok(om, CPU_CLOCK_MHZ), 100.0)
+        != vis_scale(nm.cpu_clock_mhz / 1000.0, ok(nm, CPU_CLOCK_MHZ), 100.0);
+    let gpu_clk_changed = vis_round(om.gpu_clock_mhz, ok(om, GPU_CLOCK_MHZ)) != vis_round(nm.gpu_clock_mhz, ok(nm, GPU_CLOCK_MHZ));
+
+    let ram_changed = vis_scale(om.ram_used_gb, ok(om, RAM_USED_GB), 10.0) != vis_scale(nm.ram_used_gb, ok(nm, RAM_USED_GB), 10.0)
+        || vis_round(om.ram_total_gb, ok(om, RAM_TOTAL_GB)) != vis_round(nm.ram_total_gb, ok(nm, RAM_TOTAL_GB));
+    let vram_changed = vis_scale(om.vram_used_gb, ok(om, VRAM_USED_GB), 10.0) != vis_scale(nm.vram_used_gb, ok(nm, VRAM_USED_GB), 10.0)
+        || vis_round(om.vram_total_gb, ok(om, VRAM_TOTAL_GB)) != vis_round(nm.vram_total_gb, ok(nm, VRAM_TOTAL_GB));
+
+    if fps_changed || (!new_has_fps && any_w_changed) {
+        out.include(0.0, if new.page == 2 { 332.0 } else { 410.0 });
+    }
+
+    if new.page == 2 {
+        // Matrix: isolate header/temp stats from the heavy 32x14 dot equalizers
+        let cpu_top_changed = cpu_temp_changed || cpu_usage_changed || cpu_clk_changed || cpu_w_changed || old.cpu_short != new.cpu_short;
+        let gpu_top_changed = gpu_temp_changed || gpu_usage_changed || gpu_clk_changed || gpu_w_changed || vram_changed || old.gpu_short != new.gpu_short;
+        if cpu_top_changed { out.include(350.0, 508.0); }
+        if matrix_hist_changed(&old.hist_cpu, &new.hist_cpu, 72.0) { out.include(510.0, 742.0); }
+        if gpu_top_changed { out.include(830.0, 988.0); }
+        if matrix_hist_changed(&old.hist_gpu, &new.hist_gpu, 80.0) { out.include(990.0, 1222.0); }
+        if ram_changed || vram_changed { out.include(1312.0, 1612.0); }
+        if any_w_changed { out.include(1620.0, CONTENT_H); }
+    } else {
+        let cpu_changed = cpu_temp_changed || cpu_usage_changed || cpu_clk_changed || cpu_w_changed
+            || old.cpu_full != new.cpu_full || old.cpu_short != new.cpu_short
+            || scope_hist_changed(&old.hist_cpu, &new.hist_cpu);
+        let gpu_changed = gpu_temp_changed || gpu_usage_changed || gpu_clk_changed || gpu_w_changed
+            || old.gpu_full != new.gpu_full || old.gpu_short != new.gpu_short
+            || scope_hist_changed(&old.hist_gpu, &new.hist_gpu);
+        if cpu_changed { out.include(325.0, 945.0); }
+        if gpu_changed { out.include(860.0, 1475.0); }
+        if new.page == 3 && (cpu_usage_changed || gpu_usage_changed) { out.include(455.0, 1415.0); }
+        if ram_changed || vram_changed { out.include(1390.0, 1715.0); }
+        if any_w_changed { out.include(1620.0, CONTENT_H); }
+    }
+    out
 }
 
 pub struct MonolithRenderer {
@@ -268,21 +409,34 @@ impl MonolithRenderer {
 
         unsafe {
             let key = (snap.page, snap.brightness, snap.accent_rgb, snap.demo_mode, snap.has_data, w, h);
-            let whole = force_full || self.chrome != Some(key);
-            let band = if whole {Some((0.0,LOGICAL_H))} else {
-                self.previous.as_ref().and_then(|old|dirty_band(old,snap))
+            let whole = force_full || self.chrome != Some(key) || self.previous.is_none();
+            let bands = if whole {
+                let mut b = DirtyBands::default();
+                b.items[0] = (0.0, LOGICAL_H);
+                b.len = 1;
+                b
+            } else {
+                self.previous.as_ref().map(|old| dirty_bands(old, snap)).unwrap_or_default()
             };
-            let Some((top,bottom))=band else {return false};
+            if bands.len == 0 {
+                return false;
+            }
             rt.BeginDraw();
             rt.SetTransform(&xform);
-            if !whole {
-                rt.PushAxisAlignedClip(&D2D_RECT_F {left:0.0, top, right:LOGICAL_W, bottom},
-                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+            if whole {
+                self.draw_frame(&rt, &brush, snap, true, (0.0, LOGICAL_H));
+            } else {
+                for &(a, b) in bands.as_slice() {
+                    let clip = (HEADER_H + a, HEADER_H + b);
+                    rt.PushAxisAlignedClip(
+                        &D2D_RECT_F { left: 0.0, top: clip.0, right: LOGICAL_W, bottom: clip.1 },
+                        windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                    self.draw_frame(&rt, &brush, snap, false, clip);
+                    rt.PopAxisAlignedClip();
+                }
             }
-            self.draw_frame(&rt, &brush, snap, whole);
-
-            if !whole { rt.PopAxisAlignedClip(); }
-            self.previous=Some(snap.clone());
+            self.previous = Some(snap.clone());
             self.chrome = Some(key);
             if rt.EndDraw(None, None).is_err() {
                 self.discard_target();
@@ -300,6 +454,7 @@ impl MonolithRenderer {
         brush: &ID2D1SolidColorBrush,
         snap: &RenderSnapshot,
         whole: bool,
+        clip: (f32, f32),
     ) {
         let bg = match snap.page {
             1 => COL_BG_BRAUN,
@@ -313,7 +468,7 @@ impl MonolithRenderer {
         match snap.page {
             0 => self.draw_swiss(rt, brush, snap),
             1 => self.draw_braun(rt, brush, snap),
-            2 => self.draw_matrix(rt, brush, snap),
+            2 => self.draw_matrix(rt, brush, snap, clip),
             3 => self.draw_avionics(rt, brush, snap),
             _ => self.draw_control(rt, brush, snap),
         }
@@ -330,7 +485,7 @@ impl MonolithRenderer {
 
         // Subtle machined titanium 1px hairline border + faint top edge sheen
         self.stroke_rect(rt, brush, 0.5, 0.5, LOGICAL_W - 1.0, LOGICAL_H - 1.0, COL_BORDER_HI, 1.0);
-        if whole {
+        if whole || clip.0 <= 2.0 {
             self.fill_rect(rt, brush, 18.0, 1.0, LOGICAL_W - 36.0, 1.0, COL_CARD_SHEEN);
         }
     }
@@ -1351,6 +1506,7 @@ impl MonolithRenderer {
         rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         snap: &RenderSnapshot,
+        clip: (f32, f32),
     ) {
         use crate::metrics::*;
         let m = &snap.smooth;
@@ -1363,45 +1519,47 @@ impl MonolithRenderer {
         let mono = &self.fonts.f13_mono;
 
         // Hero (monumental dot-matrix readout matching Swiss/Braun/Avionics vertical weight)
-        let sx_hero = mx + iw - 108.0;
-        if has_fps {
-            self.draw_label(rt, brush, mono, "FPS // ETW", mx, y0 + 26.0, 180.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
-            self.draw_label(rt, brush, mono, "LIVE // SYNC", mx, y0 + 26.0, iw, 22.0, COL_DIM, Align::Right, false, 1.0);
-            let num = format!("{}", m.reading(FPS, m.fps.round()));
-            self.draw_dot_text(rt, brush, mx, y0 + 74.0, &num, 15.5, 5.2, None, acc);
-            let low = if m.fps_1p_low > 1.0 {
-                format!("{}", m.reading(FPS_1P_LOW, m.fps_1p_low.round()))
+        if band_intersects(clip, y0, y0 + 332.0) {
+            let sx_hero = mx + iw - 108.0;
+            if has_fps {
+                self.draw_label(rt, brush, mono, "FPS // ETW", mx, y0 + 26.0, 180.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
+                self.draw_label(rt, brush, mono, "LIVE // SYNC", mx, y0 + 26.0, iw, 22.0, COL_DIM, Align::Right, false, 1.0);
+                let num = format!("{}", m.reading(FPS, m.fps.round()));
+                self.draw_dot_text(rt, brush, mx, y0 + 74.0, &num, 15.5, 5.2, None, acc);
+                let low = if m.fps_1p_low > 1.0 {
+                    format!("{}", m.reading(FPS_1P_LOW, m.fps_1p_low.round()))
+                } else {
+                    "--".to_string()
+                };
+                let ft = format!("{:.1}M", m.reading(FPS, 1000.0 / m.fps.max(1.0)));
+                self.draw_label(rt, brush, mono, "1%L", sx_hero, y0 + 78.0, 48.0, 20.0, COL_MUTED, Align::Left, false, 0.8);
+                self.draw_label(rt, brush, mono, &low, sx_hero, y0 + 78.0, 108.0, 20.0, COL_WHITE, Align::Right, false, 0.8);
+                self.draw_label(rt, brush, mono, "FT", sx_hero, y0 + 104.0, 48.0, 20.0, COL_MUTED, Align::Left, false, 0.8);
+                self.draw_label(rt, brush, mono, &ft, sx_hero, y0 + 104.0, 108.0, 20.0, COL_SILVER, Align::Right, false, 0.8);
+                self.draw_dot_text(rt, brush, mx + iw - 96.0, y0 + 140.0, "FPS", 5.6, 2.0, Some(0), acc);
+                self.draw_dot_bar(rt, brush, mx, y0 + 216.0, m.fps / 240.0, 4, 32, acc);
+                self.draw_label(rt, brush, mono, "0", mx, y0 + 270.0, 60.0, 20.0, COL_DIM, Align::Left, false, 0.8);
+                self.draw_label(rt, brush, mono, "120", mx, y0 + 270.0, iw, 20.0, COL_DIM, Align::Center, false, 0.8);
+                self.draw_label(rt, brush, mono, "240 FPS", mx, y0 + 270.0, iw, 20.0, COL_DIM, Align::Right, false, 0.8);
             } else {
-                "--".to_string()
-            };
-            let ft = format!("{:.1}M", m.reading(FPS, 1000.0 / m.fps.max(1.0)));
-            self.draw_label(rt, brush, mono, "1%L", sx_hero, y0 + 78.0, 48.0, 20.0, COL_MUTED, Align::Left, false, 0.8);
-            self.draw_label(rt, brush, mono, &low, sx_hero, y0 + 78.0, 108.0, 20.0, COL_WHITE, Align::Right, false, 0.8);
-            self.draw_label(rt, brush, mono, "FT", sx_hero, y0 + 104.0, 48.0, 20.0, COL_MUTED, Align::Left, false, 0.8);
-            self.draw_label(rt, brush, mono, &ft, sx_hero, y0 + 104.0, 108.0, 20.0, COL_SILVER, Align::Right, false, 0.8);
-            self.draw_dot_text(rt, brush, mx + iw - 96.0, y0 + 140.0, "FPS", 5.6, 2.0, Some(0), acc);
-            self.draw_dot_bar(rt, brush, mx, y0 + 216.0, m.fps / 240.0, 4, 32, acc);
-            self.draw_label(rt, brush, mono, "0", mx, y0 + 270.0, 60.0, 20.0, COL_DIM, Align::Left, false, 0.8);
-            self.draw_label(rt, brush, mono, "120", mx, y0 + 270.0, iw, 20.0, COL_DIM, Align::Center, false, 0.8);
-            self.draw_label(rt, brush, mono, "240 FPS", mx, y0 + 270.0, iw, 20.0, COL_DIM, Align::Right, false, 0.8);
-        } else {
-            self.draw_label(rt, brush, mono, "POWER // IDLE", mx, y0 + 26.0, 180.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
-            self.draw_label(rt, brush, mono, "PACKAGE DRAW", mx, y0 + 26.0, iw, 22.0, COL_DIM, Align::Right, false, 1.0);
-            let num = format!("{:.0}", m.total_power());
-            self.draw_dot_text(rt, brush, mx, y0 + 74.0, &num, 15.5, 5.2, None, acc);
-            let cw = format!("{}W", m.reading(CPU_POWER_W, m.cpu_power_w.round()));
-            let gw = format!("{}W", m.reading(GPU_POWER_W, m.gpu_power_w.round()));
-            self.draw_label(rt, brush, mono, "CPU", sx_hero, y0 + 78.0, 48.0, 20.0, COL_MUTED, Align::Left, false, 0.8);
-            self.draw_label(rt, brush, mono, &cw, sx_hero, y0 + 78.0, 108.0, 20.0, COL_WHITE, Align::Right, false, 0.8);
-            self.draw_label(rt, brush, mono, "GPU", sx_hero, y0 + 104.0, 48.0, 20.0, COL_MUTED, Align::Left, false, 0.8);
-            self.draw_label(rt, brush, mono, &gw, sx_hero, y0 + 104.0, 108.0, 20.0, COL_SILVER, Align::Right, false, 0.8);
-            self.draw_dot_text(rt, brush, mx + iw - 40.0, y0 + 127.0, "W", 7.5, 2.6, Some(0), acc);
-            self.draw_dot_bar(rt, brush, mx, y0 + 216.0, total / 400.0, 4, 32, acc);
-            self.draw_label(rt, brush, mono, "0", mx, y0 + 270.0, 60.0, 20.0, COL_DIM, Align::Left, false, 0.8);
-            self.draw_label(rt, brush, mono, "200", mx, y0 + 270.0, iw, 20.0, COL_DIM, Align::Center, false, 0.8);
-            self.draw_label(rt, brush, mono, "400 W", mx, y0 + 270.0, iw, 20.0, COL_DIM, Align::Right, false, 0.8);
+                self.draw_label(rt, brush, mono, "POWER // IDLE", mx, y0 + 26.0, 180.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
+                self.draw_label(rt, brush, mono, "PACKAGE DRAW", mx, y0 + 26.0, iw, 22.0, COL_DIM, Align::Right, false, 1.0);
+                let num = format!("{:.0}", m.total_power());
+                self.draw_dot_text(rt, brush, mx, y0 + 74.0, &num, 15.5, 5.2, None, acc);
+                let cw = format!("{}W", m.reading(CPU_POWER_W, m.cpu_power_w.round()));
+                let gw = format!("{}W", m.reading(GPU_POWER_W, m.gpu_power_w.round()));
+                self.draw_label(rt, brush, mono, "CPU", sx_hero, y0 + 78.0, 48.0, 20.0, COL_MUTED, Align::Left, false, 0.8);
+                self.draw_label(rt, brush, mono, &cw, sx_hero, y0 + 78.0, 108.0, 20.0, COL_WHITE, Align::Right, false, 0.8);
+                self.draw_label(rt, brush, mono, "GPU", sx_hero, y0 + 104.0, 48.0, 20.0, COL_MUTED, Align::Left, false, 0.8);
+                self.draw_label(rt, brush, mono, &gw, sx_hero, y0 + 104.0, 108.0, 20.0, COL_SILVER, Align::Right, false, 0.8);
+                self.draw_dot_text(rt, brush, mx + iw - 40.0, y0 + 127.0, "W", 7.5, 2.6, Some(0), acc);
+                self.draw_dot_bar(rt, brush, mx, y0 + 216.0, total / 400.0, 4, 32, acc);
+                self.draw_label(rt, brush, mono, "0", mx, y0 + 270.0, 60.0, 20.0, COL_DIM, Align::Left, false, 0.8);
+                self.draw_label(rt, brush, mono, "200", mx, y0 + 270.0, iw, 20.0, COL_DIM, Align::Center, false, 0.8);
+                self.draw_label(rt, brush, mono, "400 W", mx, y0 + 270.0, iw, 20.0, COL_DIM, Align::Right, false, 0.8);
+            }
+            self.draw_dotted_rule(rt, brush, mx, y0 + 324.0, iw);
         }
-        self.draw_dotted_rule(rt, brush, mx, y0 + 324.0, iw);
 
         // CPU / GPU
         let blocks = [
@@ -1418,48 +1576,58 @@ impl MonolithRenderer {
         ];
         for (b, title, meta, temp, tmask, alert, (k1, v1), (k2, v2), hist, red_above, caption) in blocks.iter() {
             let by = y0 + *b;
-            self.draw_label(rt, brush, mono, title, mx, by, 220.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
-            self.draw_label(rt, brush, mono, meta, mx, by, iw, 22.0, COL_SILVER, Align::Right, false, 1.0);
-            let alarm = *temp >= *alert;
-            let s = format!("{}°C", m.reading(*tmask, temp.round()));
-            let a = if alarm { Some(0) } else { s.chars().position(|c| c == '°') };
-            self.draw_dot_text(rt, brush, mx, by + 44.0, &s, 8.5, 3.2, a, if alarm { COL_RED } else { acc });
-            let sx = mx + iw - 126.0;
-            self.draw_label(rt, brush, mono, k1, sx, by + 56.0, 62.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
-            self.draw_label(rt, brush, mono, v1, sx, by + 56.0, 126.0, 22.0, COL_WHITE, Align::Right, false, 0.8);
-            self.draw_label(rt, brush, mono, k2, sx, by + 86.0, 62.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
-            self.draw_label(rt, brush, mono, v2, sx, by + 86.0, 126.0, 22.0, if alarm && *k2 == "TCTL" { COL_RED } else { COL_SILVER }, Align::Right, false, 0.8);
-            self.draw_dot_hist(rt, brush, mx, by + 158.0, &hist[..], *red_above, acc);
-            self.draw_label(rt, brush, mono, caption, mx, by + 398.0, iw, 22.0, COL_DIM, Align::Left, false, 0.6);
-            self.draw_dotted_rule(rt, brush, mx, by + 448.0, iw);
+            if band_intersects(clip, by - 4.0, by + 150.0) {
+                self.draw_label(rt, brush, mono, title, mx, by, 220.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
+                self.draw_label(rt, brush, mono, meta, mx, by, iw, 22.0, COL_SILVER, Align::Right, false, 1.0);
+                let alarm = *temp >= *alert;
+                let s = format!("{}°C", m.reading(*tmask, temp.round()));
+                let a = if alarm { Some(0) } else { s.chars().position(|c| c == '°') };
+                self.draw_dot_text(rt, brush, mx, by + 44.0, &s, 8.5, 3.2, a, if alarm { COL_RED } else { acc });
+                let sx = mx + iw - 126.0;
+                self.draw_label(rt, brush, mono, k1, sx, by + 56.0, 62.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
+                self.draw_label(rt, brush, mono, v1, sx, by + 56.0, 126.0, 22.0, COL_WHITE, Align::Right, false, 0.8);
+                self.draw_label(rt, brush, mono, k2, sx, by + 86.0, 62.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
+                self.draw_label(rt, brush, mono, v2, sx, by + 86.0, 126.0, 22.0, if alarm && *k2 == "TCTL" { COL_RED } else { COL_SILVER }, Align::Right, false, 0.8);
+            }
+            if band_intersects(clip, by + 152.0, by + 388.0) {
+                self.draw_dot_hist(rt, brush, mx, by + 158.0, &hist[..], *red_above, acc);
+            }
+            if band_intersects(clip, by + 390.0, by + 456.0) {
+                self.draw_label(rt, brush, mono, caption, mx, by + 398.0, iw, 22.0, COL_DIM, Align::Left, false, 0.6);
+                self.draw_dotted_rule(rt, brush, mx, by + 448.0, iw);
+            }
         }
 
         // Memory
-        let ram_f = if m.ram_total_gb > 0.1 { m.ram_used_gb / m.ram_total_gb } else { 0.0 };
-        let vram_f = if m.vram_total_gb > 0.1 { m.vram_used_gb / m.vram_total_gb } else { 0.0 };
-        let mem = [
-            (1320.0, format!("RAM // {:.1} / {:.0} GB", m.reading(RAM_USED_GB, m.ram_used_gb), m.reading(RAM_TOTAL_GB, m.ram_total_gb)), ram_f, RAM_USED_GB | RAM_TOTAL_GB, 32usize),
-            (1464.0, format!("VRAM // {:.1} / {:.0} GB", m.reading(VRAM_USED_GB, m.vram_used_gb), m.reading(VRAM_TOTAL_GB, m.vram_total_gb)), vram_f, VRAM_USED_GB | VRAM_TOTAL_GB, 30usize),
-        ];
-        for (b, label, f, mask, red_from) in mem.iter() {
-            let by = y0 + *b;
-            self.draw_label(rt, brush, mono, label, mx, by, 300.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
-            self.draw_text(rt, brush, &self.fonts.f16_semi, &format!("{}%", m.reading(*mask, (f * 100.0).round())), mx, by - 2.0, iw, 24.0, COL_WHITE, Align::Right, false);
-            self.draw_dot_bar(rt, brush, mx, by + 42.0, *f, 3, *red_from, acc);
+        if band_intersects(clip, y0 + 1312.0, y0 + 1622.0) {
+            let ram_f = if m.ram_total_gb > 0.1 { m.ram_used_gb / m.ram_total_gb } else { 0.0 };
+            let vram_f = if m.vram_total_gb > 0.1 { m.vram_used_gb / m.vram_total_gb } else { 0.0 };
+            let mem = [
+                (1320.0, format!("RAM // {:.1} / {:.0} GB", m.reading(RAM_USED_GB, m.ram_used_gb), m.reading(RAM_TOTAL_GB, m.ram_total_gb)), ram_f, RAM_USED_GB | RAM_TOTAL_GB, 32usize),
+                (1464.0, format!("VRAM // {:.1} / {:.0} GB", m.reading(VRAM_USED_GB, m.vram_used_gb), m.reading(VRAM_TOTAL_GB, m.vram_total_gb)), vram_f, VRAM_USED_GB | VRAM_TOTAL_GB, 30usize),
+            ];
+            for (b, label, f, mask, red_from) in mem.iter() {
+                let by = y0 + *b;
+                self.draw_label(rt, brush, mono, label, mx, by, 300.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
+                self.draw_text(rt, brush, &self.fonts.f16_semi, &format!("{}%", m.reading(*mask, (f * 100.0).round())), mx, by - 2.0, iw, 24.0, COL_WHITE, Align::Right, false);
+                self.draw_dot_bar(rt, brush, mx, by + 42.0, *f, 3, *red_from, acc);
+            }
+            self.draw_dotted_rule(rt, brush, mx, y0 + 1616.0, iw);
         }
 
-        self.draw_dotted_rule(rt, brush, mx, y0 + 1616.0, iw);
         // Dot-matrix CPU / GPU power split strip
-        let cf = if total > 0.5 { (m.cpu_power_w / total).clamp(0.0, 1.0) } else { 0.5 };
-        let cpu_dots = (cf * 38.0).round() as usize;
-        for col_i in 0..38 {
-            let c = if col_i < cpu_dots { COL_WHITE } else { acc };
-            self.fill_circle(rt, brush, mx + 5.0 + col_i as f32 * 10.0, y0 + 1662.0, 3.2, c);
+        if band_intersects(clip, y0 + 1618.0, y0 + CONTENT_H) {
+            let cf = if total > 0.5 { (m.cpu_power_w / total).clamp(0.0, 1.0) } else { 0.5 };
+            let cpu_dots = (cf * 38.0).round() as usize;
+            for col_i in 0..38 {
+                let c = if col_i < cpu_dots { COL_WHITE } else { acc };
+                self.fill_circle(rt, brush, mx + 5.0 + col_i as f32 * 10.0, y0 + 1662.0, 3.2, c);
+            }
+            self.draw_label(rt, brush, mono, "TOTAL POWER // PACKAGE", mx, y0 + 1702.0, 260.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
+            let psub = format!("CPU {}W  /  GPU {}W", m.reading(CPU_POWER_W, m.cpu_power_w.round()), m.reading(GPU_POWER_W, m.gpu_power_w.round()));
+            self.draw_label(rt, brush, mono, &psub, mx, y0 + 1736.0, 260.0, 22.0, COL_DIM, Align::Left, false, 1.0);
+            self.draw_value(rt, brush, &self.fonts.f44, &format!("{:.0}", m.total_power()), &self.fonts.f20, "W", mx + iw, y0 + 1694.0, COL_WHITE, COL_MUTED, 4.0, false, true);
         }
-        self.draw_label(rt, brush, mono, "TOTAL POWER // PACKAGE", mx, y0 + 1702.0, 260.0, 22.0, COL_MUTED, Align::Left, false, 1.0);
-        let psub = format!("CPU {}W  /  GPU {}W", m.reading(CPU_POWER_W, m.cpu_power_w.round()), m.reading(GPU_POWER_W, m.gpu_power_w.round()));
-        self.draw_label(rt, brush, mono, &psub, mx, y0 + 1736.0, 260.0, 22.0, COL_DIM, Align::Left, false, 1.0);
-        self.draw_value(rt, brush, &self.fonts.f44, &format!("{:.0}", m.total_power()), &self.fonts.f20, "W", mx + iw, y0 + 1694.0, COL_WHITE, COL_MUTED, 4.0, false, true);
     }
 
     fn draw_dotted_rule(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, y: f32, w: f32) {
@@ -1848,7 +2016,7 @@ mod tests {
                     let s = (w as f32 / LOGICAL_W).min(h as f32 / LOGICAL_H);
                     rt.BeginDraw();
                     rt.SetTransform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 });
-                    r.draw_frame(&rt, &brush, &snap, true);
+                    r.draw_frame(&rt, &brush, &snap, true, (0.0, LOGICAL_H));
                     rt.EndDraw(None, None).unwrap();
 
                     let path = format!("{}/{}_{}.png", dir, name, w);
@@ -1874,6 +2042,27 @@ mod tests {
             drop(r);
             drop(wic);
             CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn matrix_dirty_bands_skip_subpixel_jitter_and_equalizers_on_power_tick() {
+        let base = preview_snapshot(2, false);
+        // 1) Sub-watt float jitter that rounds to the same displayed watt produces zero dirty bands
+        let mut jitter = base.clone();
+        jitter.smooth.cpu_power_w += 0.18;
+        jitter.smooth.gpu_power_w -= 0.14;
+        jitter.hist_cpu[59] += 0.3; // stays within same 14-row equalizer bucket
+        assert_eq!(dirty_bands(&base, &jitter).len, 0);
+
+        // 2) Real 1W power change on Matrix updates Hero + CPU header + Bottom Power, NOT equalizers
+        let mut pwr = base.clone();
+        pwr.smooth.cpu_power_w += 2.0;
+        let bands = dirty_bands(&base, &pwr);
+        assert!(bands.len >= 2);
+        for &(a, b) in bands.as_slice() {
+            assert!(!band_intersects((a, b), 514.0, 724.0), "CPU equalizer unexpectedly dirtied by power tick: ({a}, {b})");
+            assert!(!band_intersects((a, b), 994.0, 1204.0), "GPU equalizer unexpectedly dirtied by power tick: ({a}, {b})");
         }
     }
 }

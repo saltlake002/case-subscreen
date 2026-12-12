@@ -310,6 +310,16 @@ impl AmdPawnIoReader {
         }
     }
 
+    /// Clears RAPL energy and APERF/MPERF delta baselines after S3/Modern Standby resume
+    /// so the first post-wake sample never emits a counter-wrap power or clock spike.
+    pub fn reset_baselines(&mut self) {
+        self.prev_energy_time = None;
+        self.last_power_w = f32::NAN;
+        for core in &mut self.cores {
+            core.initialized = false;
+        }
+    }
+
     fn read_temp_c(&mut self) -> f32 {
         let Some(raw) = self.read_smn(SMN_THM_TCON_CUR_TMP) else {
             return f32::NAN;
