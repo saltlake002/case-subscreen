@@ -41,6 +41,13 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# Test-only: offscreen WIC render target + PNG encoder for `cargo test export_ui_preview -- --ignored`.
+windows = { version = "0.58", features = [
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com_StructuredStorage",
+] }
+
 [profile.release]
 opt-level = "z"
 lto = true

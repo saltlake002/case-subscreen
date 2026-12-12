@@ -68,9 +68,9 @@ pub fn flush_on_exit() {
 
 pub const LOGICAL_W: f32 = 440.0;
 pub const LOGICAL_H: f32 = 1920.0;
-pub const HEADER_H: f32 = 76.0;
+pub const HEADER_H: f32 = 0.0;
 pub const FOOTER_H: f32 = 76.0;
-pub const CONTENT_H: f32 = LOGICAL_H - HEADER_H - FOOTER_H; // 1768.0
+pub const CONTENT_H: f32 = LOGICAL_H - HEADER_H - FOOTER_H; // 1844.0
 pub const HISTORY_LEN: usize = 60;
 
 pub const ACCENT_PRESETS: [(u32, &str); 5] = [

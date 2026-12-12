@@ -321,6 +321,7 @@ struct WidgetRuntime {
     in_menu: bool,
     dirty_save_since: Option<Instant>,
     timer_active: bool,
+    telemetry_paint: bool,
 }
 
 thread_local! {
@@ -526,7 +527,8 @@ impl WidgetRuntime {
             sample_count: st.sample_count,
         };
 
-        if self.renderer.render(self.hwnd, w, h, &snap) && self.last_sample_count == st.sample_count && self.last_painted_sample != st.sample_count {
+        let force_full = !std::mem::replace(&mut self.telemetry_paint, false);
+        if self.renderer.render(self.hwnd, w, h, &snap, force_full) && self.last_sample_count == st.sample_count && self.last_painted_sample != st.sample_count {
             if let Some(t)=st.sampled_at {
                 st.timings.lock().unwrap_or_else(|e|e.into_inner()).painted.push(t.elapsed());
             }
@@ -570,7 +572,7 @@ impl WidgetRuntime {
         // 2. Interactive controls on Page 4 (05 / CONTROL)
         if self.prefs.page == 4 {
             let cy = ly - HEADER_H;
-            if (24.0..=416.0).contains(&lx) && (204.0..=260.0).contains(&cy) {
+            if (24.0..=416.0).contains(&lx) && (204.0..=264.0).contains(&cy) {
                 self.dragging_slider = true;
                 let frac = ((lx - 32.0) / 376.0).clamp(0.0, 1.0);
                 let pct = (15.0 + frac * 85.0).round() as u8;
@@ -578,7 +580,7 @@ impl WidgetRuntime {
                 act.capture = Some(true);
                 return (true, act);
             }
-            if (286.0..=370.0).contains(&cy) {
+            if (300.0..=392.0).contains(&cy) {
                 let presets = [15u8, 45, 75, 100];
                 for (i, &pct) in presets.iter().enumerate() {
                     let bx = 32.0 + i as f32 * 96.0;
@@ -591,12 +593,12 @@ impl WidgetRuntime {
                 let col = (i % 2) as f32;
                 let row = (i / 2) as f32;
                 let bx = 32.0 + col * 194.0;
-                let by = 498.0 + row * 126.0;
-                if lx >= bx && lx <= bx + 182.0 && cy >= by && cy <= by + 114.0 {
+                let by = 516.0 + row * 130.0;
+                if lx >= bx && lx <= bx + 182.0 && cy >= by && cy <= by + 118.0 {
                     return (true, self.plan_page(i as u8, true));
                 }
             }
-            if (332.0..=412.0).contains(&lx) && (860.0..=910.0).contains(&cy) {
+            if (332.0..=412.0).contains(&lx) && (890.0..=944.0).contains(&cy) {
                 let next = !self.state.lock().unwrap_or_else(|e| e.into_inner()).demo_mode;
                 let _ = self.tx.send(ControlCmd::SetDemo(next));
                 return (true, WinAction { invalidate: true, ..Default::default() });
@@ -673,7 +675,14 @@ unsafe extern "system" fn widget_wnd_proc(
                 let need_inv = WIDGET_RT.with(|cell| {
                     cell.try_borrow_mut()
                         .ok()
-                        .and_then(|mut g| g.as_mut().map(|rt| rt.handle_tick()))
+                        .and_then(|mut g| {
+                            let rt = g.as_mut()?;
+                            let inv = rt.handle_tick();
+                            if inv {
+                                rt.telemetry_paint = true;
+                            }
+                            Some(inv)
+                        })
                         .unwrap_or(false)
                 });
                 if need_inv {
@@ -689,7 +698,11 @@ unsafe extern "system" fn widget_wnd_proc(
                     .and_then(|mut g| {
                         let rt = g.as_mut()?;
                         rt.ensure_timer();
-                        Some(rt.handle_tick())
+                        let inv = rt.handle_tick();
+                        if inv {
+                            rt.telemetry_paint = true;
+                        }
+                        Some(inv)
                     })
                     .unwrap_or(false)
             });
@@ -1130,6 +1143,7 @@ fn run_widget_thread(
             in_menu: false,
             dirty_save_since: None,
             timer_active: true,
+            telemetry_paint: false,
         };
         runtime.sync_shared_flags();
 
