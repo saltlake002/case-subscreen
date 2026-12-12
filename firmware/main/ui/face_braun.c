@@ -109,7 +109,7 @@ static void on_ruler_draw_post(lv_event_t *e)
         ld.color = is_hot ? UI_COLOR_RED
                  : is_major ? UI_COLOR_WHITE
                  : is_mid ? UI_COLOR_MUTED
-                 : lv_color_hex(0x303030);
+                 : UI_COLOR_RULE;
         lv_draw_line(layer, &ld);
     }
 

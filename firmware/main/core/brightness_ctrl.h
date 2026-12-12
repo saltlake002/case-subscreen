@@ -14,9 +14,14 @@ extern "C" {
 uint8_t brightness_ctrl_load_initial(void);
 
 /**
- * @brief 立即调整屏幕背光并标记延迟写入 NVS（避免拖动滑块频繁擦写 Flash）。
+ * @brief 平滑调整屏幕背光并标记延迟写入 NVS（避免拖动滑块频繁擦写 Flash）。
  */
 esp_err_t brightness_ctrl_set(uint8_t percent);
+
+/**
+ * @brief 零延迟立即调整背光（用于手指拖动滑块实时跟手）。
+ */
+esp_err_t brightness_ctrl_set_immediate(uint8_t percent);
 
 /**
  * @brief 获取当前亮度百分比。

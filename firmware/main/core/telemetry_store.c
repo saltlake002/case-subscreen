@@ -41,7 +41,7 @@ static inline float clampf(float v, float lo, float hi)
 static inline float lerp_exp(float curr, float target, float alpha)
 {
     const float diff = target - curr;
-    if (fabsf(diff) < 0.05f) {
+    if (fabsf(diff) < 0.03f) {
         return target;
     }
     return curr + diff * alpha;
@@ -180,11 +180,11 @@ void telemetry_store_set_demo_forced(bool enable)
 void telemetry_store_tick(float dt_sec)
 {
     if (dt_sec <= 0.0f || dt_sec > 0.5f) {
-        dt_sec = 0.033f;
+        dt_sec = 0.0167f;
     }
     const int64_t now = esp_timer_get_time();
-    // 指数平滑系数：时间常数 ~0.16s，30Hz 下 alpha ≈ 0.19，数据从 1Hz 采样丝滑过渡
-    const float alpha = 1.0f - expf(-dt_sec / 0.16f);
+    // 指数平滑系数：时间常数 ~0.14s，60Hz 下丝滑过渡且响应干脆
+    const float alpha = 1.0f - expf(-dt_sec / 0.14f);
 
     portENTER_CRITICAL(&s_lock);
     s_demo_phase += dt_sec;

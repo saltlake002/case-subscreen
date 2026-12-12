@@ -5,6 +5,7 @@ idf_component_register(
         "core/brightness_ctrl.c"
         "comm/protocol.c"
         "comm/usb_link.c"
+        "comm/usb_ota.c"
         "ui/ui_manager.c"
         "ui/face_swiss.c"
         "ui/face_braun.c"
@@ -15,5 +16,5 @@ idf_component_register(
         "ui/fonts/font_monolith_96.c"
         "ui/fonts/font_monolith_44.c"
     INCLUDE_DIRS "."
-    REQUIRES bsp_display bsp_touch nvs_flash esp_timer freertos lvgl esp_lvgl_port esp_tinyusb
+    REQUIRES bsp_display bsp_touch nvs_flash esp_timer freertos lvgl esp_lvgl_port esp_tinyusb app_update mbedtls
 )

@@ -91,7 +91,7 @@ static void on_spine_draw_post(lv_event_t *e)
         ld.p2.x = x0 + HUD_SPINE_W;
         ld.p2.y = y0 + y;
         ld.width = major ? 2 : 1;
-        ld.color = major ? UI_COLOR_MUTED : lv_color_hex(0x26262A);
+        ld.color = major ? UI_COLOR_MUTED : UI_COLOR_RULE;
         lv_draw_line(layer, &ld);
     }
 
@@ -197,9 +197,9 @@ void face_avionics_create(lv_obj_t *parent)
     lv_obj_t *spine_bg = lv_obj_create(parent);
     lv_obj_set_pos(spine_bg, 0, 0);
     lv_obj_set_size(spine_bg, HUD_SPINE_W, UI_CONTENT_H);
-    lv_obj_set_style_bg_color(spine_bg, lv_color_hex(0x08080A), 0);
+    lv_obj_set_style_bg_color(spine_bg, UI_COLOR_BG_PURE, 0);
     lv_obj_set_style_bg_opa(spine_bg, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(spine_bg, lv_color_hex(0x242428), 0);
+    lv_obj_set_style_border_color(spine_bg, UI_COLOR_RULE, 0);
     lv_obj_set_style_border_width(spine_bg, 1, 0);
     lv_obj_set_style_border_side(spine_bg, LV_BORDER_SIDE_RIGHT, 0);
     lv_obj_set_style_radius(spine_bg, 0, 0);
@@ -209,7 +209,7 @@ void face_avionics_create(lv_obj_t *parent)
     for (int32_t y = 24; y < UI_CONTENT_H - 40; y += 160) {
         char num[8];
         snprintf(num, sizeof(num), "%03d", (int)((y - 24) / 8));
-        lv_obj_t *tl = ui_create_label(spine_bg, num, &lv_font_montserrat_14, lv_color_hex(0x4A4A52), 1);
+        lv_obj_t *tl = ui_create_label(spine_bg, num, &lv_font_montserrat_14, UI_COLOR_DIM, 1);
         lv_obj_set_pos(tl, 12, y - 8);
     }
 

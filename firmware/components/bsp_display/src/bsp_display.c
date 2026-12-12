@@ -6,6 +6,8 @@
 #include "bsp_display.h"
 #include "bsp_pins.h"
 
+#include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <string.h>
 
@@ -123,6 +125,9 @@ static uint8_t *s_fb[FB_COUNT] = {0};
 static uint8_t *s_lv_buf = NULL;
 static const size_t s_fb_bytes = (size_t)BSP_LCD_H_RES * BSP_LCD_V_RES * FL51277_BPP;
 static uint8_t s_brightness = 0;
+static bool s_sleeping = false;
+static atomic_bool s_rot180 = false;
+static bool s_fade_installed = false;
 
 static volatile uint32_t s_vsync_count = 0;
 static StaticSemaphore_t s_vsync_sem_buf;
@@ -210,6 +215,7 @@ static esp_err_t ppa_copy_rect(const uint8_t *src, uint8_t *dst, const lv_area_t
         return ESP_OK;
     }
 
+    const bool r180 = atomic_load(&s_rot180);
     const ppa_srm_oper_config_t cfg = {
         .in = {
             .buffer = src,
@@ -226,11 +232,11 @@ static esp_err_t ppa_copy_rect(const uint8_t *src, uint8_t *dst, const lv_area_t
             .buffer_size = s_fb_bytes,
             .pic_w = BSP_LCD_H_RES,
             .pic_h = BSP_LCD_V_RES,
-            .block_offset_x = (uint32_t)a.x1,
-            .block_offset_y = (uint32_t)a.y1,
+            .block_offset_x = r180 ? (uint32_t)((int32_t)BSP_LCD_H_RES - 1 - a.x2) : (uint32_t)a.x1,
+            .block_offset_y = r180 ? (uint32_t)((int32_t)BSP_LCD_V_RES - 1 - a.y2) : (uint32_t)a.y1,
             .srm_cm = PPA_SRM_COLOR_MODE_RGB888,
         },
-        .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
+        .rotation_angle = r180 ? PPA_SRM_ROTATION_ANGLE_180 : PPA_SRM_ROTATION_ANGLE_0,
         .scale_x = 1.0f,
         .scale_y = 1.0f,
         .mode = PPA_TRANS_MODE_BLOCKING,
@@ -333,20 +339,69 @@ static esp_err_t backlight_init(void)
         .hpoint = 0,
     };
     ESP_RETURN_ON_ERROR(ledc_channel_config(&ccfg), TAG, "背光 PWM 通道初始化失败");
+    if (!s_fade_installed) {
+        esp_err_t fr = ledc_fade_func_install(0);
+        if (fr == ESP_OK || fr == ESP_ERR_INVALID_STATE) {
+            s_fade_installed = true;
+        }
+    }
     s_brightness = 0;
     return ESP_OK;
 }
 
-esp_err_t bsp_display_set_brightness(uint8_t percent)
+// CIE 1931 人眼感知亮度曲线（0%->0，1..100% 平滑映射到 10-bit 占空比，低亮段极其细腻）
+static uint32_t percent_to_cie_duty(uint8_t percent)
+{
+    if (percent == 0) {
+        return 0;
+    }
+    if (percent >= 100) {
+        return BL_LEDC_MAX_DUTY;
+    }
+    const float L = (float)percent;
+    float y = 0.0f;
+    if (L <= 8.0f) {
+        y = L / 903.3f;
+    } else {
+        const float f = (L + 16.0f) / 116.0f;
+        y = f * f * f;
+    }
+    uint32_t duty = (uint32_t)lroundf(y * (float)BL_LEDC_MAX_DUTY);
+    if (duty < 4U) {
+        duty = 4U; // 保证 SY7200 极低亮度档稳定点亮不灭灯
+    }
+    if (duty > BL_LEDC_MAX_DUTY) {
+        duty = BL_LEDC_MAX_DUTY;
+    }
+    return duty;
+}
+
+static esp_err_t apply_backlight_duty(uint32_t duty, uint32_t fade_ms, bool wait_done)
+{
+    if (s_fade_installed && fade_ms > 0) {
+        return ledc_set_fade_time_and_start(
+            BL_LEDC_MODE, BL_LEDC_CHANNEL, duty, (int)fade_ms,
+            wait_done ? LEDC_FADE_WAIT_DONE : LEDC_FADE_NO_WAIT);
+    }
+    ESP_RETURN_ON_ERROR(ledc_set_duty(BL_LEDC_MODE, BL_LEDC_CHANNEL, duty), TAG, "设置背光占空比失败");
+    return ledc_update_duty(BL_LEDC_MODE, BL_LEDC_CHANNEL);
+}
+
+esp_err_t bsp_display_fade_brightness(uint8_t percent, uint32_t fade_ms)
 {
     if (percent > 100) {
         percent = 100;
     }
-    const uint32_t duty = (uint32_t)percent * BL_LEDC_MAX_DUTY / 100U;
-    ESP_RETURN_ON_ERROR(ledc_set_duty(BL_LEDC_MODE, BL_LEDC_CHANNEL, duty), TAG, "设置背光占空比失败");
-    ESP_RETURN_ON_ERROR(ledc_update_duty(BL_LEDC_MODE, BL_LEDC_CHANNEL), TAG, "更新背光占空比失败");
     s_brightness = percent;
-    return ESP_OK;
+    if (s_sleeping) {
+        return ESP_OK;
+    }
+    return apply_backlight_duty(percent_to_cie_duty(percent), fade_ms, false);
+}
+
+esp_err_t bsp_display_set_brightness(uint8_t percent)
+{
+    return bsp_display_fade_brightness(percent, 180);
 }
 
 uint8_t bsp_display_get_brightness(void)
@@ -354,14 +409,58 @@ uint8_t bsp_display_get_brightness(void)
     return s_brightness;
 }
 
+esp_err_t bsp_display_set_sleep(bool sleep)
+{
+    if (sleep == s_sleeping) {
+        return ESP_OK;
+    }
+    if (sleep) {
+        s_sleeping = true;
+        (void)apply_backlight_duty(0, 320, true);
+        if (s_panel != NULL) {
+            (void)esp_lcd_panel_disp_on_off(s_panel, false);
+        }
+        ESP_LOGI(TAG, "屏幕已进入零漏光睡眠（DISPOFF + 背光平滑淡出）");
+    } else {
+        s_sleeping = false;
+        if (s_panel != NULL) {
+            (void)esp_lcd_panel_disp_on_off(s_panel, true);
+        }
+        const uint8_t target = (s_brightness >= 5) ? s_brightness : 45U;
+        (void)apply_backlight_duty(percent_to_cie_duty(target), 320, false);
+        ESP_LOGI(TAG, "屏幕已唤醒（目标亮度 %u%% 平滑淡入）", target);
+    }
+    return ESP_OK;
+}
+
+bool bsp_display_is_sleeping(void)
+{
+    return s_sleeping;
+}
+
+void bsp_display_set_rotation_180(bool rot180)
+{
+    if (atomic_exchange(&s_rot180, rot180) != rot180) {
+        s_force_full = 2;
+        ESP_LOGI(TAG, "屏幕方向已切换为 %s（PPA 硬件零开销）", rot180 ? "180° 倒装" : "0° 正装");
+    }
+}
+
+bool bsp_display_get_rotation_180(void)
+{
+    return atomic_load(&s_rot180);
+}
+
 uint32_t bsp_display_get_vsync_count(void)
 {
     return s_vsync_count;
 }
 
-esp_err_t bsp_display_init(uint8_t initial_brightness_pct, lv_display_t **out_disp)
+esp_err_t bsp_display_init(uint8_t initial_brightness_pct, bool initial_rot180, lv_display_t **out_disp)
 {
     ESP_RETURN_ON_FALSE(out_disp != NULL, ESP_ERR_INVALID_ARG, TAG, "out_disp 为空");
+    atomic_store(&s_rot180, initial_rot180);
+    s_sleeping = false;
 
     // 1. 先灭背光
     ESP_RETURN_ON_ERROR(backlight_init(), TAG, "背光初始化失败");
@@ -489,12 +588,13 @@ esp_err_t bsp_display_init(uint8_t initial_brightness_pct, lv_display_t **out_di
     }
     ESP_RETURN_ON_FALSE(disp != NULL, ESP_ERR_NO_MEM, TAG, "创建 LVGL 显示失败");
 
-    // 8. 等 3 帧黑屏稳定后开启温和初始背光
+    // 8. 等 3 帧黑屏稳定后，硬件 550ms CIE 曲线优雅淡入背光
     vTaskDelay(pdMS_TO_TICKS(50));
-    ESP_RETURN_ON_ERROR(bsp_display_set_brightness(initial_brightness_pct), TAG, "开启背光失败");
+    ESP_RETURN_ON_ERROR(bsp_display_fade_brightness(initial_brightness_pct, 550), TAG, "开启背光失败");
 
-    ESP_LOGI(TAG, "FL51277 显示就绪：%ux%u RGB888, APLL=%.2fMHz (~60Hz), PPA 防撕裂双缓冲, 背光=%u%%",
-             BSP_LCD_H_RES, BSP_LCD_V_RES, (double)apll_hz / 1e6, s_brightness);
+    ESP_LOGI(TAG, "FL51277 显示就绪：%ux%u RGB888, APLL=%.2fMHz (~60Hz), PPA 防撕裂双缓冲(%s), CIE 背光=%u%%",
+             BSP_LCD_H_RES, BSP_LCD_V_RES, (double)apll_hz / 1e6,
+             initial_rot180 ? "180°" : "0°", s_brightness);
     *out_disp = disp;
     return ESP_OK;
 }

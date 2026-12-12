@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 #include "usb_link.h"
 #include "protocol.h"
+#include "usb_ota.h"
 
 #include "esp_check.h"
 #include "esp_log.h"
@@ -9,7 +10,7 @@
 #include "tinyusb_cdc_acm.h"
 
 static const char *TAG = "usb_link";
-static uint8_t s_rx_buf[256];
+static uint8_t s_rx_buf[1024];
 
 static void cdc_rx_callback(int itf, cdcacm_event_t *event)
 {
@@ -17,7 +18,11 @@ static void cdc_rx_callback(int itf, cdcacm_event_t *event)
     size_t rx_size = 0;
     while (tinyusb_cdcacm_read((tinyusb_cdcacm_itf_t)itf, s_rx_buf, sizeof(s_rx_buf), &rx_size) == ESP_OK &&
            rx_size > 0) {
-        protocol_feed_bytes(s_rx_buf, rx_size);
+        if (usb_ota_is_active()) {
+            usb_ota_feed_bytes(s_rx_buf, rx_size);
+        } else {
+            protocol_feed_bytes(s_rx_buf, rx_size);
+        }
     }
 }
 

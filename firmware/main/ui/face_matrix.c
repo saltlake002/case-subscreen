@@ -237,7 +237,7 @@ static void on_dot_hist_draw(lv_event_t *e)
             const int from_bot = rows - 1 - y;
             const bool on = (from_bot < h_rows);
             if (!on) {
-                rd.bg_color = lv_color_hex(0x111111);
+                rd.bg_color = UI_COLOR_DOT_OFF;
             } else if (from_bot == h_rows - 1) {
                 rd.bg_color = (v >= st->red_above) ? st->accent : UI_COLOR_WHITE;
             } else {
@@ -306,118 +306,118 @@ void face_matrix_create(lv_obj_t *parent)
     lv_obj_set_style_pad_all(parent, 0, 0);
     lv_obj_clear_flag(parent, LV_OBJ_FLAG_SCROLLABLE);
 
-    // ======================== HERO (y: 30 .. 288) ========================
+    // ======================== HERO (y: 34 .. 346, Monolith v3.0 巨幅圆点阵数字) ========================
     s_ui.hero_cap_l = ui_create_label(parent, "FPS // ETW", &lv_font_montserrat_14, UI_COLOR_MUTED, 3);
-    lv_obj_set_pos(s_ui.hero_cap_l, MTX_MX, 32);
+    lv_obj_set_pos(s_ui.hero_cap_l, MTX_MX, 36);
     s_ui.hero_cap_r = ui_create_label(parent, "1% LOW  118", &lv_font_montserrat_14, UI_COLOR_RED, 2);
-    lv_obj_align(s_ui.hero_cap_r, LV_ALIGN_TOP_RIGHT, -MTX_MX, 32);
+    lv_obj_align(s_ui.hero_cap_r, LV_ALIGN_TOP_RIGHT, -MTX_MX, 36);
 
-    s_ui.hero_txt.pitch = 9;
-    s_ui.hero_txt.diam = 6;
-    s_ui.hero_txt.accent_from = 4;
+    s_ui.hero_txt.pitch = 15;
+    s_ui.hero_txt.diam = 10;
+    s_ui.hero_txt.accent_from = 3;
     s_ui.hero_txt.accent = UI_COLOR_RED;
-    snprintf(s_ui.hero_txt.text, sizeof(s_ui.hero_txt.text), "148 FPS");
-    s_ui.hero_txt_obj = create_draw_box(parent, MTX_MX, 76, MTX_INNER_W, 74,
+    snprintf(s_ui.hero_txt.text, sizeof(s_ui.hero_txt.text), "148");
+    s_ui.hero_txt_obj = create_draw_box(parent, MTX_MX, 84, MTX_INNER_W, 114,
                                         on_dot_text_draw, &s_ui.hero_txt);
 
     s_ui.hero_bar.lit_cols = 24;
     s_ui.hero_bar.red_from = 32;
     s_ui.hero_bar.accent = UI_COLOR_RED;
-    s_ui.hero_bar_obj = create_draw_box(parent, MTX_MX, 182, MTX_INNER_W, 34,
+    s_ui.hero_bar_obj = create_draw_box(parent, MTX_MX, 232, MTX_INNER_W, 38,
                                         on_dot_bar_draw, &s_ui.hero_bar);
 
-    ui_create_hairline(parent, MTX_MX, 256, MTX_INNER_W, UI_COLOR_RULE);
+    ui_create_hairline(parent, MTX_MX, 304, MTX_INNER_W, UI_COLOR_RULE);
 
-    // ======================== CPU MATRIX (y: 288 .. 826) ========================
+    // ======================== CPU MATRIX (y: 336 .. 884) ========================
     s_ui.cpu_cap_l = ui_create_label(parent, "CPU // 9850X3D", &lv_font_montserrat_14, UI_COLOR_MUTED, 3);
-    lv_obj_set_pos(s_ui.cpu_cap_l, MTX_MX, 290);
+    lv_obj_set_pos(s_ui.cpu_cap_l, MTX_MX, 338);
     s_ui.cpu_cap_r = ui_create_label(parent, "5.18 GHZ  64W", &lv_font_montserrat_14, UI_COLOR_SILVER, 2);
-    lv_obj_align(s_ui.cpu_cap_r, LV_ALIGN_TOP_RIGHT, -MTX_MX, 290);
+    lv_obj_align(s_ui.cpu_cap_r, LV_ALIGN_TOP_RIGHT, -MTX_MX, 338);
 
-    s_ui.cpu_txt.pitch = 8;
-    s_ui.cpu_txt.diam = 6;
+    s_ui.cpu_txt.pitch = 10;
+    s_ui.cpu_txt.diam = 7;
     s_ui.cpu_txt.accent_from = 2;
     s_ui.cpu_txt.accent = UI_COLOR_RED;
     snprintf(s_ui.cpu_txt.text, sizeof(s_ui.cpu_txt.text), "58dC");
-    s_ui.cpu_txt_obj = create_draw_box(parent, MTX_MX, 336, 248, 68,
+    s_ui.cpu_txt_obj = create_draw_box(parent, MTX_MX, 384, 248, 76,
                                        on_dot_text_draw, &s_ui.cpu_txt);
 
     s_ui.cpu_stats = ui_create_label(parent, "LOAD  44%\nTCTL  OK", &lv_font_montserrat_16, UI_COLOR_SILVER, 1);
     lv_obj_set_style_text_align(s_ui.cpu_stats, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_style_text_line_space(s_ui.cpu_stats, 10, 0);
-    lv_obj_align(s_ui.cpu_stats, LV_ALIGN_TOP_RIGHT, -MTX_MX, 342);
+    lv_obj_set_style_text_line_space(s_ui.cpu_stats, 12, 0);
+    lv_obj_align(s_ui.cpu_stats, LV_ALIGN_TOP_RIGHT, -MTX_MX, 392);
 
     s_ui.cpu_hist.red_above = 72;
     s_ui.cpu_hist.accent = UI_COLOR_RED;
-    s_ui.cpu_hist_obj = create_draw_box(parent, MTX_MX, 444, MTX_INNER_W, 206,
+    s_ui.cpu_hist_obj = create_draw_box(parent, MTX_MX, 496, MTX_INNER_W, 214,
                                         on_dot_hist_draw, &s_ui.cpu_hist);
 
     lv_obj_t *c_axis = ui_create_label(parent, "LOAD EQUALIZER // 32-SAMPLE MATRIX", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
-    lv_obj_set_pos(c_axis, MTX_MX, 672);
+    lv_obj_set_pos(c_axis, MTX_MX, 730);
 
-    ui_create_hairline(parent, MTX_MX, 720, MTX_INNER_W, UI_COLOR_RULE);
+    ui_create_hairline(parent, MTX_MX, 778, MTX_INNER_W, UI_COLOR_RULE);
 
-    // ======================== GPU MATRIX (y: 752 .. 1290) ========================
+    // ======================== GPU MATRIX (y: 810 .. 1358) ========================
     s_ui.gpu_cap_l = ui_create_label(parent, "GPU // RX 7800 XT", &lv_font_montserrat_14, UI_COLOR_MUTED, 3);
-    lv_obj_set_pos(s_ui.gpu_cap_l, MTX_MX, 754);
+    lv_obj_set_pos(s_ui.gpu_cap_l, MTX_MX, 812);
     s_ui.gpu_cap_r = ui_create_label(parent, "2610 MHZ  215W", &lv_font_montserrat_14, UI_COLOR_SILVER, 2);
-    lv_obj_align(s_ui.gpu_cap_r, LV_ALIGN_TOP_RIGHT, -MTX_MX, 754);
+    lv_obj_align(s_ui.gpu_cap_r, LV_ALIGN_TOP_RIGHT, -MTX_MX, 812);
 
-    s_ui.gpu_txt.pitch = 8;
-    s_ui.gpu_txt.diam = 6;
+    s_ui.gpu_txt.pitch = 10;
+    s_ui.gpu_txt.diam = 7;
     s_ui.gpu_txt.accent_from = 2;
     s_ui.gpu_txt.accent = UI_COLOR_RED;
     snprintf(s_ui.gpu_txt.text, sizeof(s_ui.gpu_txt.text), "66dC");
-    s_ui.gpu_txt_obj = create_draw_box(parent, MTX_MX, 800, 248, 68,
+    s_ui.gpu_txt_obj = create_draw_box(parent, MTX_MX, 858, 248, 76,
                                        on_dot_text_draw, &s_ui.gpu_txt);
 
     s_ui.gpu_stats = ui_create_label(parent, "LOAD  80%\nVRAM  10.6G", &lv_font_montserrat_16, UI_COLOR_SILVER, 1);
     lv_obj_set_style_text_align(s_ui.gpu_stats, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_style_text_line_space(s_ui.gpu_stats, 10, 0);
-    lv_obj_align(s_ui.gpu_stats, LV_ALIGN_TOP_RIGHT, -MTX_MX, 806);
+    lv_obj_set_style_text_line_space(s_ui.gpu_stats, 12, 0);
+    lv_obj_align(s_ui.gpu_stats, LV_ALIGN_TOP_RIGHT, -MTX_MX, 866);
 
     s_ui.gpu_hist.red_above = 80;
     s_ui.gpu_hist.accent = UI_COLOR_RED;
-    s_ui.gpu_hist_obj = create_draw_box(parent, MTX_MX, 908, MTX_INNER_W, 206,
+    s_ui.gpu_hist_obj = create_draw_box(parent, MTX_MX, 970, MTX_INNER_W, 214,
                                         on_dot_hist_draw, &s_ui.gpu_hist);
 
     lv_obj_t *g_axis = ui_create_label(parent, "GPU ENGINE // 32-SAMPLE MATRIX", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
-    lv_obj_set_pos(g_axis, MTX_MX, 1136);
+    lv_obj_set_pos(g_axis, MTX_MX, 1204);
 
-    ui_create_hairline(parent, MTX_MX, 1184, MTX_INNER_W, UI_COLOR_RULE);
+    ui_create_hairline(parent, MTX_MX, 1252, MTX_INNER_W, UI_COLOR_RULE);
 
-    // ======================== MEMORY DOT BARS (y: 1222 .. 1730) ========================
+    // ======================== MEMORY DOT BARS (y: 1290 .. 1800) ========================
     s_ui.ram_cap_l = ui_create_label(parent, "RAM // 16.4 / 32 GB", &lv_font_montserrat_14, UI_COLOR_MUTED, 2);
-    lv_obj_set_pos(s_ui.ram_cap_l, MTX_MX, 1226);
+    lv_obj_set_pos(s_ui.ram_cap_l, MTX_MX, 1296);
     s_ui.ram_cap_r = ui_create_label(parent, "51%", &lv_font_montserrat_16, UI_COLOR_WHITE, 2);
-    lv_obj_align(s_ui.ram_cap_r, LV_ALIGN_TOP_RIGHT, -MTX_MX, 1224);
+    lv_obj_align(s_ui.ram_cap_r, LV_ALIGN_TOP_RIGHT, -MTX_MX, 1294);
 
     s_ui.ram_bar.lit_cols = 19;
     s_ui.ram_bar.red_from = 32;
     s_ui.ram_bar.accent = UI_COLOR_RED;
-    s_ui.ram_bar_obj = create_draw_box(parent, MTX_MX, 1268, MTX_INNER_W, 34,
+    s_ui.ram_bar_obj = create_draw_box(parent, MTX_MX, 1340, MTX_INNER_W, 38,
                                        on_dot_bar_draw, &s_ui.ram_bar);
 
     s_ui.vram_cap_l = ui_create_label(parent, "VRAM // 10.6 / 16 GB", &lv_font_montserrat_14, UI_COLOR_MUTED, 2);
-    lv_obj_set_pos(s_ui.vram_cap_l, MTX_MX, 1368);
+    lv_obj_set_pos(s_ui.vram_cap_l, MTX_MX, 1442);
     s_ui.vram_cap_r = ui_create_label(parent, "66%", &lv_font_montserrat_16, UI_COLOR_WHITE, 2);
-    lv_obj_align(s_ui.vram_cap_r, LV_ALIGN_TOP_RIGHT, -MTX_MX, 1366);
+    lv_obj_align(s_ui.vram_cap_r, LV_ALIGN_TOP_RIGHT, -MTX_MX, 1440);
 
     s_ui.vram_bar.lit_cols = 25;
     s_ui.vram_bar.red_from = 30;
     s_ui.vram_bar.accent = UI_COLOR_RED;
-    s_ui.vram_bar_obj = create_draw_box(parent, MTX_MX, 1410, MTX_INNER_W, 34,
+    s_ui.vram_bar_obj = create_draw_box(parent, MTX_MX, 1486, MTX_INNER_W, 38,
                                         on_dot_bar_draw, &s_ui.vram_bar);
 
-    ui_create_hairline(parent, MTX_MX, 1520, MTX_INNER_W, UI_COLOR_RULE);
+    ui_create_hairline(parent, MTX_MX, 1598, MTX_INNER_W, UI_COLOR_RULE);
 
     lv_obj_t *tp_k = ui_create_label(parent, "TOTAL POWER // PACKAGE", &lv_font_montserrat_14, UI_COLOR_MUTED, 3);
-    lv_obj_set_pos(tp_k, MTX_MX, 1580);
-    lv_obj_t *tp_s = ui_create_label(parent, "NOTHING MATRIX EDITION", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
-    lv_obj_set_pos(tp_s, MTX_MX, 1612);
+    lv_obj_set_pos(tp_k, MTX_MX, 1662);
+    lv_obj_t *tp_s = ui_create_label(parent, "MONOLITH MATRIX v3.0", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    lv_obj_set_pos(tp_s, MTX_MX, 1694);
 
     s_ui.total_pwr_lbl = ui_create_label(parent, "279W", &font_monolith_44, UI_COLOR_WHITE, 0);
-    lv_obj_align(s_ui.total_pwr_lbl, LV_ALIGN_TOP_RIGHT, -MTX_MX, 1576);
+    lv_obj_align(s_ui.total_pwr_lbl, LV_ALIGN_TOP_RIGHT, -MTX_MX, 1658);
 
     s_ui.last_hist_ver = UINT32_MAX;
     s_ui.last_cfg_ver = UINT32_MAX;
@@ -460,10 +460,10 @@ void face_matrix_update(const telemetry_snapshot_t *snap)
         ui_label_set_text_if_changed(s_ui.hero_cap_r, buf);
         ui_set_text_color_if_changed(s_ui.hero_cap_r, accent);
 
-        snprintf(buf, sizeof(buf), "%d FPS", fps_i);
-        const char *sp = strchr(buf, ' ');
-        const int32_t acc = (sp != NULL) ? (int32_t)(sp - buf + 1) : -1;
-        set_dot_text(s_ui.hero_txt_obj, &s_ui.hero_txt, buf, acc, accent);
+        snprintf(buf, sizeof(buf), "%d", fps_i);
+        s_ui.hero_txt.pitch = 15;
+        s_ui.hero_txt.diam = 10;
+        set_dot_text(s_ui.hero_txt_obj, &s_ui.hero_txt, buf, -1, accent);
         set_dot_bar(s_ui.hero_bar_obj, &s_ui.hero_bar, m->fps / 240.0f);
     } else {
         const float tw = m->cpu_power_w + m->gpu_power_w;
@@ -473,9 +473,12 @@ void face_matrix_update(const telemetry_snapshot_t *snap)
         ui_label_set_text_if_changed(s_ui.hero_cap_r, buf);
         ui_set_text_color_if_changed(s_ui.hero_cap_r, UI_COLOR_SILVER);
 
-        snprintf(buf, sizeof(buf), "%d W", (int)lroundf(tw));
-        const char *sp = strchr(buf, ' ');
-        const int32_t acc = (sp != NULL) ? (int32_t)(sp - buf + 1) : -1;
+        const int tw_i = (int)lroundf(tw);
+        snprintf(buf, sizeof(buf), "%dW", tw_i);
+        const char *wpos = strchr(buf, 'W');
+        const int32_t acc = (wpos != NULL) ? (int32_t)(wpos - buf) : -1;
+        s_ui.hero_txt.pitch = (tw_i >= 1000) ? 12 : 15;
+        s_ui.hero_txt.diam = (tw_i >= 1000) ? 8 : 10;
         set_dot_text(s_ui.hero_txt_obj, &s_ui.hero_txt, buf, acc, accent);
         set_dot_bar(s_ui.hero_bar_obj, &s_ui.hero_bar, tw / 400.0f);
     }

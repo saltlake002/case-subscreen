@@ -42,6 +42,17 @@ esp_err_t brightness_ctrl_set(uint8_t percent)
     return bsp_display_set_brightness(percent);
 }
 
+esp_err_t brightness_ctrl_set_immediate(uint8_t percent)
+{
+    if (percent > 100) {
+        percent = 100;
+    }
+    s_current = percent;
+    s_dirty = true;
+    s_dirty_since_us = esp_timer_get_time();
+    return bsp_display_fade_brightness(percent, 0);
+}
+
 uint8_t brightness_ctrl_get(void)
 {
     return s_current;

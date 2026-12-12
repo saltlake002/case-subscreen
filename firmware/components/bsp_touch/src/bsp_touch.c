@@ -5,6 +5,7 @@
 #include "bsp_touch.h"
 #include "bsp_pins.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -50,6 +51,13 @@ static uint16_t s_native_y = BSP_LCD_V_RES;
 static uint8_t s_max_touches = TP_MAX_POINTS;
 static bool s_has_chksum = false;
 static uint32_t s_err_cnt = 0;
+static atomic_bool s_rot180 = false;
+static atomic_bool s_locked = false;
+static atomic_bool s_sleep_intercept = false;
+static bsp_touch_wake_cb_t s_wake_cb = NULL;
+static bsp_touch_wake_cb_t s_unlock_cb = NULL;
+static bool s_swallow_until_release = false;
+static TickType_t s_lock_hold_since = 0;
 
 static esp_err_t tp_reg_read(uint16_t reg, uint8_t *buf, size_t len)
 {
@@ -173,11 +181,57 @@ static void tp_task(void *arg)
             }
         }
 
+        // 睡眠拦截：手指轻点仅唤醒屏幕，吞掉本次按压直到抬手，避免误触底层按钮
+        if (atomic_load(&s_sleep_intercept)) {
+            if (pressed && !s_swallow_until_release) {
+                s_swallow_until_release = true;
+                bsp_touch_wake_cb_t cb = s_wake_cb;
+                if (cb != NULL) {
+                    cb();
+                }
+            }
+            pressed = false;
+        } else if (s_swallow_until_release) {
+            if (!pressed) {
+                s_swallow_until_release = false;
+            }
+            pressed = false;
+        }
+
+        // 触控防误触锁开启时，忽略常规触摸；任意位置持续长按 2.0 秒自动解锁防锁死
+        if (atomic_load(&s_locked)) {
+            if (pressed) {
+                const TickType_t now_tk = xTaskGetTickCount();
+                if (s_lock_hold_since == 0) {
+                    s_lock_hold_since = now_tk;
+                } else if ((TickType_t)(now_tk - s_lock_hold_since) >= pdMS_TO_TICKS(2000)) {
+                    s_lock_hold_since = 0;
+                    s_swallow_until_release = true;
+                    atomic_store(&s_locked, false);
+                    bsp_touch_wake_cb_t ucb = s_unlock_cb;
+                    if (ucb != NULL) {
+                        ucb();
+                    }
+                }
+            } else {
+                s_lock_hold_since = 0;
+            }
+            pressed = false;
+        } else {
+            s_lock_hold_since = 0;
+        }
+
         portENTER_CRITICAL(&s_lock);
         s_pressed = pressed;
         if (pressed) {
-            s_x = scale_axis(rx, s_native_x, BSP_LCD_H_RES);
-            s_y = scale_axis(ry, s_native_y, BSP_LCD_V_RES);
+            uint16_t sx = scale_axis(rx, s_native_x, BSP_LCD_H_RES);
+            uint16_t sy = scale_axis(ry, s_native_y, BSP_LCD_V_RES);
+            if (atomic_load(&s_rot180)) {
+                sx = (uint16_t)((BSP_LCD_H_RES - 1U) - sx);
+                sy = (uint16_t)((BSP_LCD_V_RES - 1U) - sy);
+            }
+            s_x = sx;
+            s_y = sy;
         }
         portEXIT_CRITICAL(&s_lock);
         notify_lvgl_indev();
@@ -269,4 +323,33 @@ esp_err_t bsp_touch_init(lv_display_t *disp)
     ESP_LOGI(TAG, "FL51277 触摸已绑定 LVGL：FW=0x%02X.%02X ChipID=0x%02X %ux%u (%u点)",
              ver[0], ver[1], chip_id, s_native_x, s_native_y, s_max_touches);
     return ESP_OK;
+}
+
+void bsp_touch_set_rotation_180(bool rot180)
+{
+    atomic_store(&s_rot180, rot180);
+}
+
+void bsp_touch_set_locked(bool locked)
+{
+    atomic_store(&s_locked, locked);
+    if (locked) {
+        s_swallow_until_release = true;
+    }
+}
+
+bool bsp_touch_is_locked(void)
+{
+    return atomic_load(&s_locked);
+}
+
+void bsp_touch_set_sleep_intercept(bool sleeping, bsp_touch_wake_cb_t on_wake)
+{
+    s_wake_cb = on_wake;
+    atomic_store(&s_sleep_intercept, sleeping);
+}
+
+void bsp_touch_set_unlock_cb(bsp_touch_wake_cb_t on_unlock)
+{
+    s_unlock_cb = on_unlock;
 }

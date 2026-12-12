@@ -12,14 +12,20 @@
 //      $C,E52521,82,82*XX\n
 //   5. 硬件铭牌同步：
 //      $N,9850X3D,RYZEN 7 9850X3D,RX 7800 XT,RADEON RX 7800 XT*XX\n
-//   6. 设备握手探测：
-//      $PING\n   -> 回复: $PONG,case-subscreen,440x1920,v1.1\n
+//   6. 电源、方向与明暗主题控制：
+//      $S,SLEEP*XX\n  /  $S,WAKE*XX\n  /  $S,ROT,0|1*XX\n  /  $S,LIGHT,0|1*XX\n
+//   7. 免拔线 USB 高速 OTA：
+//      $OTA_BEGIN,<size_bytes>,<sha256_64hex>*XX\n
+//   8. 设备握手探测：
+//      $PING\n   -> 回复: $PONG,case-subscreen,440x1920,v3.0,<ota_slot>\n
 
 #include "protocol.h"
+#include "usb_ota.h"
 #include "core/telemetry_store.h"
 
 #include <ctype.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -148,8 +154,13 @@ static void handle_line(char *line)
 
     if (strcmp(body, "PING") == 0) {
         if (s_cbs.on_reply != NULL) {
-            static const char pong[] = "$PONG,case-subscreen,440x1920,v1.1\n";
-            s_cbs.on_reply(pong, sizeof(pong) - 1);
+            char pong[72];
+            const int n = snprintf(pong, sizeof(pong),
+                                   "$PONG,case-subscreen,440x1920,v3.0,%s\n",
+                                   usb_ota_running_partition_label());
+            if (n > 0) {
+                s_cbs.on_reply(pong, (size_t)n);
+            }
         }
         return;
     }
@@ -177,6 +188,9 @@ static void handle_line(char *line)
             .fps_1p_low    = v[13],
         };
         telemetry_store_push_live(&m);
+        if (s_cbs.on_live_rx != NULL) {
+            s_cbs.on_live_rx();
+        }
         return;
     }
 
@@ -231,6 +245,65 @@ static void handle_line(char *line)
         *c2 = '\0';
         *c3 = '\0';
         telemetry_store_set_nameplates(f1, c1 + 1, c2 + 1, c3 + 1);
+        return;
+    }
+
+    if (body[0] == 'S' && body[1] == ',') {
+        const char *sub = body + 2;
+        if (strcmp(sub, "SLEEP") == 0) {
+            if (s_cbs.on_sleep_req != NULL) {
+                s_cbs.on_sleep_req(true);
+            }
+            return;
+        }
+        if (strcmp(sub, "WAKE") == 0) {
+            if (s_cbs.on_sleep_req != NULL) {
+                s_cbs.on_sleep_req(false);
+            }
+            return;
+        }
+        if (strncmp(sub, "ROT,", 4) == 0) {
+            long r = 0;
+            if (!parse_long_strict(sub + 4, &r) || (r != 0 && r != 1)) {
+                telemetry_store_record_rx_error();
+                return;
+            }
+            if (s_cbs.on_rot180_req != NULL) {
+                s_cbs.on_rot180_req(r == 1);
+            }
+            return;
+        }
+        if (strncmp(sub, "LIGHT,", 6) == 0) {
+            long lt = 0;
+            if (!parse_long_strict(sub + 6, &lt) || (lt != 0 && lt != 1)) {
+                telemetry_store_record_rx_error();
+                return;
+            }
+            if (s_cbs.on_light_req != NULL) {
+                s_cbs.on_light_req(lt == 1);
+            }
+            return;
+        }
+        telemetry_store_record_rx_error();
+        return;
+    }
+
+    if (strncmp(body, "OTA_BEGIN,", 10) == 0) {
+        char *p_size = body + 10;
+        char *comma = strchr(p_size, ',');
+        if (comma == NULL) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        *comma = '\0';
+        long sz = 0;
+        if (!parse_long_strict(p_size, &sz) || sz <= 0) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        if (s_cbs.on_ota_begin != NULL) {
+            s_cbs.on_ota_begin((uint32_t)sz, comma + 1);
+        }
         return;
     }
 

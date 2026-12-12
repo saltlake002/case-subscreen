@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -12,12 +13,22 @@ typedef void (*protocol_reply_fn_t)(const char *text, size_t len);
 typedef void (*protocol_page_req_fn_t)(uint8_t page_idx);
 typedef void (*protocol_brightness_req_fn_t)(uint8_t percent);
 typedef void (*protocol_theme_req_fn_t)(void);
+typedef void (*protocol_sleep_req_fn_t)(bool sleep);
+typedef void (*protocol_rot180_req_fn_t)(bool rot180);
+typedef void (*protocol_light_req_fn_t)(bool light);
+typedef void (*protocol_ota_begin_fn_t)(uint32_t total_size, const char *sha256_hex);
+typedef void (*protocol_live_rx_fn_t)(void);
 
 typedef struct {
     protocol_reply_fn_t on_reply;
     protocol_page_req_fn_t on_page_req;
     protocol_brightness_req_fn_t on_brightness_req;
     protocol_theme_req_fn_t on_theme_req;
+    protocol_sleep_req_fn_t on_sleep_req;
+    protocol_rot180_req_fn_t on_rot180_req;
+    protocol_light_req_fn_t on_light_req;
+    protocol_ota_begin_fn_t on_ota_begin;
+    protocol_live_rx_fn_t on_live_rx;
 } protocol_callbacks_t;
 
 void protocol_init(const protocol_callbacks_t *cbs);
