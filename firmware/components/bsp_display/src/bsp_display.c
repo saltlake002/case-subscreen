@@ -182,24 +182,42 @@ static uint64_t s_cur_wait_sum_us = 0;
 static uint64_t s_cur_ppa_sum_us = 0;
 static uint32_t s_cur_max_frame_us = 0;
 static uint32_t s_cur_max_inv_px = 0;
-static uint32_t s_total_swipe_fails = 0;
-static uint32_t s_last_capture_us = 0;
-static uint32_t s_last_restore_us = 0;
+static atomic_uint s_total_swipe_fails = 0;
+static atomic_uint s_last_capture_us = 0;
+static atomic_uint s_last_restore_us = 0;
+
+static int64_t s_refresh_us, s_landing_us;
+static uint32_t s_frame_pixels, s_first_frame_us;
+
+static void refresh_begin(lv_event_t *e)
+{
+    (void)e;
+    s_refresh_us = esp_timer_get_time();
+    s_frame_pixels = 0;
+}
+
+void bsp_display_mark_swipe_start(int64_t start_us)
+{
+    s_swipe_start_us = start_us;
+    s_landing_us = 0;
+    s_first_frame_us = 0;
+    s_last_capture_us = s_last_restore_us = 0;
+}
 
 static void perf_commit_swipe_session(void)
 {
-    if (s_cur_swipe_frames == 0) {
-        return;
-    }
+    const uint32_t divisor = s_cur_swipe_frames ? s_cur_swipe_frames : 1;
     const int64_t now = esp_timer_get_time();
     const uint32_t dur_ms = (s_swipe_start_us > 0 && now > s_swipe_start_us)
                                 ? (uint32_t)((now - s_swipe_start_us) / 1000LL)
                                 : 0U;
     portENTER_CRITICAL(&s_perf_lock);
+    s_perf_last.swipe_first_us = s_first_frame_us;
+    s_perf_last.landing_frame_us = s_perf_last.landing_pixels = 0;
     s_perf_last.swipe_frames = s_cur_swipe_frames;
     s_perf_last.swipe_dur_ms = dur_ms;
-    s_perf_last.swipe_avg_wait_us = (uint32_t)(s_cur_wait_sum_us / s_cur_swipe_frames);
-    s_perf_last.swipe_avg_ppa_us = (uint32_t)(s_cur_ppa_sum_us / s_cur_swipe_frames);
+    s_perf_last.swipe_avg_wait_us = (uint32_t)(s_cur_wait_sum_us / divisor);
+    s_perf_last.swipe_avg_ppa_us = (uint32_t)(s_cur_ppa_sum_us / divisor);
     s_perf_last.swipe_max_frame_us = s_cur_max_frame_us;
     s_perf_last.swipe_fail_cnt = s_total_swipe_fails;
     s_perf_last.capture_last_us = s_last_capture_us;
@@ -515,9 +533,9 @@ static esp_err_t submit_fb_swap(uint8_t back)
 
 static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
+    s_frame_pixels += (uint32_t)lv_area_get_size(area);
     if (s_swipe.active) {
-        const uint32_t px = (uint32_t)lv_area_get_size(area);
-        if (px > s_cur_max_inv_px) s_cur_max_inv_px = px;
+        if (s_frame_pixels > s_cur_max_inv_px) s_cur_max_inv_px = s_frame_pixels;
         if (area->y2 >= s_swipe.content_y + s_swipe.content_h) frame_footer_invalidate(&s_footer);
     } else {
         const frame_rect_t dirty = {
@@ -595,13 +613,20 @@ static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_m
             s_swipe.split_dirty = false;
             frame_footer_commit(&s_footer, back);
             if (s_cur_swipe_frames == 0) {
-                s_swipe_start_us = t_flush0;
+                s_first_frame_us = (uint32_t)(esp_timer_get_time() - s_swipe_start_us);
             }
             s_cur_swipe_frames++;
             s_cur_wait_sum_us += (uint64_t)(t_after_wait - t_flush0);
             s_cur_ppa_sum_us += (uint64_t)(t_after_ppa - t_after_wait);
-            const uint32_t f_us = (uint32_t)(esp_timer_get_time() - t_flush0);
+            const uint32_t f_us = (uint32_t)(esp_timer_get_time() - s_refresh_us);
             if (f_us > s_cur_max_frame_us) s_cur_max_frame_us = f_us;
+        } else if (s_landing_us) {
+            const uint32_t elapsed = (uint32_t)(esp_timer_get_time() - s_landing_us);
+            portENTER_CRITICAL(&s_perf_lock);
+            s_perf_last.landing_frame_us = elapsed;
+            s_perf_last.landing_pixels = s_frame_pixels;
+            portEXIT_CRITICAL(&s_perf_lock);
+            s_landing_us = 0;
         }
     }
     lv_display_flush_ready(disp);
@@ -817,6 +842,7 @@ esp_err_t bsp_display_finish_swipe_seamless(const uint8_t *landed_rgb888,
     if (!s_swipe.active) {
         return ESP_OK;
     }
+    s_landing_us = esp_timer_get_time();
     perf_commit_swipe_session();
 
     const size_t row_bytes = (size_t)BSP_LCD_H_RES * FL51277_BPP;
@@ -912,6 +938,7 @@ void bsp_display_set_swipe_frame(const uint8_t *left_rgb888,
 void bsp_display_clear_swipe_frame(void)
 {
     if (s_swipe.active) {
+        s_landing_us = esp_timer_get_time();
         perf_commit_swipe_session();
         s_swipe.active = false;
         s_swipe.split_dirty = false;
@@ -1038,6 +1065,7 @@ esp_err_t bsp_display_init(uint8_t initial_brightness_pct, bool initial_rot180, 
             lv_display_set_color_format(disp, LV_COLOR_FORMAT_RGB888);
             lv_display_set_buffers(disp, s_lv_buf, NULL, (uint32_t)s_fb_bytes, LV_DISPLAY_RENDER_MODE_DIRECT);
             lv_display_set_flush_cb(disp, lv_flush_cb);
+            lv_display_add_event_cb(disp, refresh_begin, LV_EVENT_REFR_START, NULL);
             lv_display_add_event_cb(disp, swipe_invalidate_cb, LV_EVENT_INVALIDATE_AREA, NULL);
         }
         bsp_lvgl_unlock();

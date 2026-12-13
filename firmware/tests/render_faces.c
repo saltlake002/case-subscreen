@@ -14,6 +14,7 @@
 
 static uint8_t pixels[UI_SCREEN_W * UI_SCREEN_H * 3];
 static unsigned flushes, area_px;
+int test_swipe(lv_display_t *disp, uint8_t *pixels, unsigned *area_px);
 
 static void flush(lv_display_t *disp, const lv_area_t *a, uint8_t *buf)
 {
@@ -84,7 +85,7 @@ int main(void)
             lv_obj_set_style_pad_all(page, 0, 0);
             lv_obj_clear_flag(page, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
             create[face](page);
-            static const char *tabs[] = {"MON", "AUD", "GAL", "PAD", "LIF"};
+            static const char *tabs[] = UI_DOCK_LABELS;
             ui_dock_t dock;
             ui_dock_create(&dock, screen, tabs, ignore_click);
             telemetry_snapshot_t s = {0};
@@ -100,6 +101,14 @@ int main(void)
                 fprintf(stderr, "%d %u %u %u %u\n", light, face, step, flushes, area_px);
                 if (fwrite(pixels, sizeof(pixels), 1, stdout) != 1) return 1;
             }
+        }
+    }
+    for (int light = 0; light < 2; ++light) {
+        ui_theme_set_light(light);
+        int rc = test_swipe(disp, pixels, &area_px);
+        if (rc != 0) {
+            fprintf(stderr, "swipe failure at line %d px=%u light=%d#", rc, area_px, light);
+            return 1;
         }
     }
     return fflush(stdout) == 0 ? 0 : 1;

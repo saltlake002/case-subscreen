@@ -1,7 +1,7 @@
 //! Native Windows WIC image/GIF converter + 4KB ACK-paced USB-CDC uploader for ESP32-P4 7MB FATFS.
 //! - Static JPG/PNG/BMP/WEBP -> exact 432x1840 (16x16 MCU-aligned) baseline JPEG (`$GAL_PUT`)
 //! - Animated GIF -> composited multi-frame `MCLP` MJPEG loop (`$CLIP_PUT`, hardware-decoded on P4)
-//! - SMTC Cover Art -> 144x144 JPEG (for ESP32-P4) + 144x144 BGRA (for Desktop Direct2D)
+//! - SMTC Cover Art -> 144x144 JPEG (for ESP32-P4)
 
 use crate::metrics::{encode_clip_put_cmd, encode_gal_clear_cmd, encode_gal_put_cmd};
 use crate::serial_link::SerialPort;
@@ -154,9 +154,14 @@ unsafe fn encode_wic_source_to_jpeg(
     Ok(bytes)
 }
 
-/// Converts raw SMTC thumbnail bytes (PNG/JPEG/BMP/WEBP) into a 144x144 JPEG (<= 32KB) and 144x144 BGRA buffer.
+/// Converts raw SMTC thumbnail bytes (PNG/JPEG/BMP/WEBP) into a 144x144 JPEG (<= 32KB).
 /// Caller's thread must already have COM initialized.
-pub fn convert_cover_art_bytes(raw_bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+pub fn convert_cover_art_bytes(raw_bytes: &[u8]) -> Option<Vec<u8>> {
+    let (wic,src)=cover_source(raw_bytes)?;
+    unsafe { encode_wic_source_to_jpeg(&wic, &src, COVER_ART_SIZE, COVER_ART_SIZE, 32 * 1024).ok() }
+}
+
+fn cover_source(raw_bytes:&[u8])->Option<(IWICImagingFactory,IWICBitmapSource)> {
     if raw_bytes.len() < 32 || raw_bytes.len() > 8 * 1024 * 1024 {
         return None;
     }
@@ -191,10 +196,14 @@ pub fn convert_cover_art_bytes(raw_bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         let frame = decoder.GetFrame(0).ok()?;
         let src: IWICBitmapSource = windows::core::Interface::cast(&frame).ok()?;
 
-        // 1. Produce 144x144 JPEG for ESP32-P4 HW decoder
-        let jpeg = encode_wic_source_to_jpeg(&wic, &src, COVER_ART_SIZE, COVER_ART_SIZE, 32 * 1024).ok()?;
+        Some((wic,src))
+    }
+}
 
-        // 2. Produce 144x144 BGRA for Desktop Direct2D preview
+#[cfg(test)]
+fn cover_test_pixels(raw_bytes:&[u8])->Option<Vec<u8>> {
+    let (wic,src)=cover_source(raw_bytes)?;
+    unsafe {
         let mut sw = 0u32;
         let mut sh = 0u32;
         src.GetSize(&mut sw, &mut sh).ok()?;
@@ -226,7 +235,7 @@ pub fn convert_cover_art_bytes(raw_bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         let mut bgra = vec![0u8; (stride * COVER_ART_SIZE) as usize];
         conv.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
 
-        Some((jpeg, bgra))
+        Some(bgra)
     }
 }
 
@@ -729,7 +738,7 @@ fn wic_gif_offset_transparency_and_disposal() {
     for expected in [false, true, true, false, true, true, false] {
         let len = u32::from_le_bytes(clip[offset..offset + 4].try_into().unwrap()) as usize;
         offset += 4;
-        let (_, bgra) = convert_cover_art_bytes(&clip[offset..offset + len]).unwrap();
+        let bgra = cover_test_pixels(&clip[offset..offset + len]).unwrap();
         assert_eq!(bgra[(72 * 144 + 72) * 4 + 2] > 160, expected);
         offset += len;
     }

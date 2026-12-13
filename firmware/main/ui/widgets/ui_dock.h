@@ -2,6 +2,7 @@
 #include "lvgl.h"
 
 #define UI_DOCK_COUNT 5
+#define UI_DOCK_LABELS { "MON", "AUD", "GAL", "AI", "TKN" }
 
 typedef struct {
     lv_obj_t *root;

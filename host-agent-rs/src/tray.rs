@@ -1,4 +1,3 @@
-use crate::desktop_widget::WidgetHandle;
 use crate::metrics::Metrics;
 use crate::studio_window::StudioHandle;
 use crate::sys_info::is_elevated;
@@ -106,9 +105,6 @@ pub fn request_tray_quit() {
 
 const CMD_OPEN_STUDIO: usize = 1996;
 const CMD_TOGGLE_TASKBAR: usize = 1995;
-const CMD_TOGGLE_WIDGET: usize = 1997;
-const CMD_TOGGLE_TOPMOST: usize = 1998;
-const CMD_TOGGLE_CLICKTHROUGH: usize = 1999;
 const CMD_PAGE_0: usize = 2000;
 const CMD_PAGE_1: usize = 2001;
 const CMD_PAGE_2: usize = 2002;
@@ -138,13 +134,12 @@ pub enum ControlCmd {
     DeviceStateSync { face: u8, mode: Option<u8>, brightness: u8, light_theme: bool, rot180: bool },
     DeviceAction(String),
     SetAutoPilot(bool),
-    SetPadProfile(u8),
     SetDemo(bool),
     RescanUsb,
     UsbDeviceChanged,
     DisplayChanged,
     PowerResume(bool),
-    RefreshPad,
+    RefreshAi,
     SessionLocked(bool),
     DeviceReady,
     RefreshInventory,
@@ -175,17 +170,10 @@ pub struct SharedState {
     pub tx_packets: u64,
     pub tx_errors: u64,
     pub last_frame: Arc<str>,
-    pub widget_visible: bool,
-    pub widget_topmost: bool,
-    pub widget_click_through: bool,
-    pub widget_page: u8,
-    pub widget_active_face: u8,
+    pub active_face: u8,
     pub device_mode: u8,
     pub audio: crate::audio_engine::AudioTelemetry,
-    pub pad: crate::macro_pad::PadState,
-    pub widget_brightness: u8,
-    pub idle_dimmed: bool,
-    pub widget_opacity: u8,
+    pub brightness: u8,
     pub accent_rgb: u32,
     pub light_theme: bool,
     pub rot180: bool,
@@ -197,7 +185,6 @@ pub struct SharedState {
     pub taskbar_hide_fullscreen: bool,
     pub auto_pilot: bool,
     pub auto_pilot_scene: Arc<str>,
-    pub pad_profile: u8,
 }
 
 impl Default for SharedState {
@@ -220,17 +207,10 @@ impl Default for SharedState {
             tx_packets: 0,
             tx_errors: 0,
             last_frame: Arc::from(""),
-            widget_visible: false,
-            widget_topmost: true,
-            widget_click_through: false,
-            widget_page: 0,
-            widget_active_face: 0,
+            active_face: 0,
             device_mode: 0,
             audio: crate::audio_engine::AudioTelemetry::default(),
-            pad: crate::macro_pad::PadState::default(),
-            idle_dimmed: false,
-            widget_brightness: 100,
-            widget_opacity: 100,
+            brightness: 100,
             accent_rgb: 0xE52521,
             light_theme: false,
             rot180: false,
@@ -242,7 +222,6 @@ impl Default for SharedState {
             taskbar_hide_fullscreen: true,
             auto_pilot: false,
             auto_pilot_scene: Arc::from("MANUAL"),
-            pad_profile: 0,
         }
     }
 }
@@ -251,7 +230,6 @@ struct TrayContext {
     state: Arc<Mutex<SharedState>>,
     tx: mpsc::Sender<ControlCmd>,
     stop_flag: Arc<AtomicBool>,
-    widget: WidgetHandle,
     studio: StudioHandle,
     taskbar: TaskbarHandle,
     hicon: HICON,
@@ -594,26 +572,6 @@ unsafe fn show_context_menu(hwnd: HWND) {
         to_wide("任务栏像素监控条 (Pixel Bar)").as_ptr(),
     );
 
-    let wid_flags = if st.widget_visible { MF_STRING | MF_CHECKED } else { MF_STRING };
-    AppendMenuW(
-        menu,
-        wid_flags,
-        CMD_TOGGLE_WIDGET,
-        to_wide("桌面悬浮副屏 (Monolith)").as_ptr(),
-    );
-
-    if st.widget_visible || st.widget_click_through {
-        let top_flags = if st.widget_topmost { MF_STRING | MF_CHECKED } else { MF_STRING };
-        AppendMenuW(menu, top_flags, CMD_TOGGLE_TOPMOST, to_wide("桌面副屏始终置顶").as_ptr());
-
-        let ct_flags = if st.widget_click_through { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let ct_label = if st.widget_click_through {
-            "解除鼠标穿透（恢复拖拽）"
-        } else {
-            "桌面副屏鼠标穿透（防误触）"
-        };
-        AppendMenuW(menu, ct_flags, CMD_TOGGLE_CLICKTHROUGH, to_wide(ct_label).as_ptr());
-    }
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
     // Submenu: Switch Mode (5-Mode Dock)
@@ -622,13 +580,13 @@ unsafe fn show_context_menu(hwnd: HWND) {
     AppendMenuW(mode_menu, m_flag(0), CMD_MODE_0, to_wide("01 · 硬件监控 (MON)").as_ptr());
     AppendMenuW(mode_menu, m_flag(1), CMD_MODE_1, to_wide("02 · 声学频谱 + Hi-Fi (AUD)").as_ptr());
     AppendMenuW(mode_menu, m_flag(2), CMD_MODE_2, to_wide("03 · 艺术画廊 (GAL)").as_ptr());
-    AppendMenuW(mode_menu, m_flag(3), CMD_MODE_3, to_wide("04 · 工业按键 (PAD)").as_ptr());
-    AppendMenuW(mode_menu, m_flag(4), CMD_MODE_4, to_wide("05 · 像素生态 (LIF)").as_ptr());
+    AppendMenuW(mode_menu, m_flag(3), CMD_MODE_3, to_wide("04 · AI 状态灯塔 (AI)").as_ptr());
+    AppendMenuW(mode_menu, m_flag(4), CMD_MODE_4, to_wide("05 · 用量与额度 (TKN)").as_ptr());
     AppendMenuW(menu, MF_POPUP, mode_menu as usize, to_wide("切换功能模态 (Dock)").as_ptr());
 
     // Submenu: Switch Monitor Watchface
     let page_menu = CreatePopupMenu();
-    let p_flag = |p: u8| if st.widget_active_face == p { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let p_flag = |p: u8| if st.active_face == p { MF_STRING | MF_CHECKED } else { MF_STRING };
     AppendMenuW(page_menu, p_flag(0), CMD_PAGE_0, to_wide("01 · 瑞士印刷 (SWISS)").as_ptr());
     AppendMenuW(page_menu, p_flag(1), CMD_PAGE_1, to_wide("02 · 博朗游标 (BRAUN)").as_ptr());
     AppendMenuW(page_menu, p_flag(2), CMD_PAGE_2, to_wide("03 · 点阵先锋 (MATRIX)").as_ptr());
@@ -637,7 +595,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
 
     // Submenu: Brightness
     let bright_menu = CreatePopupMenu();
-    let b_flag = |v: u8| if st.widget_brightness == v { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let b_flag = |v: u8| if st.brightness == v { MF_STRING | MF_CHECKED } else { MF_STRING };
     AppendMenuW(bright_menu, b_flag(15), CMD_BRIGHT_15, to_wide("15%（夜间微光）").as_ptr());
     AppendMenuW(bright_menu, b_flag(45), CMD_BRIGHT_45, to_wide("45%（默认推荐）").as_ptr());
     AppendMenuW(bright_menu, b_flag(75), CMD_BRIGHT_75, to_wide("75%（室内明亮）").as_ptr());
@@ -753,18 +711,6 @@ unsafe extern "system" fn wnd_proc(
             match cmd {
                 CMD_OPEN_STUDIO => with_studio(|s| s.open_or_focus()),
                 CMD_TOGGLE_TASKBAR => with_taskbar(|t| t.toggle_visible()),
-                CMD_TOGGLE_WIDGET => with_widget(|w| w.toggle_visible()),
-                CMD_TOGGLE_TOPMOST => with_widget(|w| w.toggle_topmost()),
-                CMD_TOGGLE_CLICKTHROUGH => {
-                    let next = {
-                        let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
-                        guard
-                            .as_ref()
-                            .map(|c| !c.state.lock().unwrap_or_else(|e| e.into_inner()).widget_click_through)
-                            .unwrap_or(false)
-                    };
-                    with_widget(|w| w.set_click_through(next));
-                }
                 CMD_PAGE_0 => send_cmd(ControlCmd::SetPage(0)),
                 CMD_PAGE_1 => send_cmd(ControlCmd::SetPage(1)),
                 CMD_PAGE_2 => send_cmd(ControlCmd::SetPage(2)),
@@ -813,14 +759,12 @@ unsafe extern "system" fn wnd_proc(
                 SUSPENDED.store(true, Ordering::Relaxed);
                 send_cmd(ControlCmd::SessionLocked(true));
                 with_taskbar(|t| t.set_session_locked(true));
-                with_widget(|w| w.set_session_locked(true));
             } else if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
                 SUSPENDED.store(false, Ordering::Relaxed);
                 let locked = WTS_LOCKED.load(Ordering::Relaxed);
                 send_cmd(ControlCmd::PowerResume(locked));
                 if !locked {
                     with_taskbar(|t| t.power_resume());
-                    with_widget(|w| w.set_session_locked(false));
                 }
             }
             1
@@ -830,13 +774,11 @@ unsafe extern "system" fn wnd_proc(
                 WTS_LOCKED.store(true, Ordering::Relaxed);
                 send_cmd(ControlCmd::SessionLocked(true));
                 with_taskbar(|t| t.set_session_locked(true));
-                with_widget(|w| w.set_session_locked(true));
             } else if wparam == WTS_SESSION_UNLOCK {
                 WTS_LOCKED.store(false, Ordering::Relaxed);
                 if SUSPENDED.load(Ordering::Relaxed) { return 0; }
                 send_cmd(ControlCmd::SessionLocked(false));
                 with_taskbar(|t| t.set_session_locked(false));
-                with_widget(|w| w.set_session_locked(false));
             }
             0
         }
@@ -910,13 +852,6 @@ fn send_cmd(cmd: ControlCmd) {
     }
 }
 
-fn with_widget<F: FnOnce(&WidgetHandle)>(f: F) {
-    let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(ctx) = guard.as_ref() {
-        f(&ctx.widget);
-    }
-}
-
 fn with_studio<F: FnOnce(&StudioHandle)>(f: F) {
     let guard = TRAY_CTX.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ctx) = guard.as_ref() {
@@ -935,7 +870,6 @@ pub fn run_tray_loop(
     state: Arc<Mutex<SharedState>>,
     tx: mpsc::Sender<ControlCmd>,
     stop_flag: Arc<AtomicBool>,
-    widget: WidgetHandle,
     studio: StudioHandle,
     taskbar: TaskbarHandle,
 ) {
@@ -1001,7 +935,6 @@ pub fn run_tray_loop(
                 state,
                 tx,
                 stop_flag,
-                widget,
                 studio,
                 taskbar,
                 hicon,

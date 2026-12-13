@@ -600,7 +600,7 @@ void mode_ai_stats_create(lv_obj_t *parent)
     lv_obj_set_pos(s_type_legend_lbl, 24, 920);
 
     // Top 3 模型排行（大字号模型名 + 单行泛光点阵条，行距 70px）
-    lv_obj_t *m_hdr = ui_create_label(parent, "TOP MODELS", &font_monolith_20, UI_COLOR_MUTED, 2);
+    lv_obj_t *m_hdr = ui_create_label(parent, "TOP MODELS  /  90D", &font_monolith_20, UI_COLOR_MUTED, 2);
     lv_obj_set_pos(m_hdr, 24, 958);
     for (uint8_t i = 0; i < AI_MODEL_SLOTS; i++) {
         const int32_t my = 992 + (int32_t)i * 70;
@@ -717,18 +717,19 @@ void mode_ai_stats_update(const ai_snapshot_t *ai, const telemetry_snapshot_t *t
     }
 
     // 2. 刷新选定周期的 Token 统计
+    const bool valid = (ai->usage_mask & (1U << s_period)) != 0;
     const ai_usage_period_t *p = &ai->periods[s_period];
     char tbuf[20], sbuf[28], svbuf[28];
     fmt_tok_k(p->total_k, tbuf, sizeof(tbuf));
-    ui_label_set_text_if_changed(s_total_lbl, tbuf);
+    ui_label_set_text_if_changed(s_total_lbl, valid ? tbuf : "--");
 
     snprintf(sbuf, sizeof(sbuf), "%lu SESSIONS", (unsigned long)p->sessions);
-    ui_label_set_text_if_changed(s_sess_lbl, sbuf);
+    ui_label_set_text_if_changed(s_sess_lbl, valid ? sbuf : "-- SESSIONS");
 
     char usd_sv[16];
     fmt_usd(p->saved_cents, usd_sv, sizeof(usd_sv));
     snprintf(svbuf, sizeof(svbuf), "SAVED %s", usd_sv);
-    ui_label_set_text_if_changed(s_saved_lbl, svbuf);
+    ui_label_set_text_if_changed(s_saved_lbl, valid ? svbuf : "SAVED --");
 
     const uint64_t split_tot = p->agy_k + p->codex_k;
     const int32_t agy_pct = (split_tot > 0) ? (int32_t)((p->agy_k * 100ULL) / split_tot) : 0;
@@ -738,12 +739,12 @@ void mode_ai_stats_update(const ai_snapshot_t *ai, const telemetry_snapshot_t *t
     fmt_tok_k(p->agy_k, atok, sizeof(atok));
     fmt_tok_k(p->codex_k, ctok, sizeof(ctok));
     snprintf(line, sizeof(line), "ANTIGRAVITY  %s (%d%%)", atok, (int)agy_pct);
-    ui_label_set_text_if_changed(s_agy_split_lbl, line);
+    ui_label_set_text_if_changed(s_agy_split_lbl, valid ? line : "ANTIGRAVITY  --");
     update_simple_dotbar(&s_agy_split_bar, agy_pct,
                          ui_theme_is_light() ? lv_color_hex(0x5B4CE6) : lv_color_hex(0x8B7CF6));
 
     snprintf(line, sizeof(line), "CODEX  %s (%d%%)", ctok, (int)cdx_pct);
-    ui_label_set_text_if_changed(s_cdx_split_lbl, line);
+    ui_label_set_text_if_changed(s_cdx_split_lbl, valid ? line : "CODEX  --");
     update_simple_dotbar(&s_cdx_split_bar, cdx_pct, UI_COLOR_WHITE);
 
     // 三段构成点阵条
@@ -769,7 +770,7 @@ void mode_ai_stats_update(const ai_snapshot_t *ai, const telemetry_snapshot_t *t
     fmt_tok_k(p->cache_k, ca_s, sizeof(ca_s));
     fmt_tok_k(p->output_k, ou_s, sizeof(ou_s));
     snprintf(leg_s, sizeof(leg_s), "IN %s  •  CACHE %s  •  OUT %s", in_s, ca_s, ou_s);
-    ui_label_set_text_if_changed(s_type_legend_lbl, leg_s);
+    ui_label_set_text_if_changed(s_type_legend_lbl, valid ? leg_s : "IN --  •  CACHE --  •  OUT --");
 
     // 3. Top 3 模型（单行泛光点阵条）
     for (uint8_t i = 0; i < AI_MODEL_SLOTS; i++) {

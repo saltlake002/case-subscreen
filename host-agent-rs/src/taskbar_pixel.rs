@@ -1,5 +1,5 @@
 use crate::tray::{ControlCmd, SharedState};
-use crate::widget_state::WidgetPrefs;
+use crate::preferences::AgentPrefs;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -986,7 +986,7 @@ struct TaskbarRuntime {
     state: Arc<Mutex<SharedState>>,
     tx: mpsc::Sender<ControlCmd>,
     stop_flag: Arc<AtomicBool>,
-    prefs: WidgetPrefs,
+    prefs: AgentPrefs,
     visible: bool,
     session_locked: bool,
     hidden_for_fullscreen: bool,
@@ -2283,7 +2283,7 @@ fn run_taskbar_thread(
     stop_flag: Arc<AtomicBool>,
     force_visible: bool,
 ) {
-    let mut prefs = WidgetPrefs::load();
+    let mut prefs = AgentPrefs::load();
     if force_visible {
         prefs.taskbar_enabled = true;
     }

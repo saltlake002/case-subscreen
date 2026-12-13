@@ -1,7 +1,6 @@
 use crate::d2d_loader::{
     create_d2d_factory_single_threaded, create_dwrite_factory_shared,
 };
-use crate::desktop_widget::WidgetHandle;
 use crate::serial_link::list_com_ports;
 use crate::sys_info::is_elevated;
 use crate::taskbar_pixel::{TaskbarHandle, TASKBAR_STYLE_NAMES};
@@ -9,7 +8,7 @@ use crate::tray::{
     relaunch_elevated_async, run_autostart_script, run_deploy_update_script, ControlCmd,
     SharedState,
 };
-use crate::widget_state::ACCENT_PRESETS;
+use crate::preferences::ACCENT_PRESETS;
 use std::cell::RefCell;
 use std::fs;
 use std::os::windows::process::CommandExt;
@@ -166,20 +165,12 @@ fn accent_rect(i: usize) -> RectF {
 const SLIDER_CPU_ALERT: RectF = RectF::new(240.0, 334.0, 336.0, 24.0);
 const SLIDER_GPU_ALERT: RectF = RectF::new(240.0, 392.0, 336.0, 24.0);
 const SLIDER_BRIGHTNESS: RectF = RectF::new(594.0, 334.0, 336.0, 24.0);
-fn opacity_rect(i: usize) -> RectF {
-    RectF::new(594.0 + (i as f32) * 86.0, 390.0, 78.0, 28.0)
-}
-// Twin symmetrical 3-row module cards (y = 470..628)
-const CARD_TASKBAR: RectF = RectF::new(240.0, 470.0, 336.0, 158.0);
-const CARD_STRIP: RectF = RectF::new(594.0, 470.0, 336.0, 158.0);
-const TOGGLE_TASKBAR: RectF = RectF::new(241.0, 496.0, 334.0, 44.0);
-const TOGGLE_TASKBAR_FS: RectF = RectF::new(241.0, 540.0, 334.0, 44.0);
-const BTN_TASKBAR_STYLE: RectF = RectF::new(241.0, 584.0, 334.0, 43.0);
-const TOGGLE_STRIP: RectF = RectF::new(595.0, 496.0, 334.0, 44.0);
-const TOGGLE_TOPMOST: RectF = RectF::new(595.0, 540.0, 334.0, 44.0);
-const TOGGLE_CLICKTHROUGH: RectF = RectF::new(595.0, 584.0, 334.0, 43.0);
-const TOGGLE_AUTO_PILOT: RectF = RectF::new(240.0, 646.0, 184.0, 28.0);
-const BTN_PAD_PROFILE: RectF = RectF::new(432.0, 646.0, 168.0, 28.0);
+// Taskbar and HUD settings (y = 470..628)
+const CARD_TASKBAR: RectF = RectF::new(240.0, 470.0, 690.0, 158.0);
+const TOGGLE_TASKBAR: RectF = RectF::new(241.0, 496.0, 688.0, 44.0);
+const TOGGLE_TASKBAR_FS: RectF = RectF::new(241.0, 540.0, 688.0, 44.0);
+const BTN_TASKBAR_STYLE: RectF = RectF::new(241.0, 584.0, 688.0, 43.0);
+const TOGGLE_AUTO_PILOT: RectF = RectF::new(240.0, 646.0, 360.0, 28.0);
 const TOGGLE_LIGHT_THEME: RectF = RectF::new(608.0, 646.0, 164.0, 28.0);
 const TOGGLE_DEMO: RectF = RectF::new(780.0, 646.0, 150.0, 28.0);
 
@@ -207,7 +198,6 @@ pub struct StudioHandle {
     spawning: Arc<AtomicBool>,
     state: Arc<Mutex<SharedState>>,
     tx: mpsc::Sender<ControlCmd>,
-    widget: WidgetHandle,
     taskbar: TaskbarHandle,
 }
 
@@ -215,7 +205,6 @@ impl StudioHandle {
     pub fn new(
         state: Arc<Mutex<SharedState>>,
         tx: mpsc::Sender<ControlCmd>,
-        widget: WidgetHandle,
         taskbar: TaskbarHandle,
     ) -> Self {
         Self {
@@ -223,7 +212,6 @@ impl StudioHandle {
             spawning: Arc::new(AtomicBool::new(false)),
             state,
             tx,
-            widget,
             taskbar,
         }
     }
@@ -258,11 +246,10 @@ impl StudioHandle {
         let spawning_slot = Arc::clone(&self.spawning);
         let state = Arc::clone(&self.state);
         let tx = self.tx.clone();
-        let widget = self.widget.clone();
         let taskbar = self.taskbar.clone();
 
         crate::ui_threads::spawn(move || {
-            run_studio_thread(hwnd_slot, spawning_slot, state, tx, widget, taskbar);
+            run_studio_thread(hwnd_slot, spawning_slot, state, tx, taskbar);
         });
     }
 
@@ -875,7 +862,7 @@ impl StudioRenderer {
 
         // 01 WATCHFACE & 5-MODE DOCK
         self.draw_section_header(rt, b, 66.0, "01 · MONOLITH DOCK & WATCHFACE / 模态与表盘", "");
-        let modes = ["MON", "AUD", "GAL", "PAD", "LIF"];
+        let modes = ["MON", "AUD", "GAL", "AI", "TKN"];
         for (i, label) in modes.iter().enumerate() {
             let r = mode_pill_rect(i);
             let active = st.device_mode as usize == i;
@@ -895,7 +882,7 @@ impl StudioRenderer {
         ];
         for (i, (num, name, desc)) in faces.iter().enumerate() {
             let r = face_rect(i);
-            let active = st.widget_active_face as usize == i;
+            let active = st.active_face as usize == i;
             let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
             self.fill_rect(rt, b, r, if active { accent_soft } else if hov { COL_HOVER } else { COL_SURFACE });
             self.stroke_rect(rt, b, r, if active { COL_SILVER } else { COL_RULE }, 1.0);
@@ -936,7 +923,7 @@ impl StudioRenderer {
         self.draw_section_header(rt, b, 282.0, "03 · THERMAL & LUMINANCE / 温控预警与亮度", "DRAG SLIDERS");
         let cpu_t = st.cpu_alert_c.clamp(60, 100);
         let gpu_t = st.gpu_alert_c.clamp(60, 100);
-        let br = st.widget_brightness.clamp(15, 100);
+        let br = st.brightness.clamp(15, 100);
         self.draw_slider(
             rt,
             b,
@@ -959,51 +946,22 @@ impl StudioRenderer {
             rt,
             b,
             SLIDER_BRIGHTNESS,
-            "副屏亮度 (USB + 桌面模拟)",
+            "机箱副屏亮度",
             &format!("{}%", br),
             (br as f32 - 15.0) / 85.0,
             accent,
         );
 
-        self.text(
-            rt,
-            b,
-            &self.fonts.small,
-            "桌面悬浮副屏不透明度",
-            RectF::new(594.0, 371.0, 220.0, 18.0),
-            COL_SILVER,
-            Align::Left,
-            true,
-        );
-        let opacities: [u8; 4] = [100, 92, 82, 70];
-        for (i, pct) in opacities.iter().enumerate() {
-            let r = opacity_rect(i);
-            let active = st.widget_opacity == *pct;
-            let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
-            self.fill_rect(rt, b, r, if active { COL_ACTIVE } else if hov { COL_HOVER } else { COL_SURFACE });
-            self.stroke_rect(rt, b, r, if active { COL_SILVER } else { COL_RULE }, 1.0);
-            if active {
-                self.fill_rect(rt, b, RectF::new(r.x, r.y + r.h - 2.0, r.w, 2.0), accent);
-            }
-            self.text(
-                rt,
-                b,
-                &self.fonts.mono_sm,
-                &format!("{}%", pct),
-                r,
-                if active { COL_WHITE } else { COL_SILVER },
-                Align::Center,
-                true,
-            );
-        }
+        self.text(rt, b, &self.fonts.small, "亮度由 USB 同步到机箱副屏，范围 15% – 100%",
+                  RectF::new(594.0, 372.0, 336.0, 22.0), COL_MUTED, Align::Left, true);
 
-        // 04 DISPLAY MODULES — Twin symmetrical 3-row panels (Taskbar Pixel Bar | Desktop Strip)
+        // 04 Taskbar and fullscreen HUD
         let fs_hint = if st.taskbar_hide_fullscreen {
             "FULLSCREEN: AUTO-HIDE"
         } else {
             "FULLSCREEN: GAME HUD (CLICK-THROUGH)"
         };
-        self.draw_section_header(rt, b, 438.0, "04 · DISPLAY MODULES / 桌面显示模块", fs_hint);
+        self.draw_section_header(rt, b, 438.0, "04 · TASKBAR & HUD / 任务栏与游戏显示", fs_hint);
 
         // Left Panel: Taskbar Pixel Bar
         self.fill_rect(rt, b, CARD_TASKBAR, COL_SURFACE);
@@ -1074,43 +1032,6 @@ impl StudioRenderer {
         }
         self.stroke_rect(rt, b, CARD_TASKBAR, COL_RULE, 1.0);
 
-        // Right Panel: Desktop Strip
-        self.fill_rect(rt, b, CARD_STRIP, COL_SURFACE);
-        self.fill_rect(rt, b, RectF::new(CARD_STRIP.x, CARD_STRIP.y, CARD_STRIP.w, 26.0), COL_RAIL);
-        self.line(rt, b, CARD_STRIP.x, CARD_STRIP.y + 26.0, CARD_STRIP.x + CARD_STRIP.w, CARD_STRIP.y + 26.0, COL_RULE_DIM, 1.0);
-        self.fill_rect(rt, b, RectF::new(CARD_STRIP.x + 14.0, CARD_STRIP.y + 10.0, 5.0, 5.0), if st.widget_visible { COL_GREEN } else { COL_DIM });
-        self.text(rt, b, &self.fonts.mono_sm, "DESKTOP STRIP · 440:1920 竖屏浮窗", RectF::new(CARD_STRIP.x + 26.0, CARD_STRIP.y, CARD_STRIP.w - 36.0, 26.0), COL_SILVER, Align::Left, true);
-
-        let strip_dim = !st.widget_visible;
-        self.draw_panel_row_toggle(
-            rt, b, TOGGLE_STRIP,
-            "竖屏桌面悬浮副屏", "无框 Direct2D 1:1 实时预览",
-            st.widget_visible,
-            hover.map(|(x, y)| TOGGLE_STRIP.contains(x, y)).unwrap_or(false),
-            false,
-            accent,
-        );
-        self.line(rt, b, CARD_STRIP.x + 14.0, 540.0, CARD_STRIP.x + CARD_STRIP.w - 14.0, 540.0, COL_RULE_DIM, 1.0);
-        self.draw_panel_row_toggle(
-            rt, b, TOGGLE_TOPMOST,
-            "始终置顶", "固定显示于普通应用窗口上方",
-            st.widget_topmost,
-            hover.map(|(x, y)| TOGGLE_TOPMOST.contains(x, y)).unwrap_or(false),
-            strip_dim,
-            accent,
-        );
-        self.line(rt, b, CARD_STRIP.x + 14.0, 584.0, CARD_STRIP.x + CARD_STRIP.w - 14.0, 584.0, COL_RULE_DIM, 1.0);
-        self.draw_panel_row_toggle(
-            rt, b, TOGGLE_CLICKTHROUGH,
-            "鼠标穿透（防误触）", "点击直接穿透至底层窗口",
-            st.widget_click_through,
-            hover.map(|(x, y)| TOGGLE_CLICKTHROUGH.contains(x, y)).unwrap_or(false),
-            strip_dim,
-            accent,
-        );
-        self.stroke_rect(rt, b, CARD_STRIP, COL_RULE, 1.0);
-
-        // Footer utility strip: 4-pill symmetrical Swiss bar (Auto-Pilot | PAD Profile | Theme | Demo)
         self.line(rt, b, 240.0, 638.0, 930.0, 638.0, COL_RULE_DIM, 1.0);
         {
             let r = TOGGLE_AUTO_PILOT;
@@ -1133,24 +1054,6 @@ impl StudioRenderer {
                 true,
             );
             self.draw_rocker(rt, b, r.x + r.w - 42.0, r.y + (r.h - 18.0) * 0.5, st.auto_pilot, false, accent);
-        }
-        {
-            let r = BTN_PAD_PROFILE;
-            let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
-            let p_idx = (st.pad_profile as usize).min(2);
-            let pname = ["WORK", "GAMING", "CREATE"][p_idx];
-            self.fill_rect(rt, b, r, if hov { COL_HOVER } else { COL_SURFACE });
-            self.stroke_rect(rt, b, r, if hov { COL_SILVER } else { COL_RULE }, 1.0);
-            self.text(
-                rt,
-                b,
-                &self.fonts.mono_sm,
-                &format!("PAD 方案: {pname} ›"),
-                r,
-                if hov || p_idx > 0 { COL_WHITE } else { COL_SILVER },
-                Align::Center,
-                true,
-            );
         }
         {
             let r = TOGGLE_LIGHT_THEME;
@@ -1384,7 +1287,7 @@ impl StudioRenderer {
             let t=st.timings.lock().unwrap_or_else(|e|e.into_inner());
             format!("ms P50/95/99 (n)  SAMPLE {}  USB {}  UI {}  SKIP {}", t.collection.summary(),t.sent.summary(),t.painted.summary(),st.missed_ticks)
         };
-        if crate::widget_state::SAVE_FAILED.load(Ordering::Acquire) {latency.push_str(" · 配置保存失败");}
+        if crate::preferences::SAVE_FAILED.load(Ordering::Acquire) {latency.push_str(" · 配置保存失败");}
         let frame_txt = if st.last_frame.is_empty() {
             "Waiting for first telemetry sample..."
         } else {
@@ -1759,17 +1662,12 @@ struct StudioDisplayKey {
     cpu_alert_c: u8,
     gpu_alert_c: u8,
     brightness: u8,
-    opacity: u8,
     taskbar_visible: bool,
     taskbar_hide_fs: bool,
     taskbar_style: u8,
-    widget_visible: bool,
-    widget_topmost: bool,
-    widget_click_through: bool,
     demo_mode: bool,
     auto_pilot: bool,
     auto_pilot_scene: Arc<str>,
-    pad_profile: u8,
 }
 
 impl StudioDisplayKey {
@@ -1798,25 +1696,20 @@ impl StudioDisplayKey {
             gpu_short: st.gpu_short.clone(),
             cpu_full: st.cpu_full.clone(),
             gpu_full: st.gpu_full.clone(),
-            active_face: st.widget_active_face,
+            active_face: st.active_face,
             device_mode: st.device_mode,
             light_theme: st.light_theme,
             rot180: st.rot180,
             accent_rgb: st.accent_rgb,
             cpu_alert_c: st.cpu_alert_c,
             gpu_alert_c: st.gpu_alert_c,
-            brightness: st.widget_brightness,
-            opacity: st.widget_opacity,
+            brightness: st.brightness,
             taskbar_visible: st.taskbar_visible,
             taskbar_hide_fs: st.taskbar_hide_fullscreen,
             taskbar_style: st.taskbar_style,
-            widget_visible: st.widget_visible,
-            widget_topmost: st.widget_topmost,
-            widget_click_through: st.widget_click_through,
             demo_mode: st.demo_mode,
             auto_pilot: st.auto_pilot,
             auto_pilot_scene: st.auto_pilot_scene.clone(),
-            pad_profile: st.pad_profile,
         }
     }
 }
@@ -1826,7 +1719,6 @@ struct StudioRuntime {
     hwnd_slot: Arc<AtomicIsize>,
     state: Arc<Mutex<SharedState>>,
     tx: mpsc::Sender<ControlCmd>,
-    widget: WidgetHandle,
     taskbar: TaskbarHandle,
     renderer: StudioRenderer,
     tab: usize,
@@ -2225,7 +2117,6 @@ impl StudioRuntime {
                 let next_cpu = (60.0 + frac * 40.0).round() as u8;
                 if next_cpu != st.cpu_alert_c {
                     self.state.lock().unwrap_or_else(|e| e.into_inner()).cpu_alert_c = next_cpu;
-                    self.widget.set_alerts(next_cpu, st.gpu_alert_c);
                     let _ = self.tx.send(ControlCmd::SetTheme(st.accent_rgb, next_cpu, st.gpu_alert_c));
                     self.taskbar.refresh();
                 }
@@ -2235,7 +2126,6 @@ impl StudioRuntime {
                 let next_gpu = (60.0 + frac * 40.0).round() as u8;
                 if next_gpu != st.gpu_alert_c {
                     self.state.lock().unwrap_or_else(|e| e.into_inner()).gpu_alert_c = next_gpu;
-                    self.widget.set_alerts(st.cpu_alert_c, next_gpu);
                     let _ = self.tx.send(ControlCmd::SetTheme(st.accent_rgb, st.cpu_alert_c, next_gpu));
                     self.taskbar.refresh();
                 }
@@ -2243,8 +2133,8 @@ impl StudioRuntime {
             DragSlider::Brightness => {
                 let frac = ((lx - SLIDER_BRIGHTNESS.x) / SLIDER_BRIGHTNESS.w).clamp(0.0, 1.0);
                 let next_b = (15.0 + frac * 85.0).round() as u8;
-                if next_b != st.widget_brightness {
-                    self.state.lock().unwrap_or_else(|e| e.into_inner()).widget_brightness = next_b;
+                if next_b != st.brightness {
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).brightness = next_b;
                     let _ = self.tx.send(ControlCmd::SetBrightness(next_b));
                 }
             }
@@ -2288,12 +2178,11 @@ impl StudioRuntime {
 
         match self.tab {
             0 => {
-                // 5-Mode Dock pills (MON / AUD / GAL / PAD / LIF)
+                // 5-Mode Dock pills (MON / AUD / GAL / AI / TKN)
                 for i in 0..5 {
                     if mode_pill_rect(i).contains(lx, ly) {
                         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.device_mode = i as u8;
-                        guard.widget_page = i as u8;
                         drop(guard);
                         let _ = self.tx.send(ControlCmd::SetMode(i as u8));
                         act.invalidate = true;
@@ -2304,9 +2193,8 @@ impl StudioRuntime {
                 for i in 0..4 {
                     if face_rect(i).contains(lx, ly) {
                         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.widget_active_face = i as u8;
+                        guard.active_face = i as u8;
                         guard.device_mode = 0;
-                        guard.widget_page = 0;
                         drop(guard);
                         let _ = self.tx.send(ControlCmd::SetPage(i as u8));
                         act.invalidate = true;
@@ -2317,7 +2205,6 @@ impl StudioRuntime {
                 for (i, (rgb, _)) in ACCENT_PRESETS.iter().enumerate() {
                     if accent_rect(i).contains(lx, ly) {
                         self.state.lock().unwrap_or_else(|e| e.into_inner()).accent_rgb = *rgb;
-                        self.widget.set_accent(*rgb);
                         let _ = self.tx.send(ControlCmd::SetTheme(*rgb, st.cpu_alert_c, st.gpu_alert_c));
                         self.taskbar.refresh();
                         act.invalidate = true;
@@ -2346,16 +2233,6 @@ impl StudioRuntime {
                     act.invalidate = true;
                     return act;
                 }
-                // Opacity presets
-                let opacities: [u8; 4] = [100, 92, 82, 70];
-                for (i, pct) in opacities.iter().enumerate() {
-                    if opacity_rect(i).contains(lx, ly) {
-                        self.state.lock().unwrap_or_else(|e| e.into_inner()).widget_opacity = *pct;
-                        self.widget.set_opacity(*pct);
-                        act.invalidate = true;
-                        return act;
-                    }
-                }
                 // Taskbar Pixel Bar controls
                 if TOGGLE_TASKBAR.contains(lx, ly) {
                     self.state.lock().unwrap_or_else(|e| e.into_inner()).taskbar_visible = !st.taskbar_visible;
@@ -2378,40 +2255,10 @@ impl StudioRuntime {
                     return act;
                 }
                 // Toggles
-                if TOGGLE_STRIP.contains(lx, ly) {
-                    self.state.lock().unwrap_or_else(|e| e.into_inner()).widget_visible = !st.widget_visible;
-                    self.widget.toggle_visible();
-                    act.invalidate = true;
-                    return act;
-                }
-                if TOGGLE_TOPMOST.contains(lx, ly) {
-                    self.state.lock().unwrap_or_else(|e| e.into_inner()).widget_topmost = !st.widget_topmost;
-                    self.widget.toggle_topmost();
-                    act.invalidate = true;
-                    return act;
-                }
-                if TOGGLE_CLICKTHROUGH.contains(lx, ly) {
-                    let next = !st.widget_click_through;
-                    self.state.lock().unwrap_or_else(|e| e.into_inner()).widget_click_through = next;
-                    self.widget.set_click_through(next);
-                    act.invalidate = true;
-                    return act;
-                }
                 if TOGGLE_AUTO_PILOT.contains(lx, ly) {
                     let next = !st.auto_pilot;
                     self.state.lock().unwrap_or_else(|e| e.into_inner()).auto_pilot = next;
                     let _ = self.tx.send(ControlCmd::SetAutoPilot(next));
-                    act.invalidate = true;
-                    return act;
-                }
-                if BTN_PAD_PROFILE.contains(lx, ly) {
-                    let next = (st.pad_profile + 1) % 3;
-                    {
-                        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        g.pad_profile = next;
-                        g.pad.profile = next;
-                    }
-                    let _ = self.tx.send(ControlCmd::SetPadProfile(next));
                     act.invalidate = true;
                     return act;
                 }
@@ -2993,7 +2840,6 @@ fn run_studio_thread(
     spawning_slot: Arc<AtomicBool>,
     state: Arc<Mutex<SharedState>>,
     tx: mpsc::Sender<ControlCmd>,
-    widget: WidgetHandle,
     taskbar: TaskbarHandle,
 ) {
     unsafe {
@@ -3112,7 +2958,6 @@ fn run_studio_thread(
         hwnd_slot: Arc::clone(&hwnd_slot),
         state,
         tx,
-        widget,
         taskbar,
         renderer,
         tab: 0,

@@ -54,6 +54,7 @@ typedef struct {
 
 typedef struct {
     bool     has_live;
+    uint8_t  usage_mask; // bit 0 = 90 days, bit 1 = week, bit 2 = today
     uint32_t version;
 
     // 04 AI 灯塔实时状态
@@ -101,6 +102,8 @@ void ai_store_push_hist(const uint8_t agy_curve[AI_CURVE_DAYS],
                         const uint8_t codex_curve[AI_CURVE_DAYS],
                         const uint8_t heat[AI_HEAT_DAYS],
                         const char *m0, const char *m1, const char *m2, const char *m3);
+void ai_store_clear_usage(uint8_t period);
+void ai_store_expire(int64_t now_us);
 void ai_store_ack_local(void);
 void ai_store_get_snapshot(ai_snapshot_t *out);
 bool ai_store_has_attention(void);

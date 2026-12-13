@@ -10,7 +10,6 @@
 #include "core/audio_store.h"
 #include "core/brightness_ctrl.h"
 #include "core/gallery_store.h"
-#include "core/pad_store.h"
 #include "core/telemetry_store.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -60,7 +59,6 @@ void app_main(void)
     // 2. 初始化核心监控、声学、宏键盘与 7MB 画廊数据仓库
     telemetry_store_init();
     audio_store_init();
-    pad_store_init();
     ai_store_init();
     if (gallery_store_init() != ESP_OK) {
         ESP_LOGW(TAG, "7MB 画廊存储挂载异常，仍可使用瑞士翻页钟");

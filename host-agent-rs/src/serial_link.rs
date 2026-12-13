@@ -295,9 +295,7 @@ struct Outbox {
     dim: bool,
     audio_frame: Option<Arc<str>>,
     media_frame: Option<Arc<str>>,
-    pad_frame: Option<Arc<str>>,
-    pad_cfg_frames: Option<Arc<[String]>>,
-    ai_frames: Vec<String>,
+    ai_frames: [Option<String>; crate::ai_monitor::FRAME_COUNT],
     art_payload: Option<Option<Arc<[u8]>>>,
     np_bmp_payload: Option<Option<(u16, u16, Arc<[u8]>)>>,
     page: Option<u8>,
@@ -325,14 +323,11 @@ impl LinkSender {
     }
     pub fn publish_audio(&self, frame: Arc<str>) { self.update(|o| o.audio_frame = Some(frame)); }
     pub fn publish_media(&self, frame: Arc<str>) { self.update(|o| o.media_frame = Some(frame)); }
-    pub fn publish_pad(&self, frame: Arc<str>) { self.update(|o| o.pad_frame = Some(frame)); }
-    pub fn publish_ai(&self, frames: Arc<[String]>) {
+    pub fn publish_ai(&self, frames: Vec<(usize, String)>) {
         self.update(|o| {
-            // Keep queue bounded while preserving newest AI state/quota/usage frames
-            if o.ai_frames.len() > 64 {
-                o.ai_frames.clear();
+            for (slot, frame) in frames {
+                o.ai_frames[slot] = Some(frame);
             }
-            o.ai_frames.extend(frames.iter().cloned());
         });
     }
     pub fn publish_art(&self, jpeg: Option<Arc<[u8]>>) { self.update(|o| o.art_payload = Some(jpeg)); }
@@ -353,7 +348,7 @@ impl Link {
         stop: Arc<AtomicBool>,
         cmd_tx: Option<mpsc::Sender<ControlCmd>>,
     ) -> Self {
-        let prefs = crate::widget_state::WidgetPrefs::load();
+        let prefs = crate::preferences::AgentPrefs::load();
         let outbox = Arc::new(Mutex::new(Outbox {
             page: Some(prefs.active_face.min(3)),
             mode: Some(prefs.mode.min(4)),
@@ -392,7 +387,6 @@ impl Link {
     pub fn set_rot180(&self, rot180: bool) { self.update(|o| o.rot180 = Some(rot180)); }
     pub fn set_idle_dim(&self, dim: bool) { self.update(|o| o.dim = dim); }
     pub fn set_sleep(&self, sleep: bool) { self.update(|o| o.sleep = Some(sleep)); }
-    pub fn set_pad_cfg(&self, frames: Arc<[String]>) { self.update(|o| o.pad_cfg_frames = Some(frames)); }
     pub fn rescan(&self, force: bool) { self.update(|o| { o.hotplug = true; o.rescan |= force; }); }
     pub fn lease(&self, req: LeaseRequest) { self.update(|o| { if o.lease.is_none() { o.lease = Some(req); } }); }
 }
@@ -426,26 +420,26 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
     let mut sent_rot180: Option<bool> = None;
     let mut sent_dim = None;
     let mut sent_sleep: Option<bool> = None;
-    let mut sent_pad_cfg: Option<Arc<[String]>> = None;
     let mut next_time_sync = Instant::now();
     let mut latest = None;
     let mut latest_audio: Option<Arc<str>> = None;
     let mut latest_media: Option<Arc<str>> = None;
-    let mut latest_pad: Option<Arc<str>> = None;
-    let mut pending_ai: Vec<String> = Vec::new();
     let mut pending_art: Option<Option<Arc<[u8]>>> = None;
     let mut pending_np: Option<Option<(u16, u16, Arc<[u8]>)>> = None;
     while !stop.load(Ordering::Acquire) {
-        let (mut page, mut mode, mut brightness, theme, mut light_theme, mut rot180, sleep, dim, pad_cfg, lease, hotplug, reset) = {
+        let (mut page, mut mode, mut brightness, theme, mut light_theme, mut rot180, sleep, dim, pending_ai, lease, hotplug, reset) = {
             let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(frame) = out.frame.take() { latest = Some(frame); }
             if let Some(af) = out.audio_frame.take() { latest_audio = Some(af); }
             if let Some(mf) = out.media_frame.take() { latest_media = Some(mf); }
-            if let Some(pf) = out.pad_frame.take() { latest_pad = Some(pf); }
-            if !out.ai_frames.is_empty() { pending_ai.append(&mut out.ai_frames); }
+            let ai = if port.is_some() && !out.rescan && out.lease.is_none() && out.sleep != Some(true) {
+                std::mem::take(&mut out.ai_frames)
+            } else {
+                Default::default()
+            };
             if let Some(ap) = out.art_payload.take() { pending_art = Some(ap); }
             if let Some(np) = out.np_bmp_payload.take() { pending_np = Some(np); }
-            (out.page, out.mode, out.brightness, out.theme, out.light_theme, out.rot180, out.sleep, out.dim, out.pad_cfg_frames.clone(), out.lease.take(), std::mem::take(&mut out.hotplug), std::mem::take(&mut out.rescan))
+            (out.page, out.mode, out.brightness, out.theme, out.light_theme, out.rot180, out.sleep, out.dim, ai, out.lease.take(), std::mem::take(&mut out.hotplug), std::mem::take(&mut out.rescan))
         };
         if reset || lease.is_some() {
             port = None;
@@ -487,9 +481,7 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                         sent_rot180 = None;
                         sent_sleep = None;
                         sent_dim = None;
-                        latest_pad = None;
-                        if let Some(tx) = &cmd_tx { let _ = tx.send(ControlCmd::RefreshPad); }
-                        sent_pad_cfg = None;
+                        if let Some(tx) = &cmd_tx { let _ = tx.send(ControlCmd::RefreshAi); }
                         next_time_sync = Instant::now();
                     }
                 }
@@ -584,27 +576,17 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                 }
                 if sleep != sent_sleep {
                     if sent_sleep == Some(true) && sleep == Some(false) {
-                        if let Some(tx) = &cmd_tx { let _ = tx.send(ControlCmd::RefreshPad); }
+                        if let Some(tx) = &cmd_tx { let _ = tx.send(ControlCmd::RefreshAi); }
                     }
                     if let Some(s) = sleep {
                         sp.write_all(encode_sleep_cmd(s).as_bytes())?;
                     }
                     sent_sleep = sleep;
                 }
-                if pad_cfg.as_deref() != sent_pad_cfg.as_deref() {
-                    if let Some(ref frames) = pad_cfg {
-                        for f in frames.iter() {
-                            sp.write_all(f.as_bytes())?;
-                        }
-                    }
-                    sent_pad_cfg = pad_cfg.clone();
-                }
                 if sleep == Some(true) {
                     latest = None;
                     latest_audio = None;
                     latest_media = None;
-                    latest_pad = None;
-                    pending_ai.clear();
                     pending_art = None;
                     pending_np = None;
                 } else {
@@ -625,13 +607,8 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                     if let Some(mf) = latest_media.take() {
                         sp.write_all(mf.as_bytes())?;
                     }
-                    if let Some(pf) = latest_pad.take() {
-                        sp.write_all(pf.as_bytes())?;
-                    }
-                    if !pending_ai.is_empty() {
-                        for af in pending_ai.drain(..) {
-                            sp.write_all(af.as_bytes())?;
-                        }
+                    for frame in pending_ai.into_iter().flatten() {
+                        sp.write_all(frame.as_bytes())?;
                     }
                     if let Some(art_opt) = pending_art.take() {
                         match art_opt {
@@ -692,6 +669,23 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offline_ai_queue_keeps_latest_per_slot() {
+        let sender = LinkSender {
+            outbox: Arc::new(Mutex::new(Outbox::default())),
+            wake: mpsc::sync_channel(1).0,
+        };
+        sender.publish_ai(vec![(1, "quota".into())]);
+        for n in 0..1000 {
+            sender.publish_ai(vec![(0, n.to_string()), (13, format!("history {n}"))]);
+        }
+        let queue = sender.outbox.lock().unwrap();
+        assert_eq!(queue.ai_frames.iter().flatten().count(), 3);
+        assert_eq!(queue.ai_frames[0].as_deref(), Some("999"));
+        assert_eq!(queue.ai_frames[1].as_deref(), Some("quota"));
+        assert_eq!(queue.ai_frames[13].as_deref(), Some("history 999"));
+    }
+
     #[test]
     fn offline_link_acks_maintenance_and_stops() {
         let state = Arc::new(Mutex::new(SharedState::default()));

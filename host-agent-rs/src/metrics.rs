@@ -248,16 +248,6 @@ pub fn encode_media_cmd(
     wrap_frame(&body)
 }
 
-pub fn encode_pad_cmd(mic_muted: Option<bool>, high_perf: bool, audio_out: &str) -> String {
-    let out = sanitize_media_field(audio_out, 20, "DEFAULT");
-    let body = format!(
-        "PAD,{},{},{out}",
-        mic_muted.map_or(2, u8::from),
-        if high_perf { 1 } else { 0 }
-    );
-    wrap_frame(&body)
-}
-
 pub fn encode_time_cmd(year: u16, mon: u8, day: u8, hour: u8, min: u8, sec: u8, wday: u8) -> String {
     let body = format!("TIME,{year},{mon},{day},{hour},{min},{sec},{wday}");
     wrap_frame(&body)
@@ -309,17 +299,6 @@ pub fn encode_np_bmp_cmd(w: u16, h: u16, total_size: u32) -> String {
 
 pub fn encode_np_clear_cmd() -> String {
     wrap_frame("NP_CLR")
-}
-
-pub fn encode_pad_cfg_cmd(slot: u8, custom: bool, title: &str, sub: &str) -> String {
-    let t = sanitize_media_field(title, 15, "KEY");
-    let s = sanitize_media_field(sub, 17, "");
-    let body = format!(
-        "PAD_CFG,{},{},{t}|{s}",
-        slot.min(9),
-        if custom { 1 } else { 0 }
-    );
-    wrap_frame(&body)
 }
 
 pub fn encode_theme_cmd(accent_rgb: u32, cpu_alert_c: u8, gpu_alert_c: u8) -> String {
@@ -503,12 +482,6 @@ mod tests {
         let (mb, mc) = mf.trim().trim_start_matches('$').split_once('*').unwrap();
         assert_eq!(mb, "MEDIA,1,95,210,InstantCrush|Daft Punk|SPOTIFY");
         assert_eq!(xor_checksum(mb), u8::from_str_radix(mc, 16).unwrap());
-
-        assert!(encode_pad_cmd(None, false, "HEADSET").starts_with("$PAD,2,0,"));
-        let pf = encode_pad_cmd(Some(true), false, "HEADSET");
-        let (pb, pc) = pf.trim().trim_start_matches('$').split_once('*').unwrap();
-        assert_eq!(pb, "PAD,1,0,HEADSET");
-        assert_eq!(xor_checksum(pb), u8::from_str_radix(pc, 16).unwrap());
 
         let tf = encode_time_cmd(2026, 12, 12, 18, 30, 5, 6);
         let (tb, tc) = tf.trim().trim_start_matches('$').split_once('*').unwrap();

@@ -4,25 +4,25 @@
 
 **CaseSubscreen** 是一套面向 PC 机箱内置长条竖屏（**ESP32-P4X rev3 + FL51277 10.11" `440×1920` RGB888 60Hz 触控屏**）与 Windows 11 桌面的极简工业级桌面伴侣系统。
 
-电脑端采用 **100% 纯原生 Rust** 打造，**零浏览器内核 / 零 Electron / 零 WebView2 / 零额外监控软件（无需 HWiNFO / AIDA64 / RTSS）**，单文件 `.exe` 不足 **1 MB**，集成：
+电脑端采用 **100% 纯原生 Rust** 打造，**零浏览器内核 / 零 Electron / 零 WebView2 / 零额外监控软件（无需 HWiNFO / AIDA64 / RTSS）**，单文件 `.exe`，集成：
 - **底层硬件直采引擎**：AMD Zen 1~5 PawnIO + AMD ADL2 + NVIDIA NVML + 原生 ETW 逐帧 1% Low + Win32 SysInfo
 - **零分配 32 段 60Hz 声学频谱引擎**：WASAPI Loopback 1024-pt Radix-2 FFT + Windows SMTC 专辑封面提取 + GDI 中日韩歌名位图光栅化（非 AUD 模式 0.0% CPU 休眠）
 - **智能场景导演（Auto-Pilot）**：基于游戏帧率 / 音乐播放 / 键鼠空闲 / 温控红警自动切换副屏模态与亮度
-- **Windows 11 任务栏像素监控条（Pixel Bar）** + **440:1920 原生 Direct2D 悬浮副屏** + **按需拉起的 Monolith Studio 中控台**
+- **Windows 11 任务栏像素监控条（Pixel Bar）** + **按需拉起的 Monolith Studio 中控台**
 
 ---
 
 ## Monolith OS v4.0 五大功能模态
 
-底部 5 槽工业 Dock（`01 MON | 02 AUD | 03 GAL | 04 PAD | 05 LIF`）直切，全部系统配置由 PC 端 **Monolith Studio** 统一管理，副屏 100% 聚焦展示与高频触控交互：
+底部 5 槽工业 Dock（`01 MON | 02 AUD | 03 GAL | 04 AI | 05 TKN`）直切，全部系统配置由 PC 端 **Monolith Studio** 统一管理，副屏 100% 聚焦展示与高频触控交互：
 
 | 模态 | 名称 | 核心能力 |
 | :--- | :--- | :--- |
 | **`01 MON`** | **硬件遥测监控** | 内嵌 4 套高定表盘：`SWISS` 瑞士印刷大数字、`BRAUN` 博朗游标尺、`MATRIX` 点阵先锋、`AVIONICS` 航电姿态仪（再次点击 `MON` 或 Studio 一键切换） |
 | **`02 AUD`** | **声学频谱 + Hi-Fi 中控** | 32×24 60Hz LED 点阵频谱、博朗立体声 VU 电平表、**ESP32-P4 硬件 JPEG 144×144 SMTC 专辑封面**、**零字库膨胀 DirectWrite/GDI 中日韩歌名显示**、实体切歌键与带刻度主音量推子 |
 | **`03 GAL`** | **7MB 艺术画廊 + 翻页钟** | 双色调机械翻页钟 + 60 格博朗秒针游标尺 + 10 槽位 7MB FATFS 静态海报架（`432×1840` 硬件 JPEG）+ **拖入 `.gif` 自动编码 `MCLP` 硬件解码动态循环壁纸** |
-| **`04 PAD`** | **工业 Macro Pad + 番茄钟** | 机械番茄钟（15/25/45/60m + 到点红警）+ 2×5 TE/博朗风机械键帽（一键切耳机/音箱、硬件麦静音红灯、截图、电源计划等），支持 Studio 一键切换 **`WORK / GAMING / CREATOR`** 3 套宏方案 |
-| **`05 LIF`** | **像素生命 + 粒子反应堆** | 400MHz 芯片本地 60Hz 运算：温度/功耗驱动的 `MONO-BOT` 像素电子宠物（可点屏投喂爱心）↔ 物理重力沙漏 + 56 颗功耗驱动雷达粒子反应堆（触屏冲击波） |
+| **`04 AI`** | **AI 状态** | 分别显示 Codex Desktop 和 T3 Gemini 的工作、完成和提醒状态 |
+| **`05 TKN`** | **用量统计** | 配额、分周期用量、模型排名与历史趋势 |
 
 ---
 
@@ -43,18 +43,16 @@ flowchart LR
         S["Sensors & Media\nPawnIO · ADL2 · NVML · ETW FPS · WASAPI FFT · SMTC"]
         AP["Auto-Pilot & Macro Engine\nScene Director · PolicyConfig · SendInput · WIC/GIF"]
         TB["Taskbar Pixel Bar\nUpdateLayeredWindow Bitmap"]
-        DW["Desktop Floating Subscreen\n440:1920 WARP Direct2D"]
         ST["Monolith Studio (On-Demand)\nDock · Theme · Auto-Pilot · Drag&Drop · OTA Lab"]
         S --> AP
         AP --> TB
-        AP --> DW
         AP --> ST
     end
 
     subgraph MCU["ESP32-P4X + FL51277 440x1920 60Hz"]
         CDC["TinyUSB HS CDC ACM\nTelemetry · 30Hz Audio · Cover Art · CJK Bitmap · Gallery/GIF · OTA"]
         HW["ESP32-P4 Hardware Engines\nPPA 180° · HW JPEG · 32MB PSRAM · 7MB FATFS · Dual OTA"]
-        UI["LVGL 9 Monolith OS v4.0\nMON · AUD · GAL · PAD · LIF @ 60Hz"]
+        UI["LVGL 9 Monolith OS v4.0\nMON · AUD · GAL · AI · TKN @ 60Hz"]
         CDC <--> HW <--> UI
     end
 
@@ -79,8 +77,8 @@ cargo build --release --locked --offline
 # 日常托盘 + 任务栏像素条（推荐）
 .\target\release\case-subscreen-agent.exe --taskbar
 
-# 同时打开任务栏像素条 + 竖屏悬浮副屏 + Monolith Studio 中控台
-.\target\release\case-subscreen-agent.exe --taskbar --open-screen --studio
+# 同时打开任务栏像素条 + Monolith Studio 中控台
+.\target\release\case-subscreen-agent.exe --taskbar --studio
 
 # 导出 6 面板高清 UI 预览长图（target/ui-preview/monolith_v4_showcase.png）
 cargo test --release --locked --offline export_ui_preview -- --ignored --nocapture
@@ -116,7 +114,7 @@ cargo test --release --locked --offline export_ui_preview -- --ignored --nocaptu
 | 声学与媒体 (`$A`/`$MEDIA`) | `$A,<32_b36>,pL,pR,vol,mute*XX` | 30Hz 32 段频谱、立体声 VU、主音量与播放进度 |
 | 封面与中日韩歌名 (`$ART_PUT`/`$NP_BMP`) | `$ART_PUT,<bytes>*XX` / `$NP_BMP,216,72,7776*XX` | 144×144 硬件 JPEG 专辑封面与 216×72 A4 抗锯齿歌名位图 |
 | 7MB 画廊与动态 GIF (`$GAL_PUT`/`$CLIP_PUT`) | `$GAL_PUT,<slot>,<sz>,<sha256>*XX` / `$CLIP_PUT,<sz>,<sha256>*XX` | 4KB ACK 流控 + SHA-256 校验静态海报 / `MCLP` 动态壁纸上传 |
-| 宏键盘与方案 (`$PAD`/`$PAD_CFG`/`$ACT`) | `$PAD_CFG,<slot>,<custom>,<title>\|<sub>*XX` | 麦克风状态 0 为开启、1 为静音、2 为未知。触屏请求等待主机回读 |
+| AI 状态与用量 | `$AI_*` | 状态心跳间隔 5 秒，重连时重新同步。用量缺失时发送 NA |
 | 时钟/主题/背光/电源 (`$TIME`/`$C`/`$B`/`$S`) | `$TIME,2026,12,12,19,30,0,6*XX` / `$S,LIGHT,1*XX` | 日历同步、主题色与红警、CIE 调光、休眠与 180° 倒装 |
 | 免拔线高速 OTA (`$OTA_BEGIN`) | `$OTA_BEGIN,<bytes>,<sha256>*XX\n` | 右侧 USB 口 4KB 流控高速写入另一 OTA 分区并校验重启 |
 

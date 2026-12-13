@@ -5,7 +5,7 @@
 //!      — authoritative T3 Code running turns, exact start/completion timestamps, active models, pending approvals/inputs
 //!   2. `%USERPROFILE%\.t3\caches\*.json` — Codex (5H/7D) & Antigravity (4 windows) live quota & reset timers
 //!   3. `%USERPROFILE%\.t3\userdata\usage-summary-cache-v1.json` — 90D/7D/1D tokens, cost, savings, Top 3 models, 30D curve, 98D heatmap
-//!   4. Standalone Codex CLI lock/session fallback (`.codex/thread-writer-locks`, `.codex/sessions`)
+//!   4. Codex Desktop thread_history_1.sqlite + state_5.sqlite (turn metadata only)
 //!   5. Optional localhost-only HTTP webhook `POST http://127.0.0.1:17440/ai`
 
 use crate::metrics::wrap_frame;
@@ -21,6 +21,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+// Fixed wire order: beacon, six quotas, three usage periods, three models and history.
+pub const FRAME_COUNT: usize = 14;
+const HEARTBEAT: Duration = Duration::from_secs(5);
+const SOURCE_GRACE: Duration = Duration::from_secs(15);
 const AI_STATE_STANDBY: u8 = 0;
 const AI_STATE_WORKING: u8 = 1;
 const AI_STATE_READY: u8 = 2;
@@ -410,13 +414,17 @@ fn scan_quotas(home: &Path, now_epoch: i64) -> [QuotaRow; 6] {
         if windows.is_empty() { continue; }
         let checked = limits.get("checkedAt").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
+        // Never turn an outdated local quota sample into a fresh low-quota alarm.
+        if parse_iso8601_utc(&checked).is_none_or(|at| !(0..=3600).contains(&(now_epoch-at))) {continue;}
         let parse_win = |w: &Json, prov: u8, def_label: &str| -> QuotaRow {
-            let used = w.get("usedPercent").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let unavailable=QuotaRow{provider:prov,label:def_label.into(),..Default::default()};
+            let Some(used) = w.get("usedPercent").and_then(|v| v.as_f64()) else {return unavailable;};
             let rem = (100.0 - used).round().clamp(0.0, 100.0) as i8;
             let dur_mins = w.get("windowDurationMins").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let (pace, rst) = if let Some(rs) = w.get("resetsAt").and_then(|v| v.as_str()) {
                 if let Some(ep) = parse_iso8601_utc(rs) {
-                    let diff = (ep - now_epoch).max(0);
+                    if ep<=now_epoch{return unavailable;}
+                    let diff = ep - now_epoch;
                     let p_pct = if dur_mins > 0.0 {
                         ((diff as f64 / (dur_mins * 60.0)) * 100.0).round().clamp(0.0, 100.0) as i8
                     } else {
@@ -469,12 +477,12 @@ fn scan_quotas(home: &Path, now_epoch: i64) -> [QuotaRow; 6] {
 
 #[derive(Default, Clone)]
 struct PeriodAgg {
-    total_k: u64,
-    agy_k: u64,
-    codex_k: u64,
-    input_k: u64,
-    cache_k: u64,
-    output_k: u64,
+    total_tokens: u64,
+    agy_tokens: u64,
+    codex_tokens: u64,
+    input_tokens: u64,
+    cache_tokens: u64,
+    output_tokens: u64,
     sessions: u32,
     cost_cents: u32,
     saved_cents: u32,
@@ -482,8 +490,9 @@ struct PeriodAgg {
 
 #[derive(Default, Clone)]
 struct UsageDigest {
+    expires_at: i64,
     periods: [PeriodAgg; 3],
-    models: Vec<(u8, u64, u32, u8, String)>, // (prov, tok_k, cost_cents, pct, name)
+    models: Vec<(u8, u64, u32, u8, String)>, // (prov, tokens, cost_cents, pct, name)
     curve_agy: String,
     curve_cdx: String,
     heat_98: String,
@@ -514,6 +523,21 @@ fn scan_usage_summary(home: &Path) -> Option<UsageDigest> {
     let buckets = summary.get("buckets")?.as_arr()?;
 
     let today = local_today_days();
+    let read_at = parse_iso8601_utc(best_read_at)?;
+    let now = today_epoch();
+    if !(now - 86_400..=now + 5).contains(&read_at) {
+        return None;
+    }
+    let mut usage = aggregate_usage(buckets, today)?;
+    usage.expires_at = read_at + 86_400;
+    Some(usage)
+}
+
+fn today_epoch()->i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+fn aggregate_usage(buckets:&[Json],today:i64)->Option<UsageDigest>{
     let mut periods = [PeriodAgg::default(), PeriodAgg::default(), PeriodAgg::default()];
     let mut model_map: HashMap<(u8, String), (u64, f64)> = HashMap::new();
     let mut day_agy: HashMap<i64, u64> = HashMap::new();
@@ -521,12 +545,13 @@ fn scan_usage_summary(home: &Path) -> Option<UsageDigest> {
     let mut day_tot: HashMap<i64, u64> = HashMap::new();
     let mut latest_agy_day: i64 = -1;
     let mut latest_cdx_day: i64 = -1;
-    let mut latest_agy_model = String::from("GEMINI-4-NEON");
-    let mut latest_cdx_model = String::from("GPT-6.3-ASTRA");
+    let mut latest_agy_model = String::from("--");
+    let mut latest_cdx_model = String::from("--");
 
     for b in buckets {
         let Some(day_str) = b.get("day").and_then(|v| v.as_str()) else { continue; };
         let Some(day_num) = parse_ymd(day_str) else { continue; };
+        if day_num > today || day_num < today-97 {continue;}
         let prov_str = b.get("provider").and_then(|v| v.as_str()).unwrap_or("");
         let prov = if prov_str == "antigravity" { PROV_AGY } else { PROV_CODEX };
         let model = b.get("model").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
@@ -549,16 +574,20 @@ fn scan_usage_summary(home: &Path) -> Option<UsageDigest> {
             latest_cdx_model = sanitize_field(model, 20);
         }
 
+        *day_agy.entry(day_num).or_default() += if prov==PROV_AGY {sum_tok} else {0};
+        *day_cdx.entry(day_num).or_default() += if prov==PROV_CODEX {sum_tok} else {0};
+        *day_tot.entry(day_num).or_default() += sum_tok;
+        if day_num<today-89 {continue;}
         let add_to = |p: &mut PeriodAgg| {
-            p.total_k = p.total_k.saturating_add(sum_tok / 1000);
+            p.total_tokens = p.total_tokens.saturating_add(sum_tok);
             if prov == PROV_AGY {
-                p.agy_k = p.agy_k.saturating_add(sum_tok / 1000);
+                p.agy_tokens = p.agy_tokens.saturating_add(sum_tok);
             } else {
-                p.codex_k = p.codex_k.saturating_add(sum_tok / 1000);
+                p.codex_tokens = p.codex_tokens.saturating_add(sum_tok);
             }
-            p.input_k = p.input_k.saturating_add((uncached + cache_w) / 1000);
-            p.cache_k = p.cache_k.saturating_add(cached / 1000);
-            p.output_k = p.output_k.saturating_add(out_t / 1000);
+            p.input_tokens = p.input_tokens.saturating_add(uncached + cache_w);
+            p.cache_tokens = p.cache_tokens.saturating_add(cached);
+            p.output_tokens = p.output_tokens.saturating_add(out_t);
             p.sessions = p.sessions.saturating_add(sess);
             p.cost_cents = p.cost_cents.saturating_add((cost * 100.0).round().max(0.0) as u32);
             p.saved_cents = p.saved_cents.saturating_add((saved * 100.0).round().max(0.0) as u32);
@@ -573,15 +602,9 @@ fn scan_usage_summary(home: &Path) -> Option<UsageDigest> {
         }
 
         let entry = model_map.entry((prov, sanitize_field(model, 22))).or_insert((0, 0.0));
-        entry.0 = entry.0.saturating_add(sum_tok / 1000);
+        entry.0 = entry.0.saturating_add(sum_tok);
         entry.1 += cost;
 
-        if prov == PROV_AGY {
-            *day_agy.entry(day_num).or_insert(0) += sum_tok;
-        } else {
-            *day_cdx.entry(day_num).or_insert(0) += sum_tok;
-        }
-        *day_tot.entry(day_num).or_insert(0) += sum_tok;
     }
 
     // Top 3 models by token count
@@ -590,7 +613,7 @@ fn scan_usage_summary(home: &Path) -> Option<UsageDigest> {
         .map(|((prov, name), (tk, c))| (prov, name, tk, c))
         .collect();
     mvec.sort_by(|a, b| b.2.cmp(&a.2));
-    let tot_90_k = periods[0].total_k.max(1);
+    let tot_90_k = periods[0].total_tokens.max(1);
     let models = mvec
         .into_iter()
         .take(3)
@@ -652,6 +675,7 @@ fn scan_usage_summary(home: &Path) -> Option<UsageDigest> {
     ];
 
     Some(UsageDigest {
+        expires_at: 0,
         periods,
         models,
         curve_agy,
@@ -779,18 +803,13 @@ fn t3_db_signature(home: &Path) -> (FileSig, FileSig) {
 }
 
 #[derive(Default, Clone)]
-struct T3DbSnapshot {
+struct T3Snapshot {
     valid: bool,
     agy_running_cnt: u8,
-    cdx_running_cnt: u8,
     agy_started_epoch: Option<i64>,
-    cdx_started_epoch: Option<i64>,
     agy_last_done_epoch: Option<i64>,
-    cdx_last_done_epoch: Option<i64>,
     agy_last_failed: bool,
-    cdx_last_failed: bool,
     agy_live_model: Option<String>,
-    cdx_live_model: Option<String>,
     pending_req_kind: Option<String>,
     pending_req_epoch: Option<i64>,
 }
@@ -816,17 +835,6 @@ fn extract_run_started_epoch(payload_json: &str, fallback_iso: &str) -> Option<i
     parse_iso8601_utc(fallback_iso)
 }
 
-fn classify_t3_provider(provider: &str) -> Option<u8> {
-    let p = provider.to_ascii_lowercase();
-    if p.starts_with("antigravity") {
-        Some(PROV_AGY)
-    } else if p.starts_with("codex") {
-        Some(PROV_CODEX)
-    } else {
-        None
-    }
-}
-
 unsafe fn sqlite_query<F: FnMut(*mut c_void)>(
     api: &WinSqliteApi,
     db: *mut c_void,
@@ -839,20 +847,20 @@ unsafe fn sqlite_query<F: FnMut(*mut c_void)>(
     if prc != SQLITE_OK || stmt.is_null() {
         return false;
     }
-    loop {
+    let ok = loop {
         let src = (api.step)(stmt);
         if src == SQLITE_ROW {
             on_row(stmt);
         } else {
-            break;
+            break src == 101; // SQLITE_DONE, never treat BUSY or IOERR as empty results
         }
-    }
+    };
     (api.finalize)(stmt);
-    true
+    ok
 }
 
-fn read_t3_db_snapshot(home: &Path, now_epoch: i64) -> T3DbSnapshot {
-    let mut snap = T3DbSnapshot::default();
+fn read_t3_db_snapshot(home: &Path, now_epoch: i64) -> T3Snapshot {
+    let mut snap = T3Snapshot::default();
     let db_path = home.join(".t3").join("userdata").join("statev2.sqlite");
     if !db_path.is_file() {
         return snap;
@@ -887,34 +895,24 @@ fn read_t3_db_snapshot(home: &Path, now_epoch: i64) -> T3DbSnapshot {
             db,
             "SELECT provider, requested_at, payload_json \
              FROM orchestration_v2_projection_runs \
-             WHERE status = 'running' \
+             WHERE provider LIKE 'antigravity%' AND status = 'running' \
              ORDER BY requested_at ASC LIMIT 16",
             |stmt| {
-                let Some(prov_s) = sqlite_col_str(api, stmt, 0) else { return; };
                 let Some(req_s) = sqlite_col_str(api, stmt, 1) else { return; };
                 let payload_s = sqlite_col_str(api, stmt, 2).unwrap_or_default();
-                let Some(prov) = classify_t3_provider(&prov_s) else { return; };
                 let Some(start_ep) = extract_run_started_epoch(&payload_s, &req_s) else { return; };
                 // Guard against stale zombie rows older than 12 hours
                 if now_epoch - start_ep > 12 * 3600 || start_ep > now_epoch + 120 {
                     return;
                 }
                 let model = extract_run_model(&payload_s);
-                if prov == PROV_AGY {
+                {
                     snap.agy_running_cnt = snap.agy_running_cnt.saturating_add(1);
                     if snap.agy_started_epoch.map_or(true, |cur| start_ep < cur) {
                         snap.agy_started_epoch = Some(start_ep);
                     }
                     if model.is_some() {
                         snap.agy_live_model = model;
-                    }
-                } else {
-                    snap.cdx_running_cnt = snap.cdx_running_cnt.saturating_add(1);
-                    if snap.cdx_started_epoch.map_or(true, |cur| start_ep < cur) {
-                        snap.cdx_started_epoch = Some(start_ep);
-                    }
-                    if model.is_some() {
-                        snap.cdx_live_model = model;
                     }
                 }
             },
@@ -926,33 +924,25 @@ fn read_t3_db_snapshot(home: &Path, now_epoch: i64) -> T3DbSnapshot {
             db,
             "SELECT provider, status, completed_at, payload_json \
              FROM orchestration_v2_projection_runs \
-             WHERE status != 'running' AND completed_at IS NOT NULL \
+             WHERE provider LIKE 'antigravity%' AND status != 'running' AND completed_at IS NOT NULL \
              ORDER BY completed_at DESC LIMIT 30",
             |stmt| {
-                let Some(prov_s) = sqlite_col_str(api, stmt, 0) else { return; };
                 let status_s = sqlite_col_str(api, stmt, 1).unwrap_or_default();
                 let Some(done_s) = sqlite_col_str(api, stmt, 2) else { return; };
                 let payload_s = sqlite_col_str(api, stmt, 3).unwrap_or_default();
-                let Some(prov) = classify_t3_provider(&prov_s) else { return; };
                 let Some(done_ep) = parse_iso8601_utc(&done_s) else { return; };
-                if prov == PROV_AGY && snap.agy_last_done_epoch.is_none() {
+                if snap.agy_last_done_epoch.is_none() {
                     snap.agy_last_done_epoch = Some(done_ep);
                     snap.agy_last_failed = status_s == "failed";
                     if snap.agy_live_model.is_none() {
                         snap.agy_live_model = extract_run_model(&payload_s);
-                    }
-                } else if prov == PROV_CODEX && snap.cdx_last_done_epoch.is_none() {
-                    snap.cdx_last_done_epoch = Some(done_ep);
-                    snap.cdx_last_failed = status_s == "failed";
-                    if snap.cdx_live_model.is_none() {
-                        snap.cdx_live_model = extract_run_model(&payload_s);
                     }
                 }
             },
         );
 
         // Q3: Unresolved user_input / approval requests waiting on human
-        let _ = sqlite_query(
+        let q3_ok = sqlite_query(
             api,
             db,
             "SELECT kind, created_at \
@@ -972,67 +962,101 @@ fn read_t3_db_snapshot(home: &Path, now_epoch: i64) -> T3DbSnapshot {
         );
 
         (api.close_v2)(db);
-        snap.valid = q1_ok && q2_ok;
+        snap.valid = q1_ok && q2_ok && q3_ok;
     }
 
     snap
 }
 
-fn newest_mtime_in_dir(dir: &Path, depth: u8) -> Option<SystemTime> {
-    let entries = fs::read_dir(dir).ok()?;
-    let mut newest: Option<SystemTime> = None;
-    for ent in entries.flatten() {
-        let p = ent.path();
-        if let Ok(md) = ent.metadata() {
-            if md.is_file() {
-                if let Ok(mt) = md.modified() {
-                    if newest.map_or(true, |cur| mt > cur) {
-                        newest = Some(mt);
-                    }
-                }
-            } else if md.is_dir() && depth > 0 {
-                if let Some(mt) = newest_mtime_in_dir(&p, depth - 1) {
-                    if newest.map_or(true, |cur| mt > cur) {
-                        newest = Some(mt);
-                    }
-                }
-            }
-        }
-    }
-    newest
+#[derive(Default, Debug)]
+struct DesktopTurns {
+    running: u8,
+    started: Option<i64>,
+    last_result: Option<i64>,
+    failed: bool,
+    model: Option<String>,
 }
 
-fn sniff_engine_activity(home: &Path) -> (u32, u32, bool) {
-    let now = SystemTime::now();
-    // Antigravity: newest transcript / conversation mtime under .t3/userdata/providers/antigravity
-    let agy_root = home.join(".t3").join("userdata").join("providers").join("antigravity");
-    let agy_age = newest_mtime_in_dir(&agy_root, 4)
-        .and_then(|t| now.duration_since(t).ok())
-        .map(|d| d.as_secs().min(604_800) as u32)
-        .unwrap_or(604_800);
+// A newer interrupted turn supersedes older results in its thread. T3 also
+// writes to these databases, so selecting by provider alone double counts.
+const DESKTOP_TURNS: &str = "
+SELECT t.status, t.started_at, t.completed_at, s.model
+FROM desktop.threads AS s
+JOIN main.thread_turns AS t ON t.thread_id = s.id
+WHERE s.originator = 'Codex Desktop' AND s.thread_source = 'user'
+  AND s.archived = 0
+  AND t.rollout_ordinal = (SELECT MAX(r.rollout_ordinal)
+      FROM main.thread_turns AS r WHERE r.thread_id = s.id)
+ORDER BY COALESCE(t.completed_at, t.started_at) DESC";
 
-    // Codex: newest session mtime + check active lock files
-    let cdx_sess = home.join(".codex").join("sessions");
-    let cdx_age = newest_mtime_in_dir(&cdx_sess, 4)
-        .and_then(|t| now.duration_since(t).ok())
-        .map(|d| d.as_secs().min(604_800) as u32)
-        .unwrap_or(604_800);
+impl DesktopTurns {
+    fn observe(&mut self, now:i64, state:&str, start:i64, end:Option<i64>, model:Option<String>) {
+        let model = model.map(|s|sanitize_field(&s,20)).filter(|s|!s.is_empty());
+        match state {
+            "inProgress" if end.is_none() && (now-43200..=now+5).contains(&start) => {
+                if self.running == 0 { self.model = model; }
+                self.running = self.running.saturating_add(1);
+                self.started = Some(self.started.map_or(start, |v|v.min(start)));
+            }
+            "completed" | "failed" => {
+                if let Some(ep) = end.filter(|&v|v >= start && v <= now+5 && v > self.last_result.unwrap_or(0)) {
+                    self.last_result = Some(ep);
+                    self.failed = state == "failed";
+                    if self.running == 0 { self.model = model; }
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
-    let locks_dir = home.join(".codex").join("thread-writer-locks");
-    let codex_locked = fs::read_dir(&locks_dir)
-        .ok()
-        .map(|it| {
-            it.flatten().any(|e| {
-                e.metadata()
-                    .and_then(|m| m.modified())
-                    .and_then(|t| now.duration_since(t).map_err(|_| std::io::Error::other("time")))
-                    .map(|d| d.as_secs() < 15)
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false);
+fn read_desktop(home:&Path, now:i64) -> Option<DesktopTurns> {
+    let dir=home.join(".codex");
+    let history=sqlite_uri_for_path(&dir.join("thread_history_1.sqlite"))?;
+    let state=sqlite_uri_for_path(&dir.join("state_5.sqlite"))?;
+    let attach=format!("ATTACH DATABASE '{}' AS desktop",state.to_str().ok()?.replace('\'',"''"));
+    let api=sqlite_api()?;
+    let mut result=DesktopTurns::default();
+    unsafe {
+        let mut db=std::ptr::null_mut();
+        let rc=(api.open_v2)(history.as_ptr(),&mut db,SQLITE_OPEN_READONLY|SQLITE_OPEN_URI|SQLITE_OPEN_NOMUTEX,std::ptr::null());
+        if db.is_null(){return None;}
+        (api.busy_timeout)(db,100);
+        let ok=rc==SQLITE_OK && sqlite_query(api,db,&attach,|_|{}) &&
+            sqlite_query(api,db,DESKTOP_TURNS,|row| {
+                let Some(status)=sqlite_col_str(api,row,0) else {return};
+                let Some(start)=sqlite_col_str(api,row,1).and_then(|v| v.parse().ok()) else {return};
+                let end=sqlite_col_str(api,row,2).and_then(|v| v.parse().ok());
+                result.observe(now,&status,start,end,sqlite_col_str(api,row,3));
+            });
+        (api.close_v2)(db);
+        ok.then_some(result)
+    }
+}
 
-    (agy_age, cdx_age, codex_locked)
+#[derive(Default)]
+struct Source<T> {
+    value:T,
+    success:Option<Instant>,
+}
+
+impl<T:Default> Source<T> {
+    fn record(&mut self,now:Instant, value:Option<T>) {
+        if let Some(value)=value {
+            self.value=value;
+            self.success=Some(now);
+        } else if self.success.is_some_and(|t|now.duration_since(t)>=SOURCE_GRACE) {
+            self.value=T::default();
+            self.success=None;
+        }
+    }
+}
+
+fn lane_state(running:bool, failed:bool, done:Option<i64>, now:i64) -> (u8,u32) {
+    if running {return (AI_STATE_WORKING,0);}
+    let age = done.map(|ep|(now-ep).clamp(0,604800) as u32).unwrap_or(604800);
+    let state=if age>180 {AI_STATE_STANDBY} else if failed {AI_STATE_ATTN} else {AI_STATE_READY};
+    (state,age)
 }
 
 fn focus_t3_window() {
@@ -1136,9 +1160,13 @@ pub fn start(sender: LinkSender, stop: Arc<AtomicBool>) -> AiMonitorHandle {
             QuotaRow::default(), QuotaRow::default(), QuotaRow::default(),
         ];
         let mut cached_usage = UsageDigest::default();
-        let mut cached_db = T3DbSnapshot::default();
-        let mut last_db_sig: Option<(FileSig, FileSig)> = None;
-        let mut last_db_poll = Instant::now() - Duration::from_secs(60);
+        let mut desktop=Source::<DesktopTurns>::default();
+        let mut t3=Source::<T3Snapshot>::default();
+        let mut last_db_sig=None;
+        let mut last_db_poll=Instant::now()-HEARTBEAT;
+        let mut last_heartbeat=last_db_poll;
+        let mut last_full=Instant::now()-Duration::from_secs(60);
+        let mut usage_sig=None;
         let mut fallback_work_since: Option<Instant> = None;
         let mut prev_working = false;
         let mut last_seen_done_ep: i64 = 0;
@@ -1156,93 +1184,34 @@ pub fn start(sender: LinkSender, stop: Arc<AtomicBool>) -> AiMonitorHandle {
                 if need_heavy {
                     last_heavy_scan = now_inst;
                     cached_quotas = scan_quotas(&home, now_epoch);
-                    if let Some(u) = scan_usage_summary(&home) {
-                        cached_usage = u;
+                    let key = (file_sig(&home.join(".t3/userdata/usage-summary-cache-v1.json")),
+                               local_today_days());
+                    if usage_sig.as_ref() != Some(&key) {
+                        cached_usage = scan_usage_summary(&home).unwrap_or_default();
+                        usage_sig = Some(key);
+                    } else if cached_usage.expires_at != 0 && now_epoch > cached_usage.expires_at {
+                        cached_usage = UsageDigest::default();
                     }
                 }
 
-                // Authoritative T3 Code SQLite state (only opens DB when DB/WAL metadata changes or every 5s)
-                let cur_db_sig = t3_db_signature(&home);
-                if last_db_sig.as_ref() != Some(&cur_db_sig)
-                    || now_inst.duration_since(last_db_poll) >= Duration::from_secs(5)
-                {
-                    let snap = read_t3_db_snapshot(&home, now_epoch);
-                    if snap.valid || !cached_db.valid {
-                        cached_db = snap;
-                    }
-                    last_db_sig = Some(cur_db_sig);
-                    last_db_poll = now_inst;
+                // WAL timestamps can be delayed on Windows while the writer keeps
+                // a handle open. Poll actual turn state independently of file dates.
+                desktop.record(now_inst,read_desktop(&home,now_epoch));
+                let sig=t3_db_signature(&home);
+                if last_db_sig.as_ref()!=Some(&sig) || now_inst.duration_since(last_db_poll)>=HEARTBEAT {
+                    let snapshot=read_t3_db_snapshot(&home,now_epoch);
+                    t3.record(now_inst,snapshot.valid.then_some(snapshot));
+                    last_db_sig=Some(sig);
+                    last_db_poll=now_inst;
                 }
-
-                let (fs_agy_age, fs_cdx_age, cdx_locked) = sniff_engine_activity(&home);
-
-                let (agy_working, cdx_working, agy_age, cdx_age, agy_failed, cdx_failed, active_cnt, db_start_ep) =
-                    if cached_db.valid {
-                        let aw = cached_db.agy_running_cnt > 0;
-                        let cw = cached_db.cdx_running_cnt > 0 || cdx_locked;
-                        let a_age = if aw {
-                            0
-                        } else {
-                            cached_db
-                                .agy_last_done_epoch
-                                .map(|ep| (now_epoch - ep).max(0).min(604_800) as u32)
-                                .unwrap_or(604_800)
-                        };
-                        let c_age = if cw {
-                            0
-                        } else {
-                            let db_c = cached_db
-                                .cdx_last_done_epoch
-                                .map(|ep| (now_epoch - ep).max(0).min(604_800) as u32)
-                                .unwrap_or(604_800);
-                            db_c.min(fs_cdx_age)
-                        };
-                        let cnt = cached_db
-                            .agy_running_cnt
-                            .saturating_add(cached_db.cdx_running_cnt)
-                            .saturating_add(if cached_db.cdx_running_cnt == 0 && cdx_locked { 1 } else { 0 });
-                        let start_ep = match (cached_db.agy_started_epoch, cached_db.cdx_started_epoch) {
-                            (Some(a), Some(c)) => Some(a.min(c)),
-                            (Some(a), None) => Some(a),
-                            (None, Some(c)) => Some(c),
-                            (None, None) => None,
-                        };
-                        (
-                            aw,
-                            cw,
-                            a_age,
-                            c_age,
-                            cached_db.agy_last_failed,
-                            cached_db.cdx_last_failed,
-                            cnt,
-                            start_ep,
-                        )
-                    } else {
-                        // Fallback when statev2.sqlite is absent (45s hysteresis avoids tool-call flapping)
-                        let aw = fs_agy_age <= 45;
-                        let cw = cdx_locked || fs_cdx_age <= 45;
-                        let cnt = (aw as u8) + (cw as u8);
-                        (aw, cw, fs_agy_age, fs_cdx_age, false, false, cnt, None)
-                    };
-
-                let mut agy_st = if agy_working {
-                    AI_STATE_WORKING
-                } else if agy_failed && agy_age <= 180 {
-                    AI_STATE_ATTN
-                } else if agy_age <= 180 {
-                    AI_STATE_READY
-                } else {
-                    AI_STATE_STANDBY
-                };
-                let mut cdx_st = if cdx_working {
-                    AI_STATE_WORKING
-                } else if cdx_failed && cdx_age <= 180 {
-                    AI_STATE_ATTN
-                } else if cdx_age <= 180 {
-                    AI_STATE_READY
-                } else {
-                    AI_STATE_STANDBY
-                };
+                let cached_db=&t3.value;
+                let cdx=&desktop.value;
+                let agy_working=cached_db.agy_running_cnt>0;
+                let cdx_working=cdx.running>0;
+                let active_cnt=cached_db.agy_running_cnt.saturating_add(cdx.running);
+                let db_start_ep=cached_db.agy_started_epoch.into_iter().chain(cdx.started).min();
+                let (mut agy_st,agy_age)=lane_state(agy_working,cached_db.agy_last_failed,cached_db.agy_last_done_epoch,now_epoch);
+                let (mut cdx_st,cdx_age)=lane_state(cdx_working,cdx.failed,cdx.last_result,now_epoch);
 
                 let low_quota = cached_quotas[0].rem_pct >= 0 && cached_quotas[0].rem_pct <= 15
                     || cached_quotas[2].rem_pct >= 0 && cached_quotas[2].rem_pct <= 15;
@@ -1250,7 +1219,7 @@ pub fn start(sender: LinkSender, stop: Arc<AtomicBool>) -> AiMonitorHandle {
                 let latest_done_ep = cached_db
                     .agy_last_done_epoch
                     .unwrap_or(0)
-                    .max(cached_db.cdx_last_done_epoch.unwrap_or(0));
+                    .max(cdx.last_result.unwrap_or(0));
                 let cur_req_ep = cached_db.pending_req_epoch.unwrap_or(0);
                 let any_working_raw = agy_working || cdx_working;
                 let new_event = (any_working_raw && !prev_working)
@@ -1338,8 +1307,8 @@ pub fn start(sender: LinkSender, stop: Arc<AtomicBool>) -> AiMonitorHandle {
                             } else {
                                 "ANTIGRAVITY RUNNING".into()
                             }
-                        } else if cached_db.cdx_running_cnt > 1 {
-                            format!("CODEX x{} RUNNING", cached_db.cdx_running_cnt)
+                        } else if cdx.running > 1 {
+                            format!("CODEX x{} RUNNING", cdx.running)
                         } else {
                             "CODEX RUNNING".into()
                         }
@@ -1352,25 +1321,29 @@ pub fn start(sender: LinkSender, stop: Arc<AtomicBool>) -> AiMonitorHandle {
                             } else {
                                 "WAITING FOR YOUR INPUT".into()
                             }
-                        } else if agy_failed || cdx_failed {
-                            "RUN FAILED • CHECK T3".into()
+                        } else if agy_st==AI_STATE_ATTN || cdx_st==AI_STATE_ATTN {
+                            "RUN FAILED • CHECK APP".into()
                         } else {
                             "LOW 5H QUOTA WARNING".into()
                         }
                     }
-                    _ => "T3 CODE STANDBY".into(),
+                    _ if desktop.success.is_none() && t3.success.is_none() => "SOURCES OFFLINE".into(),
+                    _ if desktop.success.is_none() => "CODEX DATA UNAVAILABLE".into(),
+                    _ if t3.success.is_none() => "T3 DATA UNAVAILABLE".into(),
+                    _ => "AI STANDBY".into(),
                 });
 
                 let agy_model_name = cached_db
                     .agy_live_model
                     .as_deref()
                     .unwrap_or(&cached_usage.latest_agy_model);
-                let cdx_model_name = cached_db
-                    .cdx_live_model
+                let cdx_model_name = cdx.model
                     .as_deref()
                     .unwrap_or(&cached_usage.latest_cdx_model);
 
-                let mut frames = Vec::with_capacity(14);
+                let agy_model_name=if agy_model_name.is_empty(){"--"}else{agy_model_name};
+                let cdx_model_name=if cdx_model_name.is_empty(){"--"}else{cdx_model_name};
+                let mut frames = Vec::with_capacity(FRAME_COUNT);
                 let today_p = &cached_usage.periods[2];
                 frames.push(wrap_frame(&format!(
                     "AI_BEACON,{},{},{},{},{},{},{},{},{},{}|{}|{}",
@@ -1381,7 +1354,7 @@ pub fn start(sender: LinkSender, stop: Arc<AtomicBool>) -> AiMonitorHandle {
                     agy_age,
                     cdx_st,
                     cdx_age,
-                    today_p.total_k,
+                    today_p.total_tokens / 1000,
                     today_p.cost_cents,
                     agy_model_name,
                     cdx_model_name,
@@ -1396,9 +1369,13 @@ pub fn start(sender: LinkSender, stop: Arc<AtomicBool>) -> AiMonitorHandle {
                 }
 
                 for (pi, p) in cached_usage.periods.iter().enumerate() {
+                    if cached_usage.expires_at == 0 {
+                        frames.push(wrap_frame(&format!("AI_USAGE,{pi},NA")));
+                        continue;
+                    }
                     frames.push(wrap_frame(&format!(
                         "AI_USAGE,{},{},{},{},{},{},{},{},{},{}",
-                        pi, p.total_k, p.agy_k, p.codex_k, p.input_k, p.cache_k, p.output_k,
+                        pi, p.total_tokens / 1000, p.agy_tokens / 1000, p.codex_tokens / 1000, p.input_tokens / 1000, p.cache_tokens / 1000, p.output_tokens / 1000,
                         p.sessions, p.cost_cents, p.saved_cents
                     )));
                 }
@@ -1407,8 +1384,10 @@ pub fn start(sender: LinkSender, stop: Arc<AtomicBool>) -> AiMonitorHandle {
                     if let Some((prov, tk, cost, pct, name)) = cached_usage.models.get(idx) {
                         frames.push(wrap_frame(&format!(
                             "AI_MODEL,{},{},{},{},{},{}",
-                            idx, prov, tk, cost, pct, name
+                            idx, prov, tk / 1000, cost, pct, name
                         )));
+                    } else {
+                        frames.push(wrap_frame(&format!("AI_MODEL,{idx},0,0,0,0,--")));
                     }
                 }
 
@@ -1423,25 +1402,19 @@ pub fn start(sender: LinkSender, stop: Arc<AtomicBool>) -> AiMonitorHandle {
                         cached_usage.months[2],
                         cached_usage.months[3],
                     )));
+                } else {
+                    frames.push(wrap_frame("AI_HIST,NA"));
                 }
 
-                if force || frames != last_frames {
-                    // On delta update, only push changed frames; on force resync, push all frames
-                    let batch: Vec<String> = if force || last_frames.len() != frames.len() {
-                        frames.clone()
-                    } else {
-                        frames
-                            .iter()
-                            .zip(last_frames.iter())
-                            .filter(|(a, b)| a != b)
-                            .map(|(a, _)| a.clone())
-                            .collect()
-                    };
-                    if !batch.is_empty() {
-                        sender.publish_ai(Arc::from(batch));
-                    }
-                    last_frames = frames;
-                }
+                debug_assert_eq!(frames.len(), FRAME_COUNT);
+                let full=force || now_inst.duration_since(last_full)>=Duration::from_secs(60);
+                let beat=now_inst.duration_since(last_heartbeat)>=HEARTBEAT;
+                let batch:Vec<_>=frames.iter().enumerate().filter(|(i,s)|full || (*i==0 && beat) ||
+                    last_frames.get(*i)!=Some(*s)).map(|(i,s)|(i,s.clone())).collect();
+                if !batch.is_empty() {sender.publish_ai(batch);}
+                if full {last_full=now_inst;}
+                if beat || full {last_heartbeat=now_inst;}
+                last_frames=frames;
             }
 
             for _ in 0..10 {
@@ -1457,6 +1430,49 @@ pub fn start(sender: LinkSender, stop: Arc<AtomicBool>) -> AiMonitorHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_turns_are_independent_of_gemini_and_writer_locks() {
+        let mut turns=DesktopTurns::default();
+        turns.observe(50000,"inProgress",1,None,None);
+        turns.observe(50000,"interrupted",49900,Some(49990),None);
+        assert_eq!(turns.running,0);
+        assert_eq!(turns.last_result,None);
+        turns.observe(50000,"completed",49800,Some(49980),None);
+        assert_eq!(lane_state(false,turns.failed,turns.last_result,50000),(AI_STATE_READY,20));
+        turns.observe(50000,"inProgress",49990,None,Some("gpt-test".to_string()));
+        turns.observe(50000,"inProgress",49981,None,None);
+        assert_eq!((turns.running,turns.started),(2,Some(49981)));
+        assert_eq!(lane_state(true,false,None,50000).0,AI_STATE_WORKING);
+        assert_eq!(lane_state(false,true,Some(49999),50000).0,AI_STATE_ATTN);
+        assert_eq!(lane_state(false,false,Some(49999),50180).0,AI_STATE_STANDBY);
+        let mut cached=Source::default();
+        let t=Instant::now();
+        cached.record(t,Some(turns));
+        cached.record(t+Duration::from_secs(2),None);
+        assert_eq!(cached.value.running,2);
+        cached.record(t+SOURCE_GRACE,None);
+        assert_eq!(cached.value.running,0);
+    }
+
+    #[test]
+    fn aggregate_before_rounding_and_ignore_old_or_future_tokens(){
+        let rows=["2026-12-14","2026-12-14","2026-09-15","2026-12-15"].map(|day|
+            JsonParser::parse(&format!(r#"{{"day":"{day}","provider":"codex","model":"A","totals":{{"outputTokens":650}}}}"#)).unwrap());
+        let u=aggregate_usage(&rows,parse_ymd("2026-12-14").unwrap()).unwrap();
+        assert!(u.periods.iter().all(|p|p.total_tokens==1300 && p.output_tokens==1300));
+        assert_eq!(u.models[0].1,1300);
+    }
+
+    #[test]
+    fn desktop_database_if_present() {
+        let Some(home)=user_home() else {return};
+        if home.join(".codex/thread_history_1.sqlite").is_file() && home.join(".codex/state_5.sqlite").is_file(){
+            let now=today_epoch();
+            let d=read_desktop(&home,now).expect("native read-only Desktop turn query");
+            eprintln!("Desktop running={} latest_result_age_s={:?}",d.running,d.last_result.map(|v|now-v));
+        }
+    }
 
     #[test]
     fn parses_real_local_caches_if_present() {

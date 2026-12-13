@@ -19,6 +19,10 @@ FONTS = (14, 16, 20, 24, 28, 36, 48)
 def sources():
     yield from UI.glob("face_*.c")
     yield UI / "ui_theme.c"
+    yield UI / "ui_snapshot.c"
+    yield UI / "mode_ai_beacon.c"
+    yield UI / "mode_ai_stats.c"
+    yield Path("tests/render_swipe.c")
     yield from (UI / "widgets").glob("*.c")
     yield from (UI / "fonts").glob("*.c")
     yield from map(Path, ("tests/render_faces.c", "tests/virt_entry.S", "tests/virt_io.c"))
@@ -71,6 +75,8 @@ def render(temp, elf, sample_count):
         try:
             deadline = time.monotonic() + 60
             while not (log.exists() and log.read_bytes().endswith(b"!")):
+                if log.exists() and log.read_bytes().endswith(b"#"):
+                    raise RuntimeError(log.read_text().splitlines()[-1])
                 if proc.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError("RISC-V renderer did not finish")
                 time.sleep(0.1)
@@ -107,7 +113,7 @@ def main():
             changed = [name for digest, name in expected if hashlib.sha256(f.read(FRAME_BYTES)).hexdigest() != digest]
         if changed:
             raise SystemExit("Changed frames: " + ", ".join(changed))
-        print(f"RGB888 verified: {len(expected)} frames")
+        print(f"RGB888 verified: {len(expected)} frames + AI, TKN and swipe regression tests")
 
 
 if __name__ == "__main__":

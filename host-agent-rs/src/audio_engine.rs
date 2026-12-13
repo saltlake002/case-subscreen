@@ -1,6 +1,6 @@
 //! Native Rust WASAPI Loopback 32-band FFT + Core Audio Master Volume + Windows SMTC Now Playing.
 //! Zero third-party audio crates, zero heap allocations in the FFT hot loop, and automatic
-//! 0%-CPU hibernation whenever neither the hardware subscreen nor desktop widget is in AUD mode.
+//! 0%-CPU hibernation whenever the hardware subscreen is outside AUD mode.
 
 use crate::metrics::{encode_audio_cmd, encode_media_cmd};
 use crate::serial_link::LinkSender;
@@ -51,7 +51,6 @@ pub struct AudioTelemetry {
     pub title: String,
     pub artist: String,
     pub source: String,
-    pub cover_bgra: Option<Arc<[u8]>>,
     pub cover_ver: u64,
 }
 
@@ -88,7 +87,6 @@ impl Default for AudioTelemetry {
             title: "AUDIO STANDBY".to_string(),
             artist: "PLAY MEDIA ON PC".to_string(),
             source: "WASAPI".to_string(),
-            cover_bgra: None,
             cover_ver: 0,
         }
     }
@@ -109,13 +107,12 @@ impl AudioEngine {
     pub fn start(
         state: Arc<Mutex<SharedState>>,
         link: LinkSender,
-        widget: crate::desktop_widget::WidgetHandle,
         stop: Arc<AtomicBool>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let stop_clone = Arc::clone(&stop);
         let worker = thread::spawn(move || {
-            run_audio_thread(state, link, widget, rx, stop_clone);
+            run_audio_thread(state, link, rx, stop_clone);
         });
         Self {
             tx,
@@ -639,11 +636,11 @@ fn poll_smtc(stop: &AtomicBool, mgr: &Option<GlobalSystemMediaTransportControlsS
     })
 }
 
-/// Fetches current SMTC album cover thumbnail bytes and converts them to 144x144 JPEG + 144x144 BGRA.
+/// Fetches current SMTC album cover thumbnail bytes and converts them to 144x144 JPEG.
 fn poll_smtc_cover_art(
     stop: &AtomicBool,
     mgr: &Option<GlobalSystemMediaTransportControlsSessionManager>,
-) -> Option<(Vec<u8>, Vec<u8>)> {
+) -> Option<Vec<u8>> {
     let mgr = mgr.as_ref()?;
     let session = mgr.GetCurrentSession().ok()?;
     let props = media_result(session.TryGetMediaPropertiesAsync().ok()?, stop)?;
@@ -893,7 +890,6 @@ fn wire_ascii_or_fallback(raw: &str, max_len: usize, fallback: &str) -> String {
 fn run_audio_thread(
     state: Arc<Mutex<SharedState>>,
     link: LinkSender,
-    widget: crate::desktop_widget::WidgetHandle,
     rx: mpsc::Receiver<AudioCmd>,
     stop: Arc<AtomicBool>,
 ) {
@@ -912,7 +908,6 @@ fn run_audio_thread(
     let mut last_track_key = String::new();
     let mut last_usb_connected = false;
     let mut cached_art_jpg: Option<Arc<[u8]>> = None;
-    let mut cached_art_bgra: Option<Arc<[u8]>> = None;
     let mut cached_art_ver: u64 = 0;
     let mut cached_np_a4: Option<Arc<[u8]>> = None;
     let mut next_idle_smtc = Instant::now();
@@ -949,15 +944,13 @@ fn run_audio_thread(
             }
         }
 
-        // 2. Check if AUD mode is actually visible on either USB hardware or Desktop widget
-        let (want_audio, usb_connected, widget_on_aud, auto_pilot) = {
+        // 2. Check if AUD mode is actually visible on the USB screen
+        let (want_audio, usb_connected, auto_pilot) = {
             let st = state.lock().unwrap_or_else(|e| e.into_inner());
             let usb_on_aud = st.connected_port.is_some() && st.device_mode == 1;
-            let desk_on_aud = st.widget_visible && st.widget_page == 1;
             (
-                !session_locked && (usb_on_aud || desk_on_aud),
+                !session_locked && usb_on_aud,
                 st.connected_port.is_some(),
-                desk_on_aud,
                 st.auto_pilot,
             )
         };
@@ -1022,16 +1015,13 @@ fn run_audio_thread(
                 last_track_key = track_key;
                 // Extract album cover art ONLY on track change
                 if latest_media.title != "AUDIO STANDBY" {
-                    if let Some((jpg, bgra)) = poll_smtc_cover_art(&stop, &smtc) {
+                    if let Some(jpg) = poll_smtc_cover_art(&stop, &smtc) {
                         cached_art_jpg = Some(Arc::from(jpg));
-                        cached_art_bgra = Some(Arc::from(bgra));
                     } else {
                         cached_art_jpg = None;
-                        cached_art_bgra = None;
                     }
                 } else {
                     cached_art_jpg = None;
-                    cached_art_bgra = None;
                 }
                 cached_art_ver = cached_art_ver.wrapping_add(1);
 
@@ -1111,7 +1101,7 @@ fn run_audio_thread(
             ([0; NUM_BANDS], 0, 0, vol, m, false)
         };
 
-        // 5. Publish to SharedState, USB Link, and Desktop Widget
+        // 5. Publish to SharedState and USB Link
         {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.audio = AudioTelemetry {
@@ -1127,7 +1117,6 @@ fn run_audio_thread(
                 title: latest_media.title.clone(),
                 artist: latest_media.artist.clone(),
                 source: latest_media.source.clone(),
-                cover_bgra: cached_art_bgra.clone(),
                 cover_ver: cached_art_ver,
             };
         }
@@ -1135,9 +1124,6 @@ fn run_audio_thread(
         if usb_connected {
             let frame = encode_audio_cmd(&bands, peak_l, peak_r, vol_pct, muted);
             link.publish_audio(Arc::from(frame));
-        }
-        if widget_on_aud {
-            widget.notify_sample();
         }
 
         thread::sleep(Duration::from_millis(33));

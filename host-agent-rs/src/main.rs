@@ -5,11 +5,8 @@ mod amd_adl;
 mod amd_pawnio;
 mod audio_engine;
 mod d2d_loader;
-mod desktop_render;
-mod desktop_widget;
 mod etw_fps;
 mod gallery_upload;
-mod macro_pad;
 mod metrics;
 mod nvml;
 mod serial_link;
@@ -17,14 +14,13 @@ mod studio_window;
 mod sys_info;
 mod taskbar_pixel;
 mod tray;
-mod widget_state;
+mod preferences;
 mod windows_process;
 mod ui_threads;
 mod collector;
 
 use amd_adl::AmdAdlReader;
 use amd_pawnio::AmdPawnIoReader;
-use desktop_widget::WidgetHandle;
 use etw_fps::EtwFpsMonitor;
 use metrics::Metrics;
 use nvml::NvmlReader;
@@ -39,7 +35,7 @@ use studio_window::StudioHandle;
 use sys_info::SysInfoReader;
 use taskbar_pixel::TaskbarHandle;
 use tray::{ControlCmd, SharedState};
-use widget_state::{format_cpu_nameplates, format_gpu_nameplates};
+use preferences::{format_cpu_nameplates, format_gpu_nameplates};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -54,7 +50,6 @@ struct Config {
     dry_run: bool,
     once: bool,
     console: bool,
-    open_screen: bool,
     studio: bool,
     taskbar: bool,
     relaunch: bool,
@@ -70,7 +65,6 @@ fn parse_args() -> Config {
         dry_run: false,
         once: false,
         console: false,
-        open_screen: false,
         studio: false,
         taskbar: false,
         relaunch: false,
@@ -99,7 +93,6 @@ fn parse_args() -> Config {
                 cfg.once = true;
             }
             "--console" => cfg.console = true,
-            "--open-screen" => cfg.open_screen = true,
             "--studio" => cfg.studio = true,
             "--taskbar" => cfg.taskbar = true,
             "--relaunch" => cfg.relaunch = true,
@@ -133,7 +126,6 @@ fn print_help() {
     println!("  --dry-run       仅在终端打印采集协议帧，不连接串口");
     println!("  --once          采样 2 次（校准差值后）输出 1 帧并退出");
     println!("  --console       强制开启控制台日志窗口");
-    println!("  --open-screen   启动后直接显示原生 Direct2D 无框桌面悬浮副屏");
     println!("  --studio        启动后直接打开 Monolith Studio 原生控制中心");
     println!("  --taskbar       强制启用 Windows 底部任务栏像素风监控条");
 }
@@ -370,36 +362,27 @@ fn main() {
         return;
     };
 
-    let init_prefs = widget_state::WidgetPrefs::load();
+    let init_prefs = preferences::AgentPrefs::load();
     let init_auto_pilot = init_prefs.auto_pilot;
     let init_idle_sec = init_prefs.idle_timeout_sec;
-    let init_pad_profile = init_prefs.pad_profile.min(2);
     let init_brightness = init_prefs.brightness;
     let state = Arc::new(Mutex::new(SharedState {
         demo_mode: cfg.demo,
         sample_hz: cfg.hz,
         device_mode: init_prefs.mode.min(4),
-        widget_page: init_prefs.mode.min(4),
-        widget_active_face: init_prefs.active_face.min(3),
-        widget_brightness: init_brightness,
+        active_face: init_prefs.active_face.min(3),
+        brightness: init_brightness,
+        accent_rgb: init_prefs.accent_rgb,
+        cpu_alert_c: init_prefs.cpu_alert_c,
+        gpu_alert_c: init_prefs.gpu_alert_c,
         light_theme: init_prefs.light_theme,
         rot180: init_prefs.rot180,
         auto_pilot: init_auto_pilot,
         auto_pilot_scene: Arc::from(if init_auto_pilot { "ARMED" } else { "MANUAL" }),
-        pad_profile: init_pad_profile,
-        pad: macro_pad::PadState { profile: init_pad_profile, ..Default::default() },
         ..Default::default()
     }));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<ControlCmd>();
-
-    // Native Win32 + Direct2D frameless floating Monolith subscreen widget
-    let widget = WidgetHandle::spawn(
-        Arc::clone(&state),
-        tx.clone(),
-        Arc::clone(&stop_flag),
-        cfg.open_screen,
-    );
 
     // Native Win32 per-pixel transparent pixel-art Windows 11 taskbar strip
     let taskbar = TaskbarHandle::spawn(
@@ -413,7 +396,6 @@ fn main() {
     let studio = StudioHandle::new(
         Arc::clone(&state),
         tx.clone(),
-        widget.clone(),
         taskbar.clone(),
     );
     if cfg.studio {
@@ -422,7 +404,6 @@ fn main() {
 
     let worker_state = Arc::clone(&state);
     let worker_stop = Arc::clone(&stop_flag);
-    let worker_widget = widget.clone();
     let worker_studio = studio.clone();
     let worker_taskbar = taskbar.clone();
     let worker_tx = tx.clone();
@@ -438,54 +419,15 @@ fn main() {
         let audio_engine = audio_engine::AudioEngine::start(
             worker_state.clone(),
             link.sender(),
-            worker_widget.clone(),
             worker_stop.clone(),
         );
         let ai_monitor = ai_monitor::start(link.sender(), worker_stop.clone());
-        // One FIFO worker orders actions and refreshes. Re-read the selected
-        // profile when committing a result so an old query cannot undo a change.
-        enum PadJob { Query, Mic, Action(String, u8) }
-        let (pad_tx, pad_rx) = mpsc::channel();
-        let mut next_mic = Instant::now();
-        {
-            let st = worker_state.clone();
-            let ls = link.sender();
-            let wid = worker_widget.clone();
-            let stopping = worker_stop.clone();
-            thread::spawn(move || {
-                while let Ok(job) = pad_rx.recv() {
-                    if stopping.load(Ordering::Acquire) { break; }
-                    let mut ps = match job {
-                        PadJob::Action(act, profile) => macro_pad::execute_pad_action(&act, profile),
-                        PadJob::Query => macro_pad::query_pad_state(0),
-                        PadJob::Mic => {
-                            let mic = macro_pad::refresh_mic();
-                            let mut pad = st.lock().unwrap_or_else(|e| e.into_inner()).pad.clone();
-                            pad.mic_muted = mic;
-                            pad
-                        }
-                    };
-                    let wire = metrics::encode_pad_cmd(ps.mic_muted, ps.high_perf, &ps.audio_out);
-                    {
-                        let mut state = st.lock().unwrap_or_else(|e| e.into_inner());
-                        ps.profile = state.pad_profile;
-                        state.pad = ps;
-                    }
-                    ls.publish_pad(Arc::from(wire));
-                    wid.notify_sample();
-                }
-            });
-        }
-        let mut pad_profile = init_pad_profile;
         let mut auto_pilot_enabled = init_auto_pilot;
         let mut ap_idle_dimmed = false;
         let mut ap_manual_override_until = Instant::now();
         let mut ap_last_music_seen = Instant::now() - Duration::from_secs(60);
         let mut ap_last_mode: Option<u8> = None;
 
-        // Seed initial PAD profile & status (active audio output + mic mute + power plan)
-        link.set_pad_cfg(macro_pad::encode_pad_profile_frames(pad_profile));
-        let _ = pad_tx.send(PadJob::Query);
         let mut demo = cfg.demo;
         let mut session_locked = false;
         let start = Instant::now();
@@ -510,10 +452,6 @@ fn main() {
                 let frame: Arc<str> = Arc::from(m.encode_frame());
                 let taskbar_enabled = {
                     let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-                    if !session_locked && st.device_mode == 3 && sampled_at >= next_mic {
-                        next_mic = sampled_at + Duration::from_secs(2);
-                        let _ = pad_tx.send(PadJob::Mic);
-                    }
                     st.metrics = m;
                     if let Some(prev)=st.sampled_at {st.actual_period_ms=(sampled_at-prev).as_secs_f64()*1000.0;}
                     st.sampled_at = Some(sampled_at);
@@ -528,7 +466,6 @@ fn main() {
                 };
                 if !session_locked {
                     if taskbar_enabled { worker_taskbar.notify_sample(); }
-                    worker_widget.notify_sample();
                 }
                 link.publish(frame, sampled_at, m.valid);
 
@@ -565,7 +502,6 @@ fn main() {
                     if want_dim != ap_idle_dimmed {
                         ap_idle_dimmed = want_dim;
                         link.set_idle_dim(want_dim);
-                        worker_widget.set_idle_dim(want_dim);
                     }
 
                     let allow_switch = thermal_alert || now_ap >= ap_manual_override_until;
@@ -574,10 +510,8 @@ fn main() {
                         {
                             let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
                             st.device_mode = want_mode;
-                            st.widget_page = want_mode;
                             st.auto_pilot_scene = Arc::from(scene_label);
                         }
-                        worker_widget.set_page(want_mode);
                         link.set_mode(want_mode);
                     } else {
                         let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -602,89 +536,72 @@ fn main() {
                     let face = f.min(3);
                     ap_manual_override_until = Instant::now() + Duration::from_secs(45);
                     ap_last_mode = None;
-                    widget_state::WidgetPrefs::save_active_face(face);
-                    widget_state::WidgetPrefs::save_mode(0);
+                    preferences::AgentPrefs::save_active_face(face);
+                    preferences::AgentPrefs::save_mode(0);
                     {
                         let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.widget_active_face = face;
+                        st.active_face = face;
                         st.device_mode = 0;
-                        st.widget_page = 0;
                     }
-                    worker_widget.set_active_face(face);
-                    worker_widget.set_page(0);
                     link.set_page(face);
                 }
                 Ok(ControlCmd::SetMode(m)) => {
                     let mode = m.min(4);
                     ap_manual_override_until = Instant::now() + Duration::from_secs(45);
                     ap_last_mode = None;
-                    widget_state::WidgetPrefs::save_mode(mode);
+                    preferences::AgentPrefs::save_mode(mode);
                     {
                         let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
                         st.device_mode = mode;
-                        st.widget_page = mode;
                     }
-                    worker_widget.set_page(mode);
                     link.set_mode(mode);
-                    if mode == 3 {
-                        let _ = pad_tx.send(PadJob::Query);
-                    }
                 }
                 Ok(ControlCmd::SetBrightness(b)) => {
                     ap_idle_dimmed = false;
                     link.set_idle_dim(false);
-                    worker_widget.set_idle_dim(false);
-                    worker_widget.set_brightness(b);
+                    let b = b.clamp(15, 100);
+                    preferences::AgentPrefs::update(|p| p.brightness = b);
+                    worker_state.lock().unwrap_or_else(|e| e.into_inner()).brightness = b;
                     link.set_brightness(b);
                 }
-                Ok(ControlCmd::SetTheme(rgb, ca, ga)) => { link.set_theme(rgb, ca, ga); }
+                Ok(ControlCmd::SetTheme(rgb, ca, ga)) => {
+                    preferences::AgentPrefs::update(|p| {
+                        p.accent_rgb = rgb;
+                        p.cpu_alert_c = ca;
+                        p.gpu_alert_c = ga;
+                    });
+                    link.set_theme(rgb, ca, ga);
+                }
                 Ok(ControlCmd::SetLightTheme(light)) => {
-                    widget_state::WidgetPrefs::save_light_theme(light);
-                    worker_widget.set_light_theme(light);
+                    preferences::AgentPrefs::save_light_theme(light);
                     link.set_light_theme(light);
                 }
                 Ok(ControlCmd::SetRot180(rot180)) => {
-                    widget_state::WidgetPrefs::save_rot180(rot180);
+                    preferences::AgentPrefs::save_rot180(rot180);
                     link.set_rot180(rot180);
                 }
                 Ok(ControlCmd::DeviceStateSync { face, mode, brightness, light_theme, rot180 }) => {
-                    widget_state::WidgetPrefs::save_device_sync(face, mode, brightness, light_theme, rot180);
+                    preferences::AgentPrefs::save_device_sync(face, mode, brightness, light_theme, rot180);
                     {
                         let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
                         if face < 4 {
-                            st.widget_active_face = face;
+                            st.active_face = face;
                         }
                         if let Some(m) = mode {
                             st.device_mode = m.min(4);
-                            st.widget_page = st.device_mode;
                         }
-                        st.widget_brightness = brightness;
+                        st.brightness = brightness;
                         st.light_theme = light_theme;
                         st.rot180 = rot180;
                     }
-                    if face < 4 {
-                        worker_widget.set_active_face(face);
-                    }
-                    if let Some(m) = mode {
+                    if mode.is_some() {
                         ap_manual_override_until = Instant::now() + Duration::from_secs(45);
                         ap_last_mode = None;
-                        worker_widget.set_page(m.min(4));
-                        if m == 3 {
-                            let _ = pad_tx.send(PadJob::Query);
-                        }
                     }
-                    worker_widget.set_brightness(brightness);
-                    worker_widget.set_light_theme(light_theme);
                 }
                 Ok(ControlCmd::DeviceAction(act)) => {
                     if ai_monitor::is_ai_action(&act) {
                         ai_monitor.handle_action(&act);
-                    } else if macro_pad::is_pad_action(&act) {
-                        if act == "PAD_MIC_MUTE" {
-                            worker_state.lock().unwrap_or_else(|e| e.into_inner()).pad.mic_muted = None;
-                            worker_widget.notify_sample();
-                        }
-                        let _ = pad_tx.send(PadJob::Action(act, pad_profile));
                     } else {
                         audio_engine.send_action(act);
                     }
@@ -696,25 +613,13 @@ fn main() {
                     if !en && ap_idle_dimmed {
                         ap_idle_dimmed = false;
                         link.set_idle_dim(false);
-                        worker_widget.set_idle_dim(false);
                     }
-                    widget_state::WidgetPrefs::save_auto_pilot(en);
+                    preferences::AgentPrefs::save_auto_pilot(en);
                     {
                         let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
                         st.auto_pilot = en;
                         st.auto_pilot_scene = Arc::from(if en { "ARMED" } else { "MANUAL" });
                     }
-                }
-                Ok(ControlCmd::SetPadProfile(p)) => {
-                    pad_profile = p.min(2);
-                    widget_state::WidgetPrefs::save_pad_profile(pad_profile);
-                    {
-                        let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.pad_profile = pad_profile;
-                        st.pad.profile = pad_profile;
-                    }
-                    link.set_pad_cfg(macro_pad::encode_pad_profile_frames(pad_profile));
-                    worker_widget.notify_sample();
                 }
                 Ok(ControlCmd::SetDemo(d)) => {
                     demo = d;
@@ -746,8 +651,7 @@ fn main() {
                         next = Instant::now();
                     }
                 }
-                Ok(ControlCmd::RefreshPad) => {
-                    let _ = pad_tx.send(PadJob::Query);
+                Ok(ControlCmd::RefreshAi) => {
                     ai_monitor.request_resync();
                 }
                 Ok(ControlCmd::DeviceReady) => {
@@ -771,7 +675,6 @@ fn main() {
         state,
         tx,
         stop_flag.clone(),
-        widget.clone(),
         studio.clone(),
         taskbar.clone(),
     );
@@ -779,10 +682,9 @@ fn main() {
     ui_threads::begin_shutdown();
     studio.quit();
     taskbar.quit();
-    widget.quit();
     let _ = worker.join();
     ui_threads::join();
-    widget_state::flush_on_exit();
+    preferences::flush_on_exit();
 
     unsafe {
         CloseHandle(singleton_mutex);

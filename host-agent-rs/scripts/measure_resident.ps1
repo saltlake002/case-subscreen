@@ -71,7 +71,6 @@ $rows = for ($tick = 0; ; $tick = [Math]::Min($Seconds,$tick+$Step)) {
             SwitchDelta = $delta
             ChangedThreads = if ($prior[$id]) { @($prior[$id].Keys | Where-Object { !$current.ContainsKey($_) }).Count } else { 0 }
             Pixel = [MonolithWindows]::Visible("TaskbarPixel",$parentId)
-            Widget = [MonolithWindows]::Visible("MonolithWidget",$parentId)
             Studio = [MonolithWindows]::Visible("MonolithStudio",$parentId)
         }
         $prior[$id] = $current

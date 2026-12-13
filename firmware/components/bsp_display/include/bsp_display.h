@@ -99,6 +99,9 @@ esp_err_t bsp_display_finish_swipe_seamless(const uint8_t *landed_rgb888,
                                             int32_t overlay_rows);
 
 typedef struct {
+    uint32_t swipe_first_us;
+    uint32_t landing_frame_us;
+    uint32_t landing_pixels;
     uint32_t swipe_frames;
     uint32_t swipe_dur_ms;
     uint32_t swipe_avg_wait_us;
@@ -110,6 +113,7 @@ typedef struct {
     uint32_t swipe_max_inv_px;
 } bsp_display_perf_t;
 
+void bsp_display_mark_swipe_start(int64_t start_us);
 void bsp_display_get_perf(bsp_display_perf_t *out);
 
 #ifdef __cplusplus

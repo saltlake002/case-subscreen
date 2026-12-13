@@ -4,6 +4,7 @@
 // 零设置页：全部系统配置由 PC 端 Monolith Studio 统管；副屏专注展示与高频交互。
 
 #include "ui_manager.h"
+#include "ui_snapshot.h"
 #include "bsp_display.h"
 #include "bsp_touch.h"
 #include "comm/usb_link.h"
@@ -25,6 +26,7 @@
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_check.h"
@@ -53,7 +55,7 @@
 #define PIXEL_SHIFT_PERIOD   (10LL * 60LL * 1000000LL)
 
 static const char *TAG = "ui_manager";
-static const char *s_mode_labels[UI_MODE_COUNT] = { "MON", "AUD", "GAL", "AI", "TKN" };
+static const char *s_mode_labels[UI_MODE_COUNT] = UI_DOCK_LABELS;
 static const char *s_face_names[UI_WATCHFACE_COUNT] = { "SWISS", "BRAUN", "MATRIX", "AVIONICS" };
 
 static lv_display_t *s_disp = NULL;
@@ -72,12 +74,21 @@ static lv_obj_t *s_mon_faces[UI_WATCHFACE_COUNT] = {0};
 #define SNAP_CAPACITY          ((SNAP_BYTES + 127U) & ~(size_t)127U)
 #define SNAP_PREWARM_IDLE_US   120000LL
 #define SNAP_PREWARM_STEP_US   180000LL
-#define SNAP_PREWARM_STALE_US  15000000LL
+#define SNAP_BAND_ROWS         128
+static const int8_t dx_tbl[8] = {0, 1, 1, 0, -1, -1, -1, 0};
+static const int8_t dy_tbl[8] = {0, 0, 1, 1, 1, 0, -1, -1};
+static int s_warm_slot = -1;
+static uint8_t s_warm_tile;
+static int32_t s_warm_row;
+static uint32_t s_checked_tiles;
+static lv_timer_t *s_warm_timer;
 static uint8_t *s_snap_mem[SNAP_SLOTS] = {0};
 static lv_draw_buf_t s_snap_dbuf[SNAP_SLOTS] = {0};
-static int8_t s_snap_owner[SNAP_SLOTS] = { -1, -1, -1 };
-static bool s_snap_stale[SNAP_SLOTS] = { false, false, false };
-static bool s_snap_has_shift[SNAP_SLOTS] = { false, false, false };
+static _Atomic int8_t s_snap_owner[SNAP_SLOTS] = { -1, -1, -1 };
+static atomic_bool s_snap_stale[SNAP_SLOTS] = { false, false, false };
+static uint8_t s_snap_shift[SNAP_SLOTS];
+static lv_area_t s_snap_damage[SNAP_SLOTS];
+static bool s_snap_pending[SNAP_SLOTS];
 static int64_t s_snap_ts_us[SNAP_SLOTS] = { 0, 0, 0 };
 static bool s_scrolling = false;
 static bool s_instant_jump;
@@ -174,7 +185,7 @@ static char s_ota_ui_text[64] = {0};
 static int64_t s_last_tick_us = 0;
 static int64_t s_last_nvs_flush_us = 0;
 static int64_t s_last_shift_us = 0;
-static uint8_t s_shift_step = 0;
+static _Atomic uint8_t s_shift_step = 0;
 static uint32_t s_last_bg_sync_ver = UINT32_MAX;
 static uint32_t s_last_config_ver = UINT32_MAX;
 
@@ -446,13 +457,20 @@ static bool snap_cache_ready(void)
     return s_snap_mem[0] != NULL && s_snap_mem[1] != NULL;
 }
 
+static void cancel_prewarm(void)
+{
+    s_warm_slot = -1;
+    if (s_warm_timer) lv_timer_pause(s_warm_timer);
+}
+
 static void invalidate_tile_snapshot(int tile_idx, bool drop_owner)
 {
+    if (tile_idx < 0 || tile_idx == s_warm_tile) cancel_prewarm();
     for (int k = 0; k < SNAP_SLOTS; k++) {
         if (tile_idx < 0 || s_snap_owner[k] == (int8_t)tile_idx) {
             if (drop_owner) {
                 s_snap_owner[k] = -1;
-                s_snap_has_shift[k] = false;
+                s_snap_shift[k] = 0;
                 s_snap_ts_us[k] = 0;
             }
             s_snap_stale[k] = true;
@@ -513,7 +531,7 @@ static void init_scroll_snapshots(void)
         }
         s_snap_owner[i] = -1;
         s_snap_stale[i] = false;
-        s_snap_has_shift[i] = false;
+        s_snap_shift[i] = 0;
         s_snap_ts_us[i] = 0;
     }
 }
@@ -533,6 +551,7 @@ static void exit_scroll_snapshot_mode_ex(bool allow_seamless)
             if (idx >= 0 && idx < (int)UI_MODE_COUNT) {
                 landed_tile = idx;
                 landed_slot = find_tile_snapshot_slot((uint8_t)idx);
+                if (landed_slot >= 0 && s_snap_stale[landed_slot]) landed_slot = -1;
             }
         }
     }
@@ -543,19 +562,13 @@ static void exit_scroll_snapshot_mode_ex(bool allow_seamless)
             UI_HEADER_H, UI_CONTENT_H, LV_MAX(0, UI_ACCENT_H - UI_HEADER_H));
         if (r == ESP_OK) {
             seamless_ok = true;
-            lv_display_enable_invalidation(s_disp, false);
-            if (!s_snap_has_shift[landed_slot] && s_shift_step != 0) {
-                s_shift_step = 0;
-                s_last_shift_us = t0;
-                lv_obj_set_pos(s_tileview, 0, UI_HEADER_H);
+            s_shift_step = s_snap_shift[landed_slot];
+            ui_snapshot_reveal(s_tileview, s_tile_content, UI_MODE_COUNT,
+                               dx_tbl[s_shift_step], UI_HEADER_H + dy_tbl[s_shift_step]);
+            if (s_snap_pending[landed_slot]) {
+                lv_obj_invalidate_area(s_scr, &s_snap_damage[landed_slot]);
             }
-            for (uint8_t i = 0; i < UI_MODE_COUNT; i++) {
-                if (s_tile_content[i] != NULL) {
-                    lv_obj_clear_flag(s_tile_content[i], LV_OBJ_FLAG_HIDDEN);
-                }
-            }
-            lv_display_enable_invalidation(s_disp, true);
-            // 仅触发顶部 2px 光带（880 px）轻刷新，确保背板同步且零内容区重绘
+            // 光带保证静态页面也能发出首次提交。
             if (s_top_accent_bar != NULL) {
                 lv_obj_invalidate(s_top_accent_bar);
             }
@@ -595,7 +608,7 @@ static void exit_scroll_snapshot_mode(void)
 }
 
 static const uint8_t *capture_tile_into_slot(int slot, uint8_t tile_idx,
-                                             bool allow_fast_lv_copy, bool record_sync_miss)
+                                             bool allow_fast_lv_copy)
 {
     if (slot < 0 || slot >= SNAP_SLOTS || s_snap_mem[slot] == NULL ||
         tile_idx >= UI_MODE_COUNT || s_tile_content[tile_idx] == NULL) {
@@ -605,16 +618,14 @@ static const uint8_t *capture_tile_into_slot(int slot, uint8_t tile_idx,
     const int64_t t0 = esp_timer_get_time();
     bool captured = false;
     bool used_fast_ppa = false;
-    bool has_shift = false;
 
-    // 取消 s_shift_step == 0 限制：所有 8 种防烧屏微移状态下均走 ~1.2ms PPA 快速抓取
+    // 取消 s_shift_step == 0 限制：所有 8 种防烧屏微移状态下均走 PPA 快速抓取
     if (allow_fast_lv_copy && tile_idx == s_cur_mode && s_tileview != NULL &&
         lv_obj_get_scroll_x(s_tileview) == (int32_t)tile_idx * UI_SCREEN_W) {
         captured = (bsp_display_capture_lv_region(s_snap_mem[slot], SNAP_CAPACITY,
                                                   UI_HEADER_H, UI_CONTENT_H) == ESP_OK);
         if (captured) {
             used_fast_ppa = true;
-            has_shift = (s_shift_step != 0);
         }
     }
 
@@ -642,7 +653,7 @@ static const uint8_t *capture_tile_into_slot(int slot, uint8_t tile_idx,
     if (!captured) {
         s_snap_owner[slot] = -1;
         s_snap_stale[slot] = true;
-        s_snap_has_shift[slot] = false;
+        s_snap_shift[slot] = 0;
         return NULL;
     }
 
@@ -650,14 +661,13 @@ static const uint8_t *capture_tile_into_slot(int slot, uint8_t tile_idx,
     // ESP-IDF PPA SRM 提交时已对输入行做 C2M，无需再次回写整个快照。
     s_snap_owner[slot] = (int8_t)tile_idx;
     s_snap_stale[slot] = false;
-    s_snap_has_shift[slot] = has_shift;
+    s_snap_shift[slot] = used_fast_ppa ? s_shift_step : 0;
+    s_snap_pending[slot] = used_fast_ppa && ui_snapshot_damage(s_disp,
+        LV_MAX(UI_HEADER_H, UI_ACCENT_H), UI_HEADER_H + UI_CONTENT_H, &s_snap_damage[slot]);
     s_snap_ts_us[slot] = now;
 
     portENTER_CRITICAL(&s_perf_lock);
     s_perf_last_snap_us = (uint32_t)(now - t0);
-    if (record_sync_miss && !used_fast_ppa) {
-        s_perf_sync_misses++;
-    }
     portEXIT_CRITICAL(&s_perf_lock);
     return s_snap_mem[slot];
 }
@@ -672,57 +682,87 @@ static const uint8_t *ensure_tile_snapshot(uint8_t tile_idx, int keep_other_tile
     }
 
     int slot = find_tile_snapshot_slot(tile_idx);
-    if (slot >= 0 && !force_refresh && !s_snap_stale[slot]) {
+    const bool hit = slot >= 0 && !force_refresh && !s_snap_stale[slot];
+    const uint32_t bit = 1U << tile_idx;
+    if (!force_refresh && !(s_checked_tiles & bit)) {
+        s_checked_tiles |= bit;
         portENTER_CRITICAL(&s_perf_lock);
-        s_perf_prewarm_hits++;
+        if (hit) s_perf_prewarm_hits++;
+        else s_perf_sync_misses++;
         portEXIT_CRITICAL(&s_perf_lock);
-        return s_snap_mem[slot];
     }
+    if (hit) return s_snap_mem[slot];
 
     if (slot < 0) {
         slot = pick_evict_slot(keep_other_tile, (int)s_cur_mode);
     }
-    return capture_tile_into_slot(slot, tile_idx, allow_fast_lv_copy, true);
+    return capture_tile_into_slot(slot, tile_idx, allow_fast_lv_copy);
+}
+
+// A cached image and its offscreen LVGL tree form one revision. Freeze
+// both until landing, then let the active page apply the latest model once.
+// This preserves the widget diff against the pixels actually restored.
+static bool page_frozen(uint8_t tile)
+{
+    if (s_warm_slot >= 0 && s_warm_tile == tile) return true;
+    const int slot = find_tile_snapshot_slot(tile);
+    return slot >= 0 && !s_snap_stale[slot];
+}
+
+static bool warm_allowed(void)
+{
+    if (s_scrolling || bsp_display_is_sleeping() ||
+        (s_ota_overlay && !lv_obj_has_flag(s_ota_overlay, LV_OBJ_FLAG_HIDDEN))) return false;
+    for (lv_indev_t *in = lv_indev_get_next(NULL); in; in = lv_indev_get_next(in)) {
+        if (lv_indev_get_type(in) == LV_INDEV_TYPE_POINTER &&
+            lv_indev_get_state(in) == LV_INDEV_STATE_PRESSED) return false;
+    }
+    return true;
+}
+
+static void prewarm_band(lv_timer_t *timer)
+{
+    (void)timer;
+    if (s_warm_slot < 0) return;
+    if (!warm_allowed() || abs((int)s_cur_mode - s_warm_tile) != 1) {
+        cancel_prewarm();
+        return;
+    }
+    const int slot = s_warm_slot;
+    if (!ui_snapshot_band(s_tile_content[s_warm_tile], &s_snap_dbuf[slot],
+                          s_warm_row, SNAP_BAND_ROWS)) {
+        cancel_prewarm();
+        return;
+    }
+    s_warm_row += SNAP_BAND_ROWS;
+    if (s_warm_row < UI_CONTENT_H) return;
+    // A partially rendered slot is never visible to the compositor.
+    s_snap_owner[slot] = (int8_t)s_warm_tile;
+    s_snap_shift[slot] = 0;
+    s_snap_pending[slot] = false;
+    s_snap_stale[slot] = false;
+    s_snap_ts_us[slot] = s_last_prewarm_us = esp_timer_get_time();
+    cancel_prewarm();
 }
 
 static void prewarm_adjacent_snapshots(int64_t now)
 {
-    if (s_scrolling || !snap_cache_ready() || s_snap_mem[2] == NULL ||
-        bsp_display_is_sleeping() ||
-        (s_ota_overlay != NULL && !lv_obj_has_flag(s_ota_overlay, LV_OBJ_FLAG_HIDDEN))) {
-        return;
-    }
-    // 手指正触碰屏幕时不触发后台软渲预热，保证零阻塞跟手
-    for (lv_indev_t *in = lv_indev_get_next(NULL); in != NULL; in = lv_indev_get_next(in)) {
-        if (lv_indev_get_type(in) == LV_INDEV_TYPE_POINTER &&
-            lv_indev_get_state(in) == LV_INDEV_STATE_PRESSED) {
-            return;
-        }
-    }
-    if ((now - s_last_scroll_end_us) < SNAP_PREWARM_IDLE_US ||
-        (now - s_last_prewarm_us) < SNAP_PREWARM_STEP_US) {
-        return;
-    }
-
-    int candidates[2] = { -1, -1 };
-    int cnt = 0;
-    if ((int)s_cur_mode + 1 < (int)UI_MODE_COUNT) candidates[cnt++] = (int)s_cur_mode + 1;
-    if ((int)s_cur_mode > 0) candidates[cnt++] = (int)s_cur_mode - 1;
-
-    for (int i = 0; i < cnt; i++) {
-        const uint8_t nb = (uint8_t)candidates[i];
+    if (!s_warm_timer || s_warm_slot >= 0 || !snap_cache_ready() || !s_snap_mem[2] ||
+        now - s_last_scroll_end_us < SNAP_PREWARM_IDLE_US ||
+        now - s_last_prewarm_us < SNAP_PREWARM_STEP_US || !warm_allowed()) return;
+    for (int dir = 1; dir >= -1; dir -= 2) {
+        const int nb = (int)s_cur_mode + dir;
+        if (nb < 0 || nb >= (int)UI_MODE_COUNT || page_frozen(nb)) continue;
         int slot = find_tile_snapshot_slot(nb);
-        const bool need_warm = (slot < 0) || s_snap_stale[slot] ||
-                               ((now - s_snap_ts_us[slot]) >= SNAP_PREWARM_STALE_US);
-        if (!need_warm) continue;
-
-        const int other_nb = (cnt > 1) ? candidates[1 - i] : -1;
-        if (slot < 0) {
-            slot = pick_evict_slot((int)s_cur_mode, other_nb);
-        }
-        (void)capture_tile_into_slot(slot, nb, false, false);
-        s_last_prewarm_us = esp_timer_get_time();
-        break; // 每次空闲仅预热一个邻页，避免连续占用 LVGL 帧预算
+        if (slot < 0) slot = pick_evict_slot(s_cur_mode, (int)s_cur_mode - dir);
+        if (slot < 0) return;
+        s_snap_owner[slot] = -1;
+        s_warm_tile = (uint8_t)nb;
+        s_warm_slot = slot;
+        s_warm_row = 0;
+        s_last_prewarm_us = now;
+        lv_timer_resume(s_warm_timer);
+        break;
     }
 }
 
@@ -895,7 +935,10 @@ static void enter_scroll_hw_mode(void)
     s_scroll_idle_since_us = 0;
     s_drag_hist_cnt = 0;
 
-    // 当前页总以 PPA 从实时画布抓取（~1.2ms），保证起滑首帧所见即所得
+    cancel_prewarm();
+    s_checked_tiles = 1U << s_cur_mode;
+    bsp_display_mark_swipe_start(t0);
+    // 当前页总以 PPA 从实时画布抓取，保证起滑首帧所见即所得
     const uint8_t *cur_buf = ensure_tile_snapshot(s_cur_mode, -1, true, true);
     if (cur_buf == NULL) return;
     s_scrolling = true;
@@ -986,6 +1029,7 @@ static void on_tileview_scroll_end(lv_event_t *e)
 static void jump_to_mode(uint8_t mode_idx, lv_anim_enable_t anim, bool mark_dirty)
 {
     if (mode_idx >= UI_MODE_COUNT) return;
+    cancel_prewarm();
     const int diff = (int)mode_idx - (int)s_cur_mode;
     const int abs_diff = (diff < 0) ? -diff : diff;
 
@@ -1008,6 +1052,7 @@ static void jump_to_mode(uint8_t mode_idx, lv_anim_enable_t anim, bool mark_dirt
     } else {
         // 跨多页或瞬切直接落位，不拖着中间无关页横穿整屏
         exit_scroll_snapshot_mode_ex(false);
+        invalidate_tile_snapshot(mode_idx, false);
         s_instant_jump = true;
         lv_tileview_set_tile_by_index(s_tileview, mode_idx, 0, LV_ANIM_OFF);
         s_instant_jump = false;
@@ -1387,6 +1432,7 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
     }
 
     ai_snapshot_t ai = {0};
+    ai_store_expire(now);
     ai_store_get_snapshot(&ai);
     if (s_cur_mode == 3) {
         mode_ai_beacon_tick(dt, &ai);
@@ -1439,37 +1485,28 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
                                    (snap.mode == TELEMETRY_MODE_LIVE) ? s_accent_col : UI_COLOR_RULE);
     }
 
-    // 4. 只取本帧需要的快照，后台模态随历史步进同步。
-    const bool sync_bg = cfg_changed || (snap.hist_version != s_last_bg_sync_ver);
-    audio_snapshot_t audio;
-    if (sync_bg || s_cur_mode == 1) audio_store_get_snapshot(&audio);
-    if (sync_bg) {
-        s_last_bg_sync_ver = snap.hist_version;
-        update_active_mon_face(&snap);
+    // The active page always consumes the model. Cached neighbors catch up
+    // on landing, without advancing their label/geometry caches offscreen.
+    const bool sync_bg = cfg_changed || snap.hist_version != s_last_bg_sync_ver;
+    if (sync_bg) s_last_bg_sync_ver = snap.hist_version;
+    if (s_cur_mode == 0 || (sync_bg && !page_frozen(0))) update_active_mon_face(&snap);
+    if (s_cur_mode == 1 || (sync_bg && !page_frozen(1))) {
+        audio_snapshot_t audio;
+        audio_store_get_snapshot(&audio);
         mode_audio_update(&audio, &snap);
-        mode_gallery_update(&snap, s_cur_mode == 2);
-        mode_ai_beacon_update(&ai, &snap);
-        mode_ai_stats_update(&ai, &snap);
-    } else {
-        switch (s_cur_mode) {
-            case 0: update_active_mon_face(&snap);      break;
-            case 1: mode_audio_update(&audio, &snap);   break;
-            case 2: mode_gallery_update(&snap, true);   break;
-            case 3: mode_ai_beacon_update(&ai, &snap);  break;
-            default: mode_ai_stats_update(&ai, &snap);  break;
-        }
     }
+    if (s_cur_mode == 2 || (sync_bg && !page_frozen(2))) mode_gallery_update(&snap, s_cur_mode == 2);
+    if (s_cur_mode == 3 || (sync_bg && !page_frozen(3))) mode_ai_beacon_update(&ai, &snap);
+    if (s_cur_mode == 4 || (sync_bg && !page_frozen(4))) mode_ai_stats_update(&ai, &snap);
 
     set_cadence(timer, next_ui_period(&snap, bar_pulse));
 
-    // 4.5 空闲期静默预热左右邻页快照（单次最多一页，保证起滑首帧零同步软渲）
+    // 空闲时分段预热，触摸优先。
     prewarm_adjacent_snapshots(now);
 
     // 5. 每 10 分钟执行 ±1px 无感防液晶残影微移
     if (now - s_last_shift_us >= PIXEL_SHIFT_PERIOD) {
         s_last_shift_us = now;
-        static const int8_t dx_tbl[8] = { 0, 1, 1, 0, -1, -1, -1, 0 };
-        static const int8_t dy_tbl[8] = { 0, 0, 1, 1, 1, 0, -1, -1 };
         s_shift_step = (uint8_t)((s_shift_step + 1U) & 7U);
         lv_obj_set_pos(s_tileview, dx_tbl[s_shift_step], UI_HEADER_H + dy_tbl[s_shift_step]);
         invalidate_tile_snapshot((int)s_cur_mode, false);
@@ -1512,14 +1549,14 @@ esp_err_t ui_manager_init(lv_display_t *disp)
     lv_obj_set_style_bg_color(s_tileview, UI_COLOR_BG, 0);
     lv_obj_set_style_bg_opa(s_tileview, LV_OPA_COVER, 0);
     lv_obj_set_scrollbar_mode(s_tileview, LV_SCROLLBAR_MODE_OFF);
-    // 关闭边界弹性减速：既消除 01 MON / 05 LIF 起滑首帧被 LVGL 除以 4 的阻滞，又防止越界负滚动
+    // 关闭边界弹性减速：既消除 01 MON / 05 TKN 起滑首帧被 LVGL 除以 4 的阻滞，又防止越界负滚动
     lv_obj_clear_flag(s_tileview, LV_OBJ_FLAG_SCROLL_ELASTIC);
     lv_obj_add_event_cb(s_tileview, on_tile_changed, LV_EVENT_VALUE_CHANGED, NULL);
     lv_obj_add_event_cb(s_tileview, on_tileview_scroll_begin, LV_EVENT_SCROLL_BEGIN, NULL);
     lv_obj_add_event_cb(s_tileview, on_tileview_scroll, LV_EVENT_SCROLL, NULL);
     lv_obj_add_event_cb(s_tileview, on_tileview_scroll_end, LV_EVENT_SCROLL_END, NULL);
 
-    // 全部 5 页均开放双向水平滚动，避免 01 MON / 05 LIF 滑到一半想往回拖时被单向 dir 锁死
+    // 全部 5 页均开放双向水平滚动，避免 01 MON / 05 TKN 滑到一半想往回拖时被单向 dir 锁死
     for (uint8_t i = 0; i < UI_MODE_COUNT; i++) {
         s_tiles[i] = lv_tileview_add_tile(s_tileview, i, 0, LV_DIR_HOR);
     }
@@ -1566,6 +1603,8 @@ esp_err_t ui_manager_init(lv_display_t *disp)
         return ESP_ERR_NO_MEM;
     }
 
+    s_warm_timer = lv_timer_create(prewarm_band, UI_FRAME_MS, NULL);
+    if (s_warm_timer) lv_timer_pause(s_warm_timer);
     bsp_lvgl_bind_ui_timer(ui_timer);
     bsp_lvgl_unlock();
     return ESP_OK;

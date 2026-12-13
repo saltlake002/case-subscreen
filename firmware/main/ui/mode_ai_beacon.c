@@ -404,7 +404,7 @@ void mode_ai_beacon_create(lv_obj_t *parent, const mode_ai_beacon_callbacks_t *c
     lv_obj_t *hdr = ui_create_label(parent, "04 // AI BEACON", &font_monolith_16, UI_COLOR_MUTED, 2);
     lv_obj_set_pos(hdr, 24, 22);
 
-    s_hdr_status = ui_create_label(parent, "T3 • IDLE", &font_monolith_16, UI_COLOR_DIM, 1);
+    s_hdr_status = ui_create_label(parent, "AI • IDLE", &font_monolith_16, UI_COLOR_DIM, 1);
     lv_obj_align(s_hdr_status, LV_ALIGN_TOP_RIGHT, -24, 22);
     ui_create_dotted_rule(parent, 24, 56, 392);
 
@@ -439,7 +439,7 @@ void mode_ai_beacon_create(lv_obj_t *parent, const mode_ai_beacon_callbacks_t *c
     lv_obj_set_style_text_letter_space(s_timer_lbl, -4, 0);
     lv_obj_align(s_timer_lbl, LV_ALIGN_TOP_MID, 0, 514);
 
-    s_headline_lbl = ui_create_label(parent, "T3 CODE STANDBY", &font_monolith_20, UI_COLOR_MUTED, 1);
+    s_headline_lbl = ui_create_label(parent, "AI STANDBY", &font_monolith_20, UI_COLOR_MUTED, 1);
     lv_obj_set_width(s_headline_lbl, 392);
     lv_obj_set_style_text_align(s_headline_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(s_headline_lbl, LV_LABEL_LONG_CLIP);
@@ -479,7 +479,7 @@ void mode_ai_beacon_create(lv_obj_t *parent, const mode_ai_beacon_callbacks_t *c
     lv_obj_clear_flag(s_pulse_canvas, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(s_pulse_canvas, pulse_timeline_draw_cb, LV_EVENT_DRAW_MAIN, NULL);
 
-    lv_obj_t *ft_l = ui_create_label(parent, "T3 • LIVE DB", &font_monolith_16, UI_COLOR_DIM, 1);
+    lv_obj_t *ft_l = ui_create_label(parent, "CODEX + T3", &font_monolith_16, UI_COLOR_DIM, 1);
     lv_obj_set_pos(ft_l, 24, 1790);
     lv_obj_t *ft_r = ui_create_label(parent, "TAP TO FOCUS", &font_monolith_16, UI_COLOR_DIM, 1);
     lv_obj_align(ft_r, LV_ALIGN_TOP_RIGHT, -24, 1790);
@@ -490,8 +490,6 @@ void mode_ai_beacon_tick(float dt_sec, const ai_snapshot_t *ai)
     if (s_beacon_canvas == NULL) return;
     if (ai != NULL) {
         s_beacon_state = ai->beacon_state;
-        s_agy_lane.state = ai->agy_state;
-        s_cdx_lane.state = ai->codex_state;
     }
 
     const float speed = (s_beacon_state == AI_STATE_WORKING) ? 1.8f :
@@ -537,7 +535,7 @@ void mode_ai_beacon_tick(float dt_sec, const ai_snapshot_t *ai)
 }
 
 static void update_lane(engine_lane_t *ln, uint8_t st, uint32_t age_s, const char *model,
-                        uint64_t today_tok_k, lv_color_t accent)
+                        uint64_t today_tok_k, bool today_valid, lv_color_t accent)
 {
     if (ln->badge == NULL) return;
     const bool st_changed = (ln->state != st);
@@ -557,7 +555,7 @@ static void update_lane(engine_lane_t *ln, uint8_t st, uint32_t age_s, const cha
     char tk[16], tb[28];
     fmt_tokens_k(today_tok_k, tk, sizeof(tk));
     snprintf(tb, sizeof(tb), "TODAY %s", tk);
-    ui_label_set_text_if_changed(ln->tok_lbl, tb);
+    ui_label_set_text_if_changed(ln->tok_lbl, today_valid ? tb : "TODAY --");
 
     if (st_changed && ln->strip_canvas != NULL) {
         lv_obj_invalidate(ln->strip_canvas);
@@ -567,14 +565,16 @@ static void update_lane(engine_lane_t *ln, uint8_t st, uint32_t age_s, const cha
 void mode_ai_beacon_update(const ai_snapshot_t *ai, const telemetry_snapshot_t *tel)
 {
     if (ai == NULL || tel == NULL || s_hero_state_lbl == NULL) return;
-    s_accent_col = ui_accent_color(tel->accent_rgb);
+    const lv_color_t next_accent = ui_accent_color(tel->accent_rgb);
+    const bool accent_changed = !lv_color_eq(next_accent, s_accent_col);
+    s_accent_col = next_accent;
     s_beacon_state = ai->beacon_state;
 
-    if (ai->version == s_last_ver) return;
+    if (ai->version == s_last_ver && !accent_changed) return;
     s_last_ver = ai->version;
 
     const lv_color_t st_col = state_color(ai->beacon_state, s_accent_col);
-    ui_label_set_text_if_changed(s_hdr_status, ai->has_live ? "T3 • LIVE" : "T3 • IDLE");
+    ui_label_set_text_if_changed(s_hdr_status, ai->has_live ? "AI • LIVE" : "AI • IDLE");
     ui_set_text_color_if_changed(s_hdr_status, ai->has_live ? st_col : UI_COLOR_DIM);
 
     if (s_hero_dot_canvas != NULL) {
@@ -596,17 +596,18 @@ void mode_ai_beacon_update(const ai_snapshot_t *ai, const telemetry_snapshot_t *
     ui_set_text_color_if_changed(s_timer_lbl,
                                  (ai->beacon_state == AI_STATE_WORKING) ? UI_COLOR_WHITE : UI_COLOR_MUTED);
 
-    ui_label_set_text_if_changed(s_headline_lbl, ai->headline[0] ? ai->headline : "T3 CODE STANDBY");
+    ui_label_set_text_if_changed(s_headline_lbl, ai->headline[0] ? ai->headline : "AI STANDBY");
 
     char tok_buf[20], cost_buf[20];
     fmt_tokens_k(ai->today_tok_k, tok_buf, sizeof(tok_buf));
     fmt_cost_cents(ai->today_cost_cents, cost_buf, sizeof(cost_buf));
-    ui_label_set_text_if_changed(s_today_tok_lbl, tok_buf);
-    ui_label_set_text_if_changed(s_today_cost_lbl, cost_buf);
+    const bool today_valid = (ai->usage_mask & (1U << 2)) != 0;
+    ui_label_set_text_if_changed(s_today_tok_lbl, today_valid ? tok_buf : "--");
+    ui_label_set_text_if_changed(s_today_cost_lbl, today_valid ? cost_buf : "--");
 
     const ai_usage_period_t *today = &ai->periods[2];
     update_lane(&s_agy_lane, ai->agy_state, ai->agy_age_s, ai->agy_model,
-                today->agy_k, ui_theme_is_light() ? lv_color_hex(0x5B4CE6) : lv_color_hex(0x8B7CF6));
+                today->agy_k, today_valid, ui_theme_is_light() ? lv_color_hex(0x5B4CE6) : lv_color_hex(0x8B7CF6));
     update_lane(&s_cdx_lane, ai->codex_state, ai->codex_age_s, ai->codex_model,
-                today->codex_k, s_accent_col);
+                today->codex_k, today_valid, s_accent_col);
 }

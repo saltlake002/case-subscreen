@@ -8,7 +8,7 @@
 //      $B,60*XX\n
 //   3. 监控表盘选择（0=SWISS, 1=BRAUN, 2=MATRIX, 3=AVIONICS，自动切至 MON 模态）：
 //      $P,1*XX\n
-//   4. 底部 5 模态切换（0=MON, 1=AUD, 2=GAL, 3=PAD, 4=LIF）：
+//   4. 底部 5 模态切换（0=MON, 1=AUD, 2=GAL, 3=AI, 4=TKN）：
 //      $MODE,1*XX\n
 //   5. 主题信号色与温控红警阈值同步（6 位 RGB 十六进制 + CPU/GPU 阈值 60..100）：
 //      $C,E52521,82,82*XX\n
@@ -33,7 +33,6 @@
 #include "core/ai_store.h"
 #include "core/audio_store.h"
 #include "core/gallery_store.h"
-#include "core/pad_store.h"
 #include "core/telemetry_store.h"
 #include "ui/ui_manager.h"
 
@@ -247,14 +246,18 @@ static bool parse_ai_usage_cmd(const char *s)
     // <period>,<total_k>,<agy_k>,<cdx_k>,<in_k>,<cache_k>,<out_k>,<sessions>,<cost_c>,<saved_c>
     const char *p = s;
     uint64_t per = 0, tot = 0, agy = 0, cdx = 0, inp = 0, cac = 0, outp = 0, sess = 0, cost = 0, saved = 0;
-    if (!parse_u64_field(&p, ',', &per) || !parse_u64_field(&p, ',', &tot) ||
+    if (!parse_u64_field(&p, ',', &per) || per >= AI_PERIOD_COUNT) return false;
+    if (strcmp(p, "NA") == 0) {
+        ai_store_clear_usage((uint8_t)per);
+        return true;
+    }
+    if (!parse_u64_field(&p, ',', &tot) ||
         !parse_u64_field(&p, ',', &agy) || !parse_u64_field(&p, ',', &cdx) ||
         !parse_u64_field(&p, ',', &inp) || !parse_u64_field(&p, ',', &cac) ||
         !parse_u64_field(&p, ',', &outp) || !parse_u64_field(&p, ',', &sess) ||
         !parse_u64_field(&p, ',', &cost) || !parse_u64_field(&p, '\0', &saved)) {
         return false;
     }
-    if (per >= AI_PERIOD_COUNT) return false;
     ai_store_push_usage((uint8_t)per, tot, agy, cdx, inp, cac, outp,
                         (uint32_t)sess, (uint32_t)cost, (uint32_t)saved);
     return true;
@@ -277,6 +280,11 @@ static bool parse_ai_model_cmd(char *s)
 
 static bool parse_ai_hist_cmd(char *s)
 {
+    if (strcmp(s, "NA") == 0) {
+        static const uint8_t empty[AI_HEAT_DAYS] = {0};
+        ai_store_push_hist(empty, empty, empty, NULL, NULL, NULL, NULL);
+        return true;
+    }
     // <30_agy_b36>,<30_cdx_b36>,<98_heat_0to4>,<m0>,<m1>,<m2>,<m3>
     char *c1 = strchr(s, ',');
     char *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
@@ -389,39 +397,6 @@ static bool parse_time_cmd(const char *s)
     return true;
 }
 
-static bool parse_pad_cmd(char *s)
-{
-    // <mic_muted_0|1|2_unknown>,<high_perf_0|1>,<audio_out_short>
-    char *end = NULL;
-    const long mic = strtol(s, &end, 10);
-    if (end == s || *end != ',' || (mic < 0 || mic > 2)) return false;
-    char *p = end + 1;
-    const long pwr = strtol(p, &end, 10);
-    if (end == p || *end != ',' || (pwr != 0 && pwr != 1)) return false;
-    pad_store_push_status(mic != 2, mic == 1, pwr == 1, end + 1);
-    return true;
-}
-
-static bool parse_pad_cfg_cmd(char *s)
-{
-    // <slot_0..9>,<custom_0|1>,<title>|<sublabel>
-    char *end = NULL;
-    const long slot = strtol(s, &end, 10);
-    if (end == s || *end != ',' || slot < 0 || slot >= (long)PAD_SLOT_COUNT) return false;
-    char *p = end + 1;
-    const long custom = strtol(p, &end, 10);
-    if (end == p || *end != ',' || (custom != 0 && custom != 1)) return false;
-    char *title = end + 1;
-    char *bar = strchr(title, '|');
-    const char *sub = "";
-    if (bar != NULL) {
-        *bar = '\0';
-        sub = bar + 1;
-    }
-    pad_store_set_slot_label((uint8_t)slot, title, sub, custom == 1);
-    return true;
-}
-
 static void handle_line(char *line)
 {
     if (line[0] != '$') {
@@ -459,12 +434,12 @@ static void handle_line(char *line)
             bsp_touch_get_perf(&tp);
             bsp_display_get_perf(&dp);
             ui_manager_get_perf(&up);
-            char resp[288];
+            char resp[448];
             const int n = snprintf(
                 resp, sizeof(resp),
                 "$PERF,i2c=%lu,int=%lu,poll=%lu,tpus=%lu/%lu,tperr=%lu,chk=%u,"
                 "frames=%lu,dur=%lu,wait=%lu,ppa=%lu,fmax=%lu,fail=%lu,cap=%lu,rst=%lu,invpx=%lu,"
-                "enter=%lu,snap=%lu,land=%lu,hit=%lu,miss=%lu,shift=%u,slots=%u\n",
+                "enter=%lu,snap=%lu,land=%lu,hit=%lu,miss=%lu,shift=%u,slots=%u,first=%lu,landframe=%lu,landpx=%lu\n",
                 (unsigned long)tp.i2c_khz,
                 (unsigned long)tp.int_reads,
                 (unsigned long)tp.poll_reads,
@@ -487,7 +462,10 @@ static void handle_line(char *line)
                 (unsigned long)up.prewarm_hits,
                 (unsigned long)up.sync_misses,
                 (unsigned)up.shift_step,
-                (unsigned)up.slots_ready);
+                (unsigned)up.slots_ready,
+                (unsigned long)dp.swipe_first_us,
+                (unsigned long)dp.landing_frame_us,
+                (unsigned long)dp.landing_pixels);
             if (n > 0 && n < (int)sizeof(resp)) {
                 s_cbs.on_reply(resp, (size_t)n);
             }
@@ -574,20 +552,6 @@ static void handle_line(char *line)
     }
     if (strncmp(body, "AI_HIST,", 8) == 0) {
         if (!parse_ai_hist_cmd(body + 8)) telemetry_store_record_rx_error();
-        return;
-    }
-
-    if (strncmp(body, "PAD,", 4) == 0) {
-        if (!parse_pad_cmd(body + 4)) {
-            telemetry_store_record_rx_error();
-        }
-        return;
-    }
-
-    if (strncmp(body, "PAD_CFG,", 8) == 0) {
-        if (!parse_pad_cfg_cmd(body + 8)) {
-            telemetry_store_record_rx_error();
-        }
         return;
     }
 
