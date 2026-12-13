@@ -30,6 +30,7 @@
 #include "bsp_display.h"
 #include "bsp_touch.h"
 #include "usb_ota.h"
+#include "core/ai_store.h"
 #include "core/audio_store.h"
 #include "core/gallery_store.h"
 #include "core/pad_store.h"
@@ -159,6 +160,149 @@ static bool parse_theme_cmd(const char *s, uint32_t *out_rgb, uint8_t *out_cpu, 
     *out_rgb = rgb;
     *out_cpu = (uint8_t)ca;
     *out_gpu = (uint8_t)ga;
+    return true;
+}
+
+static bool parse_u64_field(const char **pp, char delim, uint64_t *out)
+{
+    if (pp == NULL || *pp == NULL || **pp == '\0') return false;
+    char *end = NULL;
+    const unsigned long long v = strtoull(*pp, &end, 10);
+    if (end == *pp) return false;
+    if (delim == '\0') {
+        if (*end != '\0') return false;
+        *pp = end;
+    } else {
+        if (*end != delim) return false;
+        *pp = end + 1;
+    }
+    *out = (uint64_t)v;
+    return true;
+}
+
+static bool parse_i64_field(const char **pp, char delim, int64_t *out)
+{
+    if (pp == NULL || *pp == NULL || **pp == '\0') return false;
+    char *end = NULL;
+    const long long v = strtoll(*pp, &end, 10);
+    if (end == *pp) return false;
+    if (delim == '\0') {
+        if (*end != '\0') return false;
+        *pp = end;
+    } else {
+        if (*end != delim) return false;
+        *pp = end + 1;
+    }
+    *out = (int64_t)v;
+    return true;
+}
+
+static bool parse_ai_beacon_cmd(char *s)
+{
+    // <state>,<active>,<run_s>,<agy_st>,<agy_age>,<cdx_st>,<cdx_age>,<today_k>,<cost_c>,<agy_m>|<cdx_m>|<head>
+    const char *p = s;
+    uint64_t st = 0, act = 0, run_s = 0, agy_st = 0, agy_age = 0, cdx_st = 0, cdx_age = 0, tok_k = 0, cost_c = 0;
+    if (!parse_u64_field(&p, ',', &st) || !parse_u64_field(&p, ',', &act) ||
+        !parse_u64_field(&p, ',', &run_s) || !parse_u64_field(&p, ',', &agy_st) ||
+        !parse_u64_field(&p, ',', &agy_age) || !parse_u64_field(&p, ',', &cdx_st) ||
+        !parse_u64_field(&p, ',', &cdx_age) || !parse_u64_field(&p, ',', &tok_k) ||
+        !parse_u64_field(&p, ',', &cost_c)) {
+        return false;
+    }
+    char *rest = (char *)p;
+    char *sep1 = strchr(rest, '|');
+    char *sep2 = sep1 ? strchr(sep1 + 1, '|') : NULL;
+    if (sep1 == NULL || sep2 == NULL) return false;
+    *sep1 = '\0';
+    *sep2 = '\0';
+    ai_store_push_beacon((uint8_t)st, (uint8_t)act, (uint32_t)run_s,
+                         (uint8_t)agy_st, (uint32_t)agy_age,
+                         (uint8_t)cdx_st, (uint32_t)cdx_age,
+                         tok_k, (uint32_t)cost_c,
+                         rest, sep1 + 1, sep2 + 1);
+    return true;
+}
+
+static bool parse_ai_quota_cmd(char *s)
+{
+    // <slot>,<provider>,<rem_pct>,<pace_pct>,<reset_str>,<label>
+    const char *p = s;
+    uint64_t slot = 0, prov = 0;
+    int64_t rem = -1, pace = -1;
+    if (!parse_u64_field(&p, ',', &slot) || !parse_u64_field(&p, ',', &prov) ||
+        !parse_i64_field(&p, ',', &rem) || !parse_i64_field(&p, ',', &pace)) {
+        return false;
+    }
+    if (slot >= AI_QUOTA_SLOTS) return false;
+    char *rst = (char *)p;
+    char *comma = strchr(rst, ',');
+    if (comma == NULL) return false;
+    *comma = '\0';
+    ai_store_push_quota((uint8_t)slot, (uint8_t)prov, (int8_t)rem, (int8_t)pace, rst, comma + 1);
+    return true;
+}
+
+static bool parse_ai_usage_cmd(const char *s)
+{
+    // <period>,<total_k>,<agy_k>,<cdx_k>,<in_k>,<cache_k>,<out_k>,<sessions>,<cost_c>,<saved_c>
+    const char *p = s;
+    uint64_t per = 0, tot = 0, agy = 0, cdx = 0, inp = 0, cac = 0, outp = 0, sess = 0, cost = 0, saved = 0;
+    if (!parse_u64_field(&p, ',', &per) || !parse_u64_field(&p, ',', &tot) ||
+        !parse_u64_field(&p, ',', &agy) || !parse_u64_field(&p, ',', &cdx) ||
+        !parse_u64_field(&p, ',', &inp) || !parse_u64_field(&p, ',', &cac) ||
+        !parse_u64_field(&p, ',', &outp) || !parse_u64_field(&p, ',', &sess) ||
+        !parse_u64_field(&p, ',', &cost) || !parse_u64_field(&p, '\0', &saved)) {
+        return false;
+    }
+    if (per >= AI_PERIOD_COUNT) return false;
+    ai_store_push_usage((uint8_t)per, tot, agy, cdx, inp, cac, outp,
+                        (uint32_t)sess, (uint32_t)cost, (uint32_t)saved);
+    return true;
+}
+
+static bool parse_ai_model_cmd(char *s)
+{
+    // <idx>,<provider>,<tok_k>,<cost_c>,<pct>,<name>
+    const char *p = s;
+    uint64_t idx = 0, prov = 0, tok = 0, cost = 0, pct = 0;
+    if (!parse_u64_field(&p, ',', &idx) || !parse_u64_field(&p, ',', &prov) ||
+        !parse_u64_field(&p, ',', &tok) || !parse_u64_field(&p, ',', &cost) ||
+        !parse_u64_field(&p, ',', &pct)) {
+        return false;
+    }
+    if (idx >= AI_MODEL_SLOTS) return false;
+    ai_store_push_model((uint8_t)idx, (uint8_t)prov, tok, (uint32_t)cost, (uint8_t)pct, p);
+    return true;
+}
+
+static bool parse_ai_hist_cmd(char *s)
+{
+    // <30_agy_b36>,<30_cdx_b36>,<98_heat_0to4>,<m0>,<m1>,<m2>,<m3>
+    char *c1 = strchr(s, ',');
+    char *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
+    char *c3 = c2 ? strchr(c2 + 1, ',') : NULL;
+    char *c4 = c3 ? strchr(c3 + 1, ',') : NULL;
+    char *c5 = c4 ? strchr(c4 + 1, ',') : NULL;
+    char *c6 = c5 ? strchr(c5 + 1, ',') : NULL;
+    if (!c1 || !c2 || !c3 || !c4 || !c5 || !c6) return false;
+    *c1 = '\0'; *c2 = '\0'; *c3 = '\0'; *c4 = '\0'; *c5 = '\0'; *c6 = '\0';
+    if (strlen(s) != AI_CURVE_DAYS || strlen(c1 + 1) != AI_CURVE_DAYS || strlen(c2 + 1) != AI_HEAT_DAYS) {
+        return false;
+    }
+    uint8_t agy[AI_CURVE_DAYS], cdx[AI_CURVE_DAYS], heat[AI_HEAT_DAYS];
+    for (uint32_t i = 0; i < AI_CURVE_DAYS; i++) {
+        const int a = b36_digit(s[i]);
+        const int b = b36_digit(c1[1 + i]);
+        if (a < 0 || b < 0) return false;
+        agy[i] = (uint8_t)a;
+        cdx[i] = (uint8_t)b;
+    }
+    for (uint32_t i = 0; i < AI_HEAT_DAYS; i++) {
+        const char ch = c2[1 + i];
+        if (ch < '0' || ch > '4') return false;
+        heat[i] = (uint8_t)(ch - '0');
+    }
+    ai_store_push_hist(agy, cdx, heat, c3 + 1, c4 + 1, c5 + 1, c6 + 1);
     return true;
 }
 
@@ -409,6 +553,27 @@ static void handle_line(char *line)
         if (!parse_media_cmd(body + 6)) {
             telemetry_store_record_rx_error();
         }
+        return;
+    }
+
+    if (strncmp(body, "AI_BEACON,", 10) == 0) {
+        if (!parse_ai_beacon_cmd(body + 10)) telemetry_store_record_rx_error();
+        return;
+    }
+    if (strncmp(body, "AI_QUOTA,", 9) == 0) {
+        if (!parse_ai_quota_cmd(body + 9)) telemetry_store_record_rx_error();
+        return;
+    }
+    if (strncmp(body, "AI_USAGE,", 9) == 0) {
+        if (!parse_ai_usage_cmd(body + 9)) telemetry_store_record_rx_error();
+        return;
+    }
+    if (strncmp(body, "AI_MODEL,", 9) == 0) {
+        if (!parse_ai_model_cmd(body + 9)) telemetry_store_record_rx_error();
+        return;
+    }
+    if (strncmp(body, "AI_HIST,", 8) == 0) {
+        if (!parse_ai_hist_cmd(body + 8)) telemetry_store_record_rx_error();
         return;
     }
 

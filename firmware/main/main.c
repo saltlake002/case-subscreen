@@ -6,6 +6,7 @@
 #include "comm/protocol.h"
 #include "comm/usb_link.h"
 #include "comm/usb_ota.h"
+#include "core/ai_store.h"
 #include "core/audio_store.h"
 #include "core/brightness_ctrl.h"
 #include "core/gallery_store.h"
@@ -60,6 +61,7 @@ void app_main(void)
     telemetry_store_init();
     audio_store_init();
     pad_store_init();
+    ai_store_init();
     if (gallery_store_init() != ESP_OK) {
         ESP_LOGW(TAG, "7MB 画廊存储挂载异常，仍可使用瑞士翻页钟");
     }

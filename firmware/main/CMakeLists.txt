@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "main.c"
         "core/telemetry_store.c"
+        "core/ai_store.c"
         "core/audio_store.c"
         "core/pad_store.c"
         "core/gallery_store.c"
@@ -23,8 +24,8 @@ idf_component_register(
         "ui/face_avionics.c"
         "ui/mode_audio.c"
         "ui/mode_gallery.c"
-        "ui/mode_pad.c"
-        "ui/mode_life.c"
+        "ui/mode_ai_beacon.c"
+        "ui/mode_ai_stats.c"
         "ui/fonts/font_monolith_144.c"
         "ui/fonts/font_monolith_96.c"
         "ui/fonts/font_monolith_44.c"

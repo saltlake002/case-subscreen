@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod ai_monitor;
 mod amd_adl;
 mod amd_pawnio;
 mod audio_engine;
@@ -440,6 +441,7 @@ fn main() {
             worker_widget.clone(),
             worker_stop.clone(),
         );
+        let ai_monitor = ai_monitor::start(link.sender(), worker_stop.clone());
         // One FIFO worker orders actions and refreshes. Re-read the selected
         // profile when committing a result so an old query cannot undo a change.
         enum PadJob { Query, Mic, Action(String, u8) }
@@ -675,7 +677,9 @@ fn main() {
                     worker_widget.set_light_theme(light_theme);
                 }
                 Ok(ControlCmd::DeviceAction(act)) => {
-                    if macro_pad::is_pad_action(&act) {
+                    if ai_monitor::is_ai_action(&act) {
+                        ai_monitor.handle_action(&act);
+                    } else if macro_pad::is_pad_action(&act) {
                         if act == "PAD_MIC_MUTE" {
                             worker_state.lock().unwrap_or_else(|e| e.into_inner()).pad.mic_muted = None;
                             worker_widget.notify_sample();
@@ -742,7 +746,10 @@ fn main() {
                         next = Instant::now();
                     }
                 }
-                Ok(ControlCmd::RefreshPad) => { let _ = pad_tx.send(PadJob::Query); }
+                Ok(ControlCmd::RefreshPad) => {
+                    let _ = pad_tx.send(PadJob::Query);
+                    ai_monitor.request_resync();
+                }
                 Ok(ControlCmd::DeviceReady) => {
                     if !demo {
                         next = Instant::now();

@@ -1,24 +1,24 @@
 // -*- coding: utf-8 -*-
 // Monolith OS v4.0 无顶栏 60Hz 多模态主管理器
-// 底部 5 模态 Dock：0=MON(内含 4 套表盘) | 1=AUD(声学频谱+Hi-Fi中控) | 2=GAL | 3=PAD | 4=LIF
+// 底部 5 模态 Dock：0=MON(内含 4 套表盘) | 1=AUD(声学频谱+Hi-Fi中控) | 2=GAL | 3=AI(状态灯塔) | 4=TKN(额度与Token账本)
 // 零设置页：全部系统配置由 PC 端 Monolith Studio 统管；副屏专注展示与高频交互。
 
 #include "ui_manager.h"
 #include "bsp_display.h"
 #include "bsp_touch.h"
 #include "comm/usb_link.h"
+#include "core/ai_store.h"
 #include "core/audio_store.h"
 #include "core/brightness_ctrl.h"
-#include "core/pad_store.h"
 #include "core/telemetry_store.h"
 #include "face_avionics.h"
 #include "face_braun.h"
 #include "face_matrix.h"
 #include "face_swiss.h"
+#include "mode_ai_beacon.h"
+#include "mode_ai_stats.h"
 #include "mode_audio.h"
 #include "mode_gallery.h"
-#include "mode_life.h"
-#include "mode_pad.h"
 #include "widgets/ui_base.h"
 #include "widgets/ui_dock.h"
 
@@ -53,7 +53,7 @@
 #define PIXEL_SHIFT_PERIOD   (10LL * 60LL * 1000000LL)
 
 static const char *TAG = "ui_manager";
-static const char *s_mode_labels[UI_MODE_COUNT] = { "MON", "AUD", "GAL", "PAD", "LIF" };
+static const char *s_mode_labels[UI_MODE_COUNT] = { "MON", "AUD", "GAL", "AI", "TKN" };
 static const char *s_face_names[UI_WATCHFACE_COUNT] = { "SWISS", "BRAUN", "MATRIX", "AVIONICS" };
 
 static lv_display_t *s_disp = NULL;
@@ -1048,19 +1048,6 @@ static void on_nav_btn_clicked(lv_event_t *e)
     }
 }
 
-static void on_pad_toggle_theme_cb(void)
-{
-    // 2/3 表示本地触控触发，下一帧重建主题并回传 $STATE 给 PC
-    atomic_store(&s_req_light, ui_theme_is_light() ? 2 : 3);
-    bsp_lvgl_wake(BSP_LVGL_EVT_USER);
-}
-
-static void on_pad_sleep_now_cb(void)
-{
-    atomic_store(&s_req_sleep, 1);
-    bsp_lvgl_wake(BSP_LVGL_EVT_USER);
-}
-
 static void populate_all_modes(void)
 {
     for (uint8_t i = 0; i < UI_MODE_COUNT; i++) {
@@ -1108,16 +1095,14 @@ static void populate_all_modes(void)
     // Tile 2: GAL 7MB 艺术画廊 + 瑞士机械翻页钟
     mode_gallery_create(s_tile_content[2]);
 
-    // Tile 3: PAD 工业 Macro Pad + 机械番茄钟
-    const mode_pad_callbacks_t pad_cbs = {
+    // Tile 3: AI 极简状态灯塔（纯实时状态 + 双引擎心跳泳道 + 64s 并发脉冲心电图，零按钮）
+    const mode_ai_beacon_callbacks_t ai_cbs = {
         .on_action = on_audio_action_cb,
-        .on_toggle_theme = on_pad_toggle_theme_cb,
-        .on_sleep_now = on_pad_sleep_now_cb,
     };
-    mode_pad_create(s_tile_content[3], &pad_cbs);
+    mode_ai_beacon_create(s_tile_content[3], &ai_cbs);
 
-    // Tile 4: LIF 60Hz 像素生态 + 物理粒子
-    mode_life_create(s_tile_content[4]);
+    // Tile 4: TKN 剩余额度（Codex 5H/7D + Antigravity 4 窗）+ Token 统计 + 30D 曲线 + 98D 热力图
+    mode_ai_stats_create(s_tile_content[4]);
 }
 
 static void apply_light_theme_in_lvgl(bool light, bool notify_host)
@@ -1133,8 +1118,8 @@ static void apply_light_theme_in_lvgl(bool light, bool notify_host)
     telemetry_store_get_snapshot(&snap);
     audio_snapshot_t audio = {0};
     audio_store_get_snapshot(&audio);
-    pad_status_t pad = {0};
-    pad_store_get(&pad);
+    ai_snapshot_t ai = {0};
+    ai_store_get_snapshot(&ai);
     s_accent_col = ui_accent_color(snap.accent_rgb);
 
     if (s_scr != NULL) {
@@ -1162,8 +1147,8 @@ static void apply_light_theme_in_lvgl(bool light, bool notify_host)
     update_active_mon_face(&snap);
     mode_audio_update(&audio, &snap);
     mode_gallery_update(&snap, s_cur_mode == 2);
-    mode_pad_update(&pad, &snap);
-    mode_life_update(&snap);
+    mode_ai_beacon_update(&ai, &snap);
+    mode_ai_stats_update(&ai, &snap);
 
     if (s_scr != NULL) {
         lv_obj_invalidate(s_scr);
@@ -1279,9 +1264,9 @@ static void set_cadence(lv_timer_t *timer, uint32_t ms)
 
 static uint32_t next_ui_period(const telemetry_snapshot_t *snap, bool alert)
 {
-    if (alert || s_scrolling || s_cur_mode == 1 || s_cur_mode == 4) return UI_FRAME_MS;
+    if (alert || s_scrolling || s_cur_mode == 1 || s_cur_mode == 3) return UI_FRAME_MS;
     if (s_cur_mode == 2) return mode_gallery_next_tick_ms(UI_IDLE_MS, s_last_tick_us);
-    if (s_cur_mode == 3) return UI_IDLE_MS;
+    if (s_cur_mode == 4) return UI_IDLE_MS;
     // 遥测平滑收敛后，等待下一包 USB 主动唤醒。浮点误差最多延后降频。
     if (snap->mode == TELEMETRY_MODE_DEMO ||
         snap->smooth.valid != snap->raw.valid ||
@@ -1371,12 +1356,11 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
         return;
     }
 
-    // 3. 按实际经过时间推进监控、番茄钟与音频。
+    // 3. 按实际经过时间推进监控与音频。
     telemetry_store_tick(dt);
     telemetry_snapshot_t snap = {0};
     telemetry_store_get_snapshot(&snap);
 
-    mode_pad_tick(dt);
     // 不可见的频谱无需逐帧计算 32 段指数平滑。低频维护峰值和超时。
     static int64_t last_audio_us;
     const int64_t audio_elapsed = now - last_audio_us;
@@ -1402,8 +1386,10 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
         }
     }
 
-    if (s_cur_mode == 4) {
-        mode_life_tick(dt, &snap);
+    ai_snapshot_t ai = {0};
+    ai_store_get_snapshot(&ai);
+    if (s_cur_mode == 3) {
+        mode_ai_beacon_tick(dt, &ai);
     }
 
     // 两级 PC 离线守护：断连 30s 平滑降暗切夜间翻页钟（不写 NVS）；断连 180s 彻底息屏防烧屏；PC 回连秒醒
@@ -1432,13 +1418,17 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
         invalidate_tile_snapshot(-1, false);
     }
 
-    // 顶部 2px 状态光带：高温红警或番茄钟到点 60Hz 呼吸 > LIVE 信号色 > 离线暗灰
-    const bool thermal_alert = telemetry_hot(&snap) || mode_pad_pomodoro_alarming();
-    if (thermal_alert) {
-        s_alert_pulse_phase += dt * 5.0f;
+    // 顶部 2px 状态光带：高温红警 60Hz 呼吸 > AI 完成/待确认绿橙脉冲 > LIVE 信号色 > 离线暗灰
+    const bool thermal_alert = telemetry_hot(&snap);
+    const bool ai_attn = !thermal_alert && ai_store_has_attention();
+    const bool bar_pulse = thermal_alert || ai_attn;
+    if (bar_pulse) {
+        s_alert_pulse_phase += dt * (thermal_alert ? 5.0f : 3.6f);
         if (s_alert_pulse_phase > 6.2831853f) s_alert_pulse_phase -= 6.2831853f;
         const lv_opa_t opa = (lv_opa_t)(90.0f + 165.0f * (0.5f + 0.5f * sinf(s_alert_pulse_phase)));
-        ui_set_bg_color_if_changed(s_top_accent_bar, UI_COLOR_RED);
+        const lv_color_t bar_col = thermal_alert ? UI_COLOR_RED :
+                                   (ai.beacon_state == AI_STATE_READY ? lv_color_hex(0x22C55E) : lv_color_hex(0xF59E0B));
+        ui_set_bg_color_if_changed(s_top_accent_bar, bar_col);
         lv_obj_set_style_bg_opa(s_top_accent_bar, opa, 0);
     } else {
         s_alert_pulse_phase = 0.0f;
@@ -1451,30 +1441,26 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
 
     // 4. 只取本帧需要的快照，后台模态随历史步进同步。
     const bool sync_bg = cfg_changed || (snap.hist_version != s_last_bg_sync_ver);
-    pad_status_t pad;
     audio_snapshot_t audio;
-    if (sync_bg || s_cur_mode == 3) pad_store_get(&pad);
     if (sync_bg || s_cur_mode == 1) audio_store_get_snapshot(&audio);
     if (sync_bg) {
         s_last_bg_sync_ver = snap.hist_version;
         update_active_mon_face(&snap);
         mode_audio_update(&audio, &snap);
         mode_gallery_update(&snap, s_cur_mode == 2);
-        mode_pad_update(&pad, &snap);
-        if (s_cur_mode == 4 || cfg_changed) {
-            mode_life_update(&snap);
-        }
+        mode_ai_beacon_update(&ai, &snap);
+        mode_ai_stats_update(&ai, &snap);
     } else {
         switch (s_cur_mode) {
-            case 0: update_active_mon_face(&snap);     break;
-            case 1: mode_audio_update(&audio, &snap);  break;
-            case 2: mode_gallery_update(&snap, true); break;
-            case 3: mode_pad_update(&pad, &snap);      break;
-            default: mode_life_update(&snap);          break;
+            case 0: update_active_mon_face(&snap);      break;
+            case 1: mode_audio_update(&audio, &snap);   break;
+            case 2: mode_gallery_update(&snap, true);   break;
+            case 3: mode_ai_beacon_update(&ai, &snap);  break;
+            default: mode_ai_stats_update(&ai, &snap);  break;
         }
     }
 
-    set_cadence(timer, next_ui_period(&snap, thermal_alert));
+    set_cadence(timer, next_ui_period(&snap, bar_pulse));
 
     // 4.5 空闲期静默预热左右邻页快照（单次最多一页，保证起滑首帧零同步软渲）
     prewarm_adjacent_snapshots(now);
@@ -1560,13 +1546,13 @@ esp_err_t ui_manager_init(lv_display_t *disp)
     telemetry_store_get_snapshot(&init_snap);
     audio_snapshot_t init_audio = {0};
     audio_store_get_snapshot(&init_audio);
-    pad_status_t init_pad = {0};
-    pad_store_get(&init_pad);
+    ai_snapshot_t init_ai = {0};
+    ai_store_get_snapshot(&init_ai);
     update_active_mon_face(&init_snap);
     mode_audio_update(&init_audio, &init_snap);
     mode_gallery_update(&init_snap, s_cur_mode == 2);
-    mode_pad_update(&init_pad, &init_snap);
-    mode_life_update(&init_snap);
+    mode_ai_beacon_update(&init_ai, &init_snap);
+    mode_ai_stats_update(&init_ai, &init_snap);
     s_last_bg_sync_ver = init_snap.hist_version;
     s_last_config_ver = init_snap.config_version;
 

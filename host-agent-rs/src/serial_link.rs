@@ -297,6 +297,7 @@ struct Outbox {
     media_frame: Option<Arc<str>>,
     pad_frame: Option<Arc<str>>,
     pad_cfg_frames: Option<Arc<[String]>>,
+    ai_frames: Vec<String>,
     art_payload: Option<Option<Arc<[u8]>>>,
     np_bmp_payload: Option<Option<(u16, u16, Arc<[u8]>)>>,
     page: Option<u8>,
@@ -325,6 +326,15 @@ impl LinkSender {
     pub fn publish_audio(&self, frame: Arc<str>) { self.update(|o| o.audio_frame = Some(frame)); }
     pub fn publish_media(&self, frame: Arc<str>) { self.update(|o| o.media_frame = Some(frame)); }
     pub fn publish_pad(&self, frame: Arc<str>) { self.update(|o| o.pad_frame = Some(frame)); }
+    pub fn publish_ai(&self, frames: Arc<[String]>) {
+        self.update(|o| {
+            // Keep queue bounded while preserving newest AI state/quota/usage frames
+            if o.ai_frames.len() > 64 {
+                o.ai_frames.clear();
+            }
+            o.ai_frames.extend(frames.iter().cloned());
+        });
+    }
     pub fn publish_art(&self, jpeg: Option<Arc<[u8]>>) { self.update(|o| o.art_payload = Some(jpeg)); }
     pub fn publish_np_bmp(&self, bmp: Option<(u16, u16, Arc<[u8]>)>) { self.update(|o| o.np_bmp_payload = Some(bmp)); }
 }
@@ -422,6 +432,7 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
     let mut latest_audio: Option<Arc<str>> = None;
     let mut latest_media: Option<Arc<str>> = None;
     let mut latest_pad: Option<Arc<str>> = None;
+    let mut pending_ai: Vec<String> = Vec::new();
     let mut pending_art: Option<Option<Arc<[u8]>>> = None;
     let mut pending_np: Option<Option<(u16, u16, Arc<[u8]>)>> = None;
     while !stop.load(Ordering::Acquire) {
@@ -431,6 +442,7 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
             if let Some(af) = out.audio_frame.take() { latest_audio = Some(af); }
             if let Some(mf) = out.media_frame.take() { latest_media = Some(mf); }
             if let Some(pf) = out.pad_frame.take() { latest_pad = Some(pf); }
+            if !out.ai_frames.is_empty() { pending_ai.append(&mut out.ai_frames); }
             if let Some(ap) = out.art_payload.take() { pending_art = Some(ap); }
             if let Some(np) = out.np_bmp_payload.take() { pending_np = Some(np); }
             (out.page, out.mode, out.brightness, out.theme, out.light_theme, out.rot180, out.sleep, out.dim, out.pad_cfg_frames.clone(), out.lease.take(), std::mem::take(&mut out.hotplug), std::mem::take(&mut out.rescan))
@@ -592,6 +604,7 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                     latest_audio = None;
                     latest_media = None;
                     latest_pad = None;
+                    pending_ai.clear();
                     pending_art = None;
                     pending_np = None;
                 } else {
@@ -614,6 +627,11 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                     }
                     if let Some(pf) = latest_pad.take() {
                         sp.write_all(pf.as_bytes())?;
+                    }
+                    if !pending_ai.is_empty() {
+                        for af in pending_ai.drain(..) {
+                            sp.write_all(af.as_bytes())?;
+                        }
                     }
                     if let Some(art_opt) = pending_art.take() {
                         match art_opt {
