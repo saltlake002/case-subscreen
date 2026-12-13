@@ -2,10 +2,13 @@
 
 mod amd_adl;
 mod amd_pawnio;
+mod audio_engine;
 mod d2d_loader;
 mod desktop_render;
 mod desktop_widget;
 mod etw_fps;
+mod gallery_upload;
+mod macro_pad;
 mod metrics;
 mod nvml;
 mod serial_link;
@@ -367,11 +370,23 @@ fn main() {
     };
 
     let init_prefs = widget_state::WidgetPrefs::load();
+    let init_auto_pilot = init_prefs.auto_pilot;
+    let init_idle_sec = init_prefs.idle_timeout_sec;
+    let init_pad_profile = init_prefs.pad_profile.min(2);
+    let init_brightness = init_prefs.brightness;
     let state = Arc::new(Mutex::new(SharedState {
         demo_mode: cfg.demo,
         sample_hz: cfg.hz,
+        device_mode: init_prefs.mode.min(4),
+        widget_page: init_prefs.mode.min(4),
+        widget_active_face: init_prefs.active_face.min(3),
+        widget_brightness: init_brightness,
         light_theme: init_prefs.light_theme,
         rot180: init_prefs.rot180,
+        auto_pilot: init_auto_pilot,
+        auto_pilot_scene: Arc::from(if init_auto_pilot { "ARMED" } else { "MANUAL" }),
+        pad_profile: init_pad_profile,
+        pad: macro_pad::PadState { profile: init_pad_profile, ..Default::default() },
         ..Default::default()
     }));
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -419,6 +434,39 @@ fn main() {
             worker_stop.clone(),
             Some(worker_tx.clone()),
         );
+        let audio_engine = audio_engine::AudioEngine::start(
+            worker_state.clone(),
+            link.sender(),
+            worker_widget.clone(),
+            worker_stop.clone(),
+        );
+        let spawn_pad_sync = |act: Option<String>,
+                              profile: u8,
+                              st: Arc<Mutex<SharedState>>,
+                              ls: serial_link::LinkSender,
+                              wid: WidgetHandle| {
+            thread::spawn(move || {
+                let ps = match act {
+                    Some(cmd) => macro_pad::execute_pad_action(&cmd, profile),
+                    None => macro_pad::query_pad_state(profile),
+                };
+                let wire = metrics::encode_pad_cmd(ps.mic_muted, ps.high_perf, &ps.audio_out);
+                st.lock().unwrap_or_else(|e| e.into_inner()).pad = ps;
+                ls.publish_pad(Arc::from(wire));
+                wid.notify_sample();
+            });
+        };
+        let mut pad_profile = init_pad_profile;
+        let mut auto_pilot_enabled = init_auto_pilot;
+        let mut user_brightness = init_brightness;
+        let mut ap_idle_dimmed = false;
+        let mut ap_manual_override_until = Instant::now();
+        let mut ap_last_music_seen = Instant::now() - Duration::from_secs(60);
+        let mut ap_last_mode: Option<u8> = None;
+
+        // Seed initial PAD profile & status (active audio output + mic mute + power plan)
+        link.set_pad_cfg(macro_pad::encode_pad_profile_frames(pad_profile));
+        spawn_pad_sync(None, pad_profile, worker_state.clone(), link.sender(), worker_widget.clone());
         let mut demo = cfg.demo;
         let mut session_locked = false;
         let start = Instant::now();
@@ -460,6 +508,68 @@ fn main() {
                     worker_widget.notify_sample();
                 }
                 link.publish(frame, sampled_at);
+
+                // Context-Aware Auto-Pilot Scene Director (1Hz, zero extra threads)
+                if auto_pilot_enabled && !session_locked {
+                    let now_ap = Instant::now();
+                    let (cur_mode, music_playing, cpu_alrt, gpu_alrt) = {
+                        let st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                        (st.device_mode, st.audio.playing, st.cpu_alert_c as f32, st.gpu_alert_c as f32)
+                    };
+                    if music_playing {
+                        ap_last_music_seen = now_ap;
+                    }
+                    let idle_sec = query_idle_seconds();
+                    let thermal_alert = ((m.valid & metrics::CPU_TEMP != 0) && m.cpu_temp >= cpu_alrt)
+                        || ((m.valid & metrics::GPU_TEMP != 0) && m.gpu_temp >= gpu_alrt);
+                    let in_game = (m.valid & metrics::FPS != 0) && m.fps >= 15.0;
+                    let is_idle = idle_sec >= init_idle_sec as u32;
+                    let music_recent = music_playing
+                        || now_ap.duration_since(ap_last_music_seen) < Duration::from_secs(6);
+
+                    let (want_mode, want_dim, scene_label): (u8, bool, &str) = if thermal_alert {
+                        (0, false, "THERMAL ALERT")
+                    } else if is_idle {
+                        (2, true, "IDLE · CLOCK")
+                    } else if in_game {
+                        (0, false, "GAMING · MON")
+                    } else if music_recent {
+                        (1, false, "MUSIC · AUD")
+                    } else {
+                        (0, false, "DESKTOP · MON")
+                    };
+
+                    if want_dim && !ap_idle_dimmed {
+                        ap_idle_dimmed = true;
+                        let dim_bl = user_brightness.min(35);
+                        link.set_brightness(dim_bl);
+                        worker_widget.set_brightness(dim_bl);
+                    } else if !want_dim && ap_idle_dimmed {
+                        ap_idle_dimmed = false;
+                        link.set_brightness(user_brightness);
+                        worker_widget.set_brightness(user_brightness);
+                    }
+
+                    let allow_switch = thermal_alert || now_ap >= ap_manual_override_until;
+                    if allow_switch && cur_mode != want_mode && ap_last_mode != Some(want_mode) {
+                        ap_last_mode = Some(want_mode);
+                        {
+                            let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.device_mode = want_mode;
+                            st.widget_page = want_mode;
+                            st.auto_pilot_scene = Arc::from(scene_label);
+                        }
+                        worker_widget.set_page(want_mode);
+                        link.set_mode(want_mode);
+                    } else {
+                        let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                        let tag = if !allow_switch { "OVERRIDE" } else { scene_label };
+                        if st.auto_pilot_scene.as_ref() != tag {
+                            st.auto_pilot_scene = Arc::from(tag);
+                        }
+                    }
+                }
+
                 next += active_interval;
                 let now = Instant::now();
                 if next <= now {
@@ -470,8 +580,44 @@ fn main() {
                 }
             }
             match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
-                Ok(ControlCmd::SetPage(p)) => { worker_widget.set_page(p); link.set_page(p); }
-                Ok(ControlCmd::SetBrightness(b)) => { worker_widget.set_brightness(b); link.set_brightness(b); }
+                Ok(ControlCmd::SetPage(f)) => {
+                    let face = f.min(3);
+                    ap_manual_override_until = Instant::now() + Duration::from_secs(45);
+                    ap_last_mode = None;
+                    widget_state::WidgetPrefs::save_active_face(face);
+                    widget_state::WidgetPrefs::save_mode(0);
+                    {
+                        let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.widget_active_face = face;
+                        st.device_mode = 0;
+                        st.widget_page = 0;
+                    }
+                    worker_widget.set_active_face(face);
+                    worker_widget.set_page(0);
+                    link.set_page(face);
+                }
+                Ok(ControlCmd::SetMode(m)) => {
+                    let mode = m.min(4);
+                    ap_manual_override_until = Instant::now() + Duration::from_secs(45);
+                    ap_last_mode = None;
+                    widget_state::WidgetPrefs::save_mode(mode);
+                    {
+                        let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.device_mode = mode;
+                        st.widget_page = mode;
+                    }
+                    worker_widget.set_page(mode);
+                    link.set_mode(mode);
+                    if mode == 3 {
+                        spawn_pad_sync(None, pad_profile, worker_state.clone(), link.sender(), worker_widget.clone());
+                    }
+                }
+                Ok(ControlCmd::SetBrightness(b)) => {
+                    user_brightness = b;
+                    ap_idle_dimmed = false;
+                    worker_widget.set_brightness(b);
+                    link.set_brightness(b);
+                }
                 Ok(ControlCmd::SetTheme(rgb, ca, ga)) => { link.set_theme(rgb, ca, ga); }
                 Ok(ControlCmd::SetLightTheme(light)) => {
                     widget_state::WidgetPrefs::save_light_theme(light);
@@ -482,23 +628,68 @@ fn main() {
                     widget_state::WidgetPrefs::save_rot180(rot180);
                     link.set_rot180(rot180);
                 }
-                Ok(ControlCmd::DeviceStateSync { page, brightness, light_theme, rot180 }) => {
-                    widget_state::WidgetPrefs::save_device_sync(page, brightness, light_theme, rot180);
+                Ok(ControlCmd::DeviceStateSync { face, mode, brightness, light_theme, rot180 }) => {
+                    widget_state::WidgetPrefs::save_device_sync(face, mode, brightness, light_theme, rot180);
                     {
                         let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-                        if page < 4 {
-                            st.widget_active_face = page;
-                            st.widget_page = page;
+                        if face < 4 {
+                            st.widget_active_face = face;
+                        }
+                        if let Some(m) = mode {
+                            st.device_mode = m.min(4);
+                            st.widget_page = st.device_mode;
                         }
                         st.widget_brightness = brightness;
                         st.light_theme = light_theme;
                         st.rot180 = rot180;
                     }
-                    if page < 4 {
-                        worker_widget.set_page(page);
+                    if face < 4 {
+                        worker_widget.set_active_face(face);
+                    }
+                    if let Some(m) = mode {
+                        ap_manual_override_until = Instant::now() + Duration::from_secs(45);
+                        ap_last_mode = None;
+                        worker_widget.set_page(m.min(4));
+                        if m == 3 {
+                            spawn_pad_sync(None, pad_profile, worker_state.clone(), link.sender(), worker_widget.clone());
+                        }
                     }
                     worker_widget.set_brightness(brightness);
                     worker_widget.set_light_theme(light_theme);
+                }
+                Ok(ControlCmd::DeviceAction(act)) => {
+                    if macro_pad::is_pad_action(&act) {
+                        spawn_pad_sync(Some(act), pad_profile, worker_state.clone(), link.sender(), worker_widget.clone());
+                    } else {
+                        audio_engine.send_action(act);
+                    }
+                }
+                Ok(ControlCmd::SetAutoPilot(en)) => {
+                    auto_pilot_enabled = en;
+                    ap_last_mode = None;
+                    ap_manual_override_until = Instant::now();
+                    if !en && ap_idle_dimmed {
+                        ap_idle_dimmed = false;
+                        link.set_brightness(user_brightness);
+                        worker_widget.set_brightness(user_brightness);
+                    }
+                    widget_state::WidgetPrefs::save_auto_pilot(en);
+                    {
+                        let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.auto_pilot = en;
+                        st.auto_pilot_scene = Arc::from(if en { "ARMED" } else { "MANUAL" });
+                    }
+                }
+                Ok(ControlCmd::SetPadProfile(p)) => {
+                    pad_profile = p.min(2);
+                    widget_state::WidgetPrefs::save_pad_profile(pad_profile);
+                    {
+                        let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.pad_profile = pad_profile;
+                        st.pad.profile = pad_profile;
+                    }
+                    link.set_pad_cfg(macro_pad::encode_pad_profile_frames(pad_profile));
+                    worker_widget.notify_sample();
                 }
                 Ok(ControlCmd::SetDemo(d)) => {
                     demo = d;
@@ -515,6 +706,7 @@ fn main() {
                 Ok(ControlCmd::DisplayChanged) => { if let Some(e)=engine.as_mut(){e.display_changed();} },
                 Ok(ControlCmd::PowerResume) => {
                     session_locked = false;
+                    audio_engine.set_session_locked(false);
                     if let Some(e) = engine.as_mut() { e.power_resume(); }
                     link.set_sleep(false);
                     link.rescan(false);
@@ -522,6 +714,7 @@ fn main() {
                 }
                 Ok(ControlCmd::SessionLocked(locked)) => {
                     session_locked = locked;
+                    audio_engine.set_session_locked(locked);
                     if let Some(e) = engine.as_mut() { e.set_session_locked(locked); }
                     link.set_sleep(locked);
                     if !locked {
@@ -565,6 +758,21 @@ fn main() {
     unsafe {
         CloseHandle(singleton_mutex);
     }
+}
+
+fn query_idle_seconds() -> u32 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut lii = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe {
+        if GetLastInputInfo(&mut lii).as_bool() {
+            let now = windows_sys::Win32::System::SystemInformation::GetTickCount();
+            return now.wrapping_sub(lii.dwTime) / 1000;
+        }
+    }
+    0
 }
 
 fn program_files() -> Option<std::path::PathBuf> {

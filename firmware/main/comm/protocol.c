@@ -1,26 +1,35 @@
 // -*- coding: utf-8 -*-
-// 极简低耦合监控协议解析器（不依赖任何 JSON/Protobuf 库，零堆分配）
+// 极简低耦合 Monolith v4.0 协议解析器（零堆分配）
 //
 // 协议格式（UTF-8 ASCII 行，以 \n 结束，*XX 为 '$' 之后到 '*' 之前字节的 8 位 XOR 十六进制校验）：
 //   1. 硬件监控帧：
 //      $M,cpu_u,cpu_t,cpu_f,cpu_p,gpu_u,gpu_t,gpu_f,gpu_p,vram_u,vram_t,ram_u,ram_t,fps,fps1*XX\n
 //   2. 远程调光：
 //      $B,60*XX\n
-//   3. 远程切页（0=SWISS, 1=BRAUN, 2=MATRIX, 3=AVIONICS, 4=CONTROL）：
+//   3. 监控表盘选择（0=SWISS, 1=BRAUN, 2=MATRIX, 3=AVIONICS，自动切至 MON 模态）：
 //      $P,1*XX\n
-//   4. 主题信号色与温控红警阈值同步（6 位 RGB 十六进制 + CPU/GPU 阈值 60..100）：
+//   4. 底部 5 模态切换（0=MON, 1=AUD, 2=GAL, 3=PAD, 4=LIF）：
+//      $MODE,1*XX\n
+//   5. 主题信号色与温控红警阈值同步（6 位 RGB 十六进制 + CPU/GPU 阈值 60..100）：
 //      $C,E52521,82,82*XX\n
-//   5. 硬件铭牌同步：
+//   6. 硬件铭牌同步：
 //      $N,9850X3D,RYZEN 7 9850X3D,RX 7800 XT,RADEON RX 7800 XT*XX\n
-//   6. 电源、方向与明暗主题控制：
-//      $S,SLEEP*XX\n  /  $S,WAKE*XX\n  /  $S,ROT,0|1*XX\n  /  $S,LIGHT,0|1*XX\n
-//   7. 免拔线 USB 高速 OTA：
+//   7. 电源、方向、明暗主题与触控锁控制：
+//      $S,SLEEP*XX\n / $S,WAKE*XX\n / $S,ROT,0|1*XX\n / $S,LIGHT,0|1*XX\n / $S,LOCK,0|1*XX\n
+//   8. 声学 32 段频谱 + 双声道电平 + 主音量：
+//      $A,<32_base36_bins>,<peakL_0..100>,<peakR_0..100>,<vol_0..100>,<mute_0|1>*XX\n
+//   9. 媒体正在播放元数据：
+//      $MEDIA,<playing_0|1>,<pos_sec>,<dur_sec>,<title>|<artist>|<source>*XX\n
+//  10. 免拔线 USB 高速 OTA：
 //      $OTA_BEGIN,<size_bytes>,<sha256_64hex>*XX\n
-//   8. 设备握手探测：
-//      $PING\n   -> 回复: $PONG,case-subscreen,440x1920,v3.0,<ota_slot>\n
+//  11. 设备握手探测：
+//      $PING\n -> $PONG,case-subscreen,440x1920,v4.0,<ota_slot>\n
 
 #include "protocol.h"
 #include "usb_ota.h"
+#include "core/audio_store.h"
+#include "core/gallery_store.h"
+#include "core/pad_store.h"
 #include "core/telemetry_store.h"
 
 #include <ctype.h>
@@ -29,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_app_desc.h"
 #include "esp_log.h"
 
 static const char *TAG = "protocol";
@@ -47,11 +57,18 @@ static int hex_nibble(char c)
     return -1;
 }
 
+static int b36_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'z') return c - 'a' + 10;
+    return -1;
+}
+
 static bool verify_and_strip_checksum(char *payload)
 {
     char *star = strrchr(payload, '*');
     if (star == NULL) {
-        // 允许无校验的调试命令（如 $PING）
         return true;
     }
     const int hi = hex_nibble(star[1]);
@@ -141,6 +158,122 @@ static bool parse_theme_cmd(const char *s, uint32_t *out_rgb, uint8_t *out_cpu, 
     return true;
 }
 
+static bool parse_audio_cmd(const char *s)
+{
+    // <32_base36_bins>,<peakL>,<peakR>,<vol>,<mute>
+    uint8_t bins[AUDIO_BAND_COUNT];
+    for (int i = 0; i < AUDIO_BAND_COUNT; i++) {
+        const int d = b36_digit(s[i]);
+        if (d < 0) {
+            return false;
+        }
+        bins[i] = (uint8_t)d;
+    }
+    if (s[AUDIO_BAND_COUNT] != ',') {
+        return false;
+    }
+    const char *p = s + AUDIO_BAND_COUNT + 1;
+    char *end = NULL;
+    const long pl = strtol(p, &end, 10);
+    if (end == p || *end != ',') return false;
+    p = end + 1;
+    const long pr = strtol(p, &end, 10);
+    if (end == p || *end != ',') return false;
+    p = end + 1;
+    const long vol = strtol(p, &end, 10);
+    if (end == p || *end != ',') return false;
+    long muted = 0;
+    if (!parse_long_strict(end + 1, &muted)) return false;
+
+    if (pl < 0 || pl > 100 || pr < 0 || pr > 100 || vol < 0 || vol > 100 || (muted != 0 && muted != 1)) {
+        return false;
+    }
+    audio_store_push_spectrum(bins, (uint8_t)pl, (uint8_t)pr, (uint8_t)vol, muted == 1);
+    return true;
+}
+
+static bool parse_media_cmd(char *s)
+{
+    // <playing>,<pos_sec>,<dur_sec>,<title>|<artist>|<source>
+    char *end = NULL;
+    const long playing = strtol(s, &end, 10);
+    if (end == s || *end != ',' || (playing != 0 && playing != 1)) return false;
+    char *p = end + 1;
+    const long pos = strtol(p, &end, 10);
+    if (end == p || *end != ',' || pos < 0) return false;
+    p = end + 1;
+    const long dur = strtol(p, &end, 10);
+    if (end == p || *end != ',' || dur < 0) return false;
+
+    char *title = end + 1;
+    char *bar1 = strchr(title, '|');
+    if (bar1 == NULL) return false;
+    *bar1 = '\0';
+    char *artist = bar1 + 1;
+    char *bar2 = strchr(artist, '|');
+    const char *source = "WASAPI";
+    if (bar2 != NULL) {
+        *bar2 = '\0';
+        source = bar2 + 1;
+    }
+    audio_store_push_media(playing == 1, (uint32_t)pos, (uint32_t)dur, title, artist, source);
+    return true;
+}
+
+static bool parse_time_cmd(const char *s)
+{
+    // <YYYY>,<MM>,<DD>,<HH>,<MM>,<SS>,<WDAY>
+    long v[7] = {0};
+    const char *p = s;
+    for (int i = 0; i < 7; i++) {
+        char *end = NULL;
+        v[i] = strtol(p, &end, 10);
+        if (end == p) return false;
+        if (i < 6) {
+            if (*end != ',') return false;
+            p = end + 1;
+        } else if (*end != '\0') {
+            return false;
+        }
+    }
+    gallery_store_set_time((uint16_t)v[0], (uint8_t)v[1], (uint8_t)v[2],
+                           (uint8_t)v[3], (uint8_t)v[4], (uint8_t)v[5], (uint8_t)v[6]);
+    return true;
+}
+
+static bool parse_pad_cmd(char *s)
+{
+    // <mic_muted_0|1>,<high_perf_0|1>,<audio_out_short>
+    char *end = NULL;
+    const long mic = strtol(s, &end, 10);
+    if (end == s || *end != ',' || (mic != 0 && mic != 1)) return false;
+    char *p = end + 1;
+    const long pwr = strtol(p, &end, 10);
+    if (end == p || *end != ',' || (pwr != 0 && pwr != 1)) return false;
+    pad_store_push_status(mic == 1, pwr == 1, end + 1);
+    return true;
+}
+
+static bool parse_pad_cfg_cmd(char *s)
+{
+    // <slot_0..9>,<custom_0|1>,<title>|<sublabel>
+    char *end = NULL;
+    const long slot = strtol(s, &end, 10);
+    if (end == s || *end != ',' || slot < 0 || slot >= (long)PAD_SLOT_COUNT) return false;
+    char *p = end + 1;
+    const long custom = strtol(p, &end, 10);
+    if (end == p || *end != ',' || (custom != 0 && custom != 1)) return false;
+    char *title = end + 1;
+    char *bar = strchr(title, '|');
+    const char *sub = "";
+    if (bar != NULL) {
+        *bar = '\0';
+        sub = bar + 1;
+    }
+    pad_store_set_slot_label((uint8_t)slot, title, sub, custom == 1);
+    return true;
+}
+
 static void handle_line(char *line)
 {
     if (line[0] != '$') {
@@ -155,8 +288,12 @@ static void handle_line(char *line)
     if (strcmp(body, "PING") == 0) {
         if (s_cbs.on_reply != NULL) {
             char pong[72];
+            const esp_app_desc_t *desc = esp_app_get_description();
             const int n = snprintf(pong, sizeof(pong),
-                                   "$PONG,case-subscreen,440x1920,v3.0,%s\n",
+                                   "$PONG,case-subscreen,440x1920,v4.0-%02X%02X%02X,%s\n",
+                                   desc ? desc->app_elf_sha256[0] : 0,
+                                   desc ? desc->app_elf_sha256[1] : 0,
+                                   desc ? desc->app_elf_sha256[2] : 0,
                                    usb_ota_running_partition_label());
             if (n > 0) {
                 s_cbs.on_reply(pong, (size_t)n);
@@ -194,6 +331,151 @@ static void handle_line(char *line)
         return;
     }
 
+    if (body[0] == 'A' && body[1] == ',') {
+        if (!parse_audio_cmd(body + 2)) {
+            telemetry_store_record_rx_error();
+        }
+        return;
+    }
+
+    if (strncmp(body, "MEDIA,", 6) == 0) {
+        if (!parse_media_cmd(body + 6)) {
+            telemetry_store_record_rx_error();
+        }
+        return;
+    }
+
+    if (strncmp(body, "PAD,", 4) == 0) {
+        if (!parse_pad_cmd(body + 4)) {
+            telemetry_store_record_rx_error();
+        }
+        return;
+    }
+
+    if (strncmp(body, "PAD_CFG,", 8) == 0) {
+        if (!parse_pad_cfg_cmd(body + 8)) {
+            telemetry_store_record_rx_error();
+        }
+        return;
+    }
+
+    if (strncmp(body, "ART_PUT,", 8) == 0) {
+        long sz = 0;
+        if (!parse_long_strict(body + 8, &sz) || sz <= 0) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        (void)audio_store_rx_begin_art((uint32_t)sz);
+        return;
+    }
+
+    if (strcmp(body, "ART_CLR") == 0) {
+        audio_store_clear_art();
+        return;
+    }
+
+    if (strncmp(body, "NP_BMP,", 7) == 0) {
+        char *p = body + 7;
+        char *end = NULL;
+        const long w = strtol(p, &end, 10);
+        if (end == p || *end != ',') { telemetry_store_record_rx_error(); return; }
+        p = end + 1;
+        const long h = strtol(p, &end, 10);
+        if (end == p || *end != ',') { telemetry_store_record_rx_error(); return; }
+        long sz = 0;
+        if (!parse_long_strict(end + 1, &sz) || w <= 0 || h <= 0 || sz <= 0) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        (void)audio_store_rx_begin_np_bmp((uint16_t)w, (uint16_t)h, (uint32_t)sz);
+        return;
+    }
+
+    if (strcmp(body, "NP_CLR") == 0) {
+        audio_store_clear_np_bmp();
+        return;
+    }
+
+    if (strncmp(body, "CLIP_PUT,", 9) == 0) {
+        char *p_sz = body + 9;
+        char *comma = strchr(p_sz, ',');
+        if (comma == NULL) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        *comma = '\0';
+        long sz = 0;
+        if (!parse_long_strict(p_sz, &sz) || sz <= 0) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        if (s_cbs.on_gal_put != NULL) {
+            s_cbs.on_gal_put(GALLERY_CLIP_SLOT, (uint32_t)sz, comma + 1);
+        }
+        return;
+    }
+
+    if (strcmp(body, "CLIP_DEL") == 0) {
+        gallery_clip_delete();
+        return;
+    }
+
+    if (strncmp(body, "TIME,", 5) == 0) {
+        if (!parse_time_cmd(body + 5)) {
+            telemetry_store_record_rx_error();
+        }
+        return;
+    }
+
+    if (strncmp(body, "GAL_PUT,", 8) == 0) {
+        char *p_slot = body + 8;
+        char *c1 = strchr(p_slot, ',');
+        char *c2 = (c1 != NULL) ? strchr(c1 + 1, ',') : NULL;
+        if (c1 == NULL || c2 == NULL) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        *c1 = '\0';
+        *c2 = '\0';
+        long slot = 0, sz = 0;
+        if (!parse_long_strict(p_slot, &slot) || slot < 0 || slot >= (long)GALLERY_MAX_SLOTS ||
+            !parse_long_strict(c1 + 1, &sz) || sz <= 0) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        if (s_cbs.on_gal_put != NULL) {
+            s_cbs.on_gal_put((uint8_t)slot, (uint32_t)sz, c2 + 1);
+        }
+        return;
+    }
+
+    if (strncmp(body, "GAL_DEL,", 8) == 0) {
+        long slot = 0;
+        if (!parse_long_strict(body + 8, &slot) || slot < 0 || slot >= (long)GALLERY_MAX_SLOTS) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        gallery_store_delete_slot((uint8_t)slot);
+        return;
+    }
+
+    if (strcmp(body, "GAL_CLEAR") == 0) {
+        gallery_store_clear_all();
+        return;
+    }
+
+    if (strncmp(body, "MODE,", 5) == 0) {
+        long mode = 0;
+        if (!parse_long_strict(body + 5, &mode) || mode < 0 || mode > 4) {
+            telemetry_store_record_rx_error();
+            return;
+        }
+        if (s_cbs.on_mode_req != NULL) {
+            s_cbs.on_mode_req((uint8_t)mode);
+        }
+        return;
+    }
+
     if (body[0] == 'B' && body[1] == ',') {
         long pct = 0;
         if (!parse_long_strict(body + 2, &pct) || pct < 0 || pct > 100) {
@@ -207,13 +489,13 @@ static void handle_line(char *line)
     }
 
     if (body[0] == 'P' && body[1] == ',') {
-        long page = 0;
-        if (!parse_long_strict(body + 2, &page) || page < 0 || page > 4) {
+        long face = 0;
+        if (!parse_long_strict(body + 2, &face) || face < 0 || face > 3) {
             telemetry_store_record_rx_error();
             return;
         }
         if (s_cbs.on_page_req != NULL) {
-            s_cbs.on_page_req((uint8_t)page);
+            s_cbs.on_page_req((uint8_t)face);
         }
         return;
     }
@@ -284,6 +566,17 @@ static void handle_line(char *line)
             }
             return;
         }
+        if (strncmp(sub, "LOCK,", 5) == 0) {
+            long lk = 0;
+            if (!parse_long_strict(sub + 5, &lk) || (lk != 0 && lk != 1)) {
+                telemetry_store_record_rx_error();
+                return;
+            }
+            if (s_cbs.on_lock_req != NULL) {
+                s_cbs.on_lock_req(lk == 1);
+            }
+            return;
+        }
         telemetry_store_record_rx_error();
         return;
     }
@@ -334,7 +627,6 @@ void protocol_feed_bytes(const uint8_t *data, size_t len)
             continue;
         }
         if (ch == '$') {
-            // 新帧起始自动对齐，避免残留脏字节污染后续帧
             s_pos = 0;
         }
         if (s_pos < LINE_BUF_MAX - 1) {

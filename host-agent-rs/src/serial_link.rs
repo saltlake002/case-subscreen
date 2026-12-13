@@ -148,6 +148,48 @@ impl SerialPort {
         None
     }
 
+    /// Reads lines until one matches `prefix` or `timeout` expires (used for ACK-paced gallery uploads).
+    pub fn wait_for_prefix(&self, prefix: &str, timeout: Duration) -> Result<String, String> {
+        let end = Instant::now() + timeout;
+        let mut line = Vec::with_capacity(128);
+        let mut buf = [0u8; 64];
+        while Instant::now() < end {
+            let mut count = 0u32;
+            if unsafe {
+                ReadFile(
+                    self.handle,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut count,
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err("串口读取失败".into());
+            }
+            for &byte in &buf[..count as usize] {
+                match byte {
+                    b'$' => {
+                        line.clear();
+                        line.push(byte);
+                    }
+                    b'\n' => {
+                        if let Ok(s) = std::str::from_utf8(&line) {
+                            if s.starts_with(prefix) {
+                                return Ok(s.trim().to_string());
+                            }
+                        }
+                        line.clear();
+                    }
+                    b'\r' => {}
+                    _ if line.len() < 128 => line.push(byte),
+                    _ => line.clear(),
+                }
+            }
+        }
+        Err(format!("等待 {prefix} 超时"))
+    }
+
     /// Non-blocking drain of queued RX bytes from the USB CDC buffer (zero-wait when empty).
     fn drain_rx(&self, rx_line: &mut Vec<u8>, mut on_line: impl FnMut(&str)) {
         let mut stat: COMSTAT = unsafe { std::mem::zeroed() };
@@ -262,8 +304,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::tray::{ControlCmd, SharedState};
 use crate::metrics::{
-    encode_brightness_cmd, encode_light_theme_cmd, encode_nameplates_cmd, encode_page_cmd,
-    encode_rot180_cmd, encode_sleep_cmd, encode_theme_cmd, parse_device_state, parse_pong_firmware,
+    encode_art_clear_cmd, encode_art_put_cmd, encode_brightness_cmd, encode_light_theme_cmd,
+    encode_local_time_cmd, encode_mode_cmd, encode_nameplates_cmd, encode_np_bmp_cmd,
+    encode_np_clear_cmd, encode_page_cmd, encode_rot180_cmd, encode_sleep_cmd, encode_theme_cmd,
+    parse_device_action, parse_device_state, parse_pong_firmware,
 };
 
 pub type LeaseRequest = mpsc::Sender<mpsc::Sender<()>>;
@@ -271,7 +315,14 @@ pub type LeaseRequest = mpsc::Sender<mpsc::Sender<()>>;
 #[derive(Default)]
 struct Outbox {
     frame: Option<(Arc<str>, Instant)>,
+    audio_frame: Option<Arc<str>>,
+    media_frame: Option<Arc<str>>,
+    pad_frame: Option<Arc<str>>,
+    pad_cfg_frames: Option<Arc<[String]>>,
+    art_payload: Option<Option<Arc<[u8]>>>,
+    np_bmp_payload: Option<Option<(u16, u16, Arc<[u8]>)>>,
     page: Option<u8>,
+    mode: Option<u8>,
     brightness: Option<u8>,
     theme: Option<(u32, u8, u8)>,
     light_theme: Option<bool>,
@@ -280,6 +331,24 @@ struct Outbox {
     rescan: bool,
     hotplug: bool,
     lease: Option<LeaseRequest>,
+}
+
+#[derive(Clone)]
+pub struct LinkSender {
+    outbox: Arc<Mutex<Outbox>>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl LinkSender {
+    fn update(&self, f: impl FnOnce(&mut Outbox)) {
+        f(&mut self.outbox.lock().unwrap_or_else(|e| e.into_inner()));
+        let _ = self.wake.try_send(());
+    }
+    pub fn publish_audio(&self, frame: Arc<str>) { self.update(|o| o.audio_frame = Some(frame)); }
+    pub fn publish_media(&self, frame: Arc<str>) { self.update(|o| o.media_frame = Some(frame)); }
+    pub fn publish_pad(&self, frame: Arc<str>) { self.update(|o| o.pad_frame = Some(frame)); }
+    pub fn publish_art(&self, jpeg: Option<Arc<[u8]>>) { self.update(|o| o.art_payload = Some(jpeg)); }
+    pub fn publish_np_bmp(&self, bmp: Option<(u16, u16, Arc<[u8]>)>) { self.update(|o| o.np_bmp_payload = Some(bmp)); }
 }
 
 pub struct Link {
@@ -298,7 +367,8 @@ impl Link {
     ) -> Self {
         let prefs = crate::widget_state::WidgetPrefs::load();
         let outbox = Arc::new(Mutex::new(Outbox {
-            page: Some(prefs.page),
+            page: Some(prefs.active_face.min(3)),
+            mode: Some(prefs.mode.min(4)),
             brightness: Some(prefs.brightness),
             theme: Some((prefs.accent_rgb, prefs.cpu_alert_c, prefs.gpu_alert_c)),
             light_theme: Some(prefs.light_theme),
@@ -312,12 +382,20 @@ impl Link {
         Self {outbox, wake, worker: Some(worker), stop}
     }
 
+    pub fn sender(&self) -> LinkSender {
+        LinkSender {
+            outbox: Arc::clone(&self.outbox),
+            wake: self.wake.clone(),
+        }
+    }
+
     fn update(&self, f: impl FnOnce(&mut Outbox)) {
         f(&mut self.outbox.lock().unwrap_or_else(|e| e.into_inner()));
         let _ = self.wake.try_send(());
     }
     pub fn publish(&self, frame: Arc<str>, sampled_at: Instant) { self.update(|o| o.frame = Some((frame,sampled_at))); }
-    pub fn set_page(&self, p: u8) { self.update(|o| o.page = Some(p)); }
+    pub fn set_page(&self, p: u8) { self.update(|o| { o.page = Some(p.min(3)); o.mode = Some(0); }); }
+    pub fn set_mode(&self, m: u8) { self.update(|o| o.mode = Some(m.min(4))); }
     pub fn set_brightness(&self, b: u8) { self.update(|o| o.brightness = Some(b)); }
     pub fn set_theme(&self, rgb: u32, cpu_alert_c: u8, gpu_alert_c: u8) {
         self.update(|o| o.theme = Some((rgb & 0x00FF_FFFF, cpu_alert_c.clamp(60, 100), gpu_alert_c.clamp(60, 100))));
@@ -325,6 +403,7 @@ impl Link {
     pub fn set_light_theme(&self, light: bool) { self.update(|o| o.light_theme = Some(light)); }
     pub fn set_rot180(&self, rot180: bool) { self.update(|o| o.rot180 = Some(rot180)); }
     pub fn set_sleep(&self, sleep: bool) { self.update(|o| o.sleep = Some(sleep)); }
+    pub fn set_pad_cfg(&self, frames: Arc<[String]>) { self.update(|o| o.pad_cfg_frames = Some(frames)); }
     pub fn rescan(&self, force: bool) { self.update(|o| { o.hotplug = true; o.rescan |= force; }); }
     pub fn lease(&self, req: LeaseRequest) { self.update(|o| { if o.lease.is_none() { o.lease = Some(req); } }); }
 }
@@ -351,18 +430,31 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
     let mut candidates = Vec::new().into_iter();
     let mut next_probe = Instant::now();
     let mut sent = (None, None);
+    let mut sent_mode: Option<u8> = None;
     let mut sent_theme: Option<(u32, u8, u8)> = None;
     let mut sent_names: Option<(Arc<str>, Arc<str>, Arc<str>, Arc<str>)> = None;
     let mut sent_light: Option<bool> = None;
     let mut sent_rot180: Option<bool> = None;
     let mut sent_sleep: Option<bool> = None;
+    let mut sent_pad_cfg: Option<Arc<[String]>> = None;
+    let mut next_time_sync = Instant::now();
     let mut rx_line = Vec::with_capacity(128);
     let mut latest = None;
+    let mut latest_audio: Option<Arc<str>> = None;
+    let mut latest_media: Option<Arc<str>> = None;
+    let mut latest_pad: Option<Arc<str>> = None;
+    let mut pending_art: Option<Option<Arc<[u8]>>> = None;
+    let mut pending_np: Option<Option<(u16, u16, Arc<[u8]>)>> = None;
     while !stop.load(Ordering::Acquire) {
-        let (mut page, mut brightness, theme, mut light_theme, mut rot180, sleep, lease, hotplug, reset) = {
+        let (mut page, mut mode, mut brightness, theme, mut light_theme, mut rot180, sleep, pad_cfg, lease, hotplug, reset) = {
             let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(frame) = out.frame.take() { latest = Some(frame); }
-            (out.page, out.brightness, out.theme, out.light_theme, out.rot180, out.sleep, out.lease.take(), std::mem::take(&mut out.hotplug), std::mem::take(&mut out.rescan))
+            if let Some(af) = out.audio_frame.take() { latest_audio = Some(af); }
+            if let Some(mf) = out.media_frame.take() { latest_media = Some(mf); }
+            if let Some(pf) = out.pad_frame.take() { latest_pad = Some(pf); }
+            if let Some(ap) = out.art_payload.take() { pending_art = Some(ap); }
+            if let Some(np) = out.np_bmp_payload.take() { pending_np = Some(np); }
+            (out.page, out.mode, out.brightness, out.theme, out.light_theme, out.rot180, out.sleep, out.pad_cfg_frames.clone(), out.lease.take(), std::mem::take(&mut out.hotplug), std::mem::take(&mut out.rescan))
         };
         if reset || lease.is_some() {
             port = None;
@@ -399,41 +491,56 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                         port = Some(sp);
                         rx_line.clear();
                         sent = (None, None);
+                        sent_mode = None;
                         sent_theme = None;
                         sent_names = None;
                         sent_light = None;
                         sent_rot180 = None;
                         sent_sleep = None;
+                        sent_pad_cfg = None;
+                        next_time_sync = Instant::now();
                     }
                 }
                 continue;
             }
         }
         if let Some(sp) = &port {
-            // Drain any asynchronous $STATE updates emitted by local touchscreen actions before writing.
+            // Drain any asynchronous $STATE / $ACT updates emitted by local touchscreen actions before writing.
             sp.drain_rx(&mut rx_line, |line| {
-                if let Some((dp, dbl, dlight, drot)) = parse_device_state(line) {
+                if let Some((dp, dbl, dlight, drot, dmode)) = parse_device_state(line) {
                     {
                         let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
-                        out.page = Some(dp);
+                        out.page = Some(dp.min(3));
+                        if let Some(m) = dmode {
+                            out.mode = Some(m);
+                        }
                         out.brightness = Some(dbl);
                         out.light_theme = Some(dlight);
                         out.rot180 = Some(drot);
                     }
-                    page = Some(dp);
+                    page = Some(dp.min(3));
+                    if let Some(m) = dmode {
+                        mode = Some(m);
+                        sent_mode = Some(m);
+                    }
                     brightness = Some(dbl);
                     light_theme = Some(dlight);
                     rot180 = Some(drot);
-                    sent = (Some(dp), Some(dbl));
+                    sent = (Some(dp.min(3)), Some(dbl));
                     sent_light = Some(dlight);
                     sent_rot180 = Some(drot);
                     if let Some(tx) = &cmd_tx {
                         let _ = tx.send(ControlCmd::DeviceStateSync {
-                            page: dp,
+                            face: dp.min(3),
+                            mode: dmode,
                             brightness: dbl,
                             light_theme: dlight,
                             rot180: drot,
                         });
+                    }
+                } else if let Some(act) = parse_device_action(line) {
+                    if let Some(tx) = &cmd_tx {
+                        let _ = tx.send(ControlCmd::DeviceAction(act));
                     }
                 }
             });
@@ -446,6 +553,10 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                 if page != sent.0 {
                     if let Some(p) = page { sp.write_all(encode_page_cmd(p).as_bytes())?; }
                     sent.0 = page;
+                }
+                if mode != sent_mode {
+                    if let Some(m) = mode { sp.write_all(encode_mode_cmd(m).as_bytes())?; }
+                    sent_mode = mode;
                 }
                 if brightness != sent.1 {
                     if let Some(b) = brightness { sp.write_all(encode_brightness_cmd(b).as_bytes())?; }
@@ -480,13 +591,77 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                     }
                     sent_sleep = sleep;
                 }
+                if pad_cfg.as_deref() != sent_pad_cfg.as_deref() {
+                    if let Some(ref frames) = pad_cfg {
+                        for f in frames.iter() {
+                            sp.write_all(f.as_bytes())?;
+                        }
+                    }
+                    sent_pad_cfg = pad_cfg.clone();
+                }
                 if sleep == Some(true) {
                     latest = None;
-                } else if let Some((frame, sampled_at)) = latest.take() {
-                    sp.write_all(frame.as_bytes())?;
-                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.timings.lock().unwrap_or_else(|e|e.into_inner()).sent.push(sampled_at.elapsed());
-                    st.tx_packets = st.tx_packets.wrapping_add(1);
+                    latest_audio = None;
+                    latest_media = None;
+                    latest_pad = None;
+                    pending_art = None;
+                    pending_np = None;
+                } else {
+                    if Instant::now() >= next_time_sync {
+                        sp.write_all(encode_local_time_cmd().as_bytes())?;
+                        next_time_sync = Instant::now() + Duration::from_secs(60);
+                    }
+                    if let Some((frame, sampled_at)) = latest.take() {
+                        sp.write_all(frame.as_bytes())?;
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.timings.lock().unwrap_or_else(|e|e.into_inner()).sent.push(sampled_at.elapsed());
+                        st.tx_packets = st.tx_packets.wrapping_add(1);
+                    }
+                    if let Some(mf) = latest_media.take() {
+                        sp.write_all(mf.as_bytes())?;
+                    }
+                    if let Some(pf) = latest_pad.take() {
+                        sp.write_all(pf.as_bytes())?;
+                    }
+                    if let Some(art_opt) = pending_art.take() {
+                        match art_opt {
+                            Some(bytes) if bytes.len() >= 128 && bytes.len() <= 32 * 1024 => {
+                                sp.write_all(encode_art_put_cmd(bytes.len() as u32).as_bytes())?;
+                                if let Ok(line) = sp.wait_for_prefix("$ART_", Duration::from_millis(600)) {
+                                    if line.starts_with("$ART_READY") {
+                                        for ch in bytes.chunks(1024) {
+                                            sp.write_all(ch)?;
+                                        }
+                                        let _ = sp.wait_for_prefix("$ART_", Duration::from_millis(1200));
+                                    }
+                                }
+                            }
+                            _ => {
+                                sp.write_all(encode_art_clear_cmd().as_bytes())?;
+                            }
+                        }
+                    }
+                    if let Some(np_opt) = pending_np.take() {
+                        match np_opt {
+                            Some((w, h, bytes)) if !bytes.is_empty() && bytes.len() <= 8192 => {
+                                sp.write_all(encode_np_bmp_cmd(w, h, bytes.len() as u32).as_bytes())?;
+                                if let Ok(line) = sp.wait_for_prefix("$NP_", Duration::from_millis(600)) {
+                                    if line.starts_with("$NP_READY") {
+                                        for ch in bytes.chunks(1024) {
+                                            sp.write_all(ch)?;
+                                        }
+                                        let _ = sp.wait_for_prefix("$NP_", Duration::from_millis(1200));
+                                    }
+                                }
+                            }
+                            _ => {
+                                sp.write_all(encode_np_clear_cmd().as_bytes())?;
+                            }
+                        }
+                    }
+                    if let Some(af) = latest_audio.take() {
+                        sp.write_all(af.as_bytes())?;
+                    }
                 }
                 Ok::<(),String>(())
             })();
@@ -499,7 +674,8 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                 st.tx_errors = st.tx_errors.wrapping_add(1);
             }
         }
-        let wait = if port.is_some() {Duration::from_secs(60)} else {next_probe.saturating_duration_since(Instant::now())};
+        // Poll RX every 80ms when connected so touchscreen $ACT/$STATE commands respond snappily.
+        let wait = if port.is_some() {Duration::from_millis(80)} else {next_probe.saturating_duration_since(Instant::now())};
         if matches!(wake.recv_timeout(wait), Err(mpsc::RecvTimeoutError::Disconnected)) { break }
     }
 }

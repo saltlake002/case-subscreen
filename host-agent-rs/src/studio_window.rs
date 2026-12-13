@@ -181,6 +181,9 @@ const TAB_RECTS: [RectF; 3] = [
 ];
 
 // Tab 0 (APPEARANCE) geometry — strict Swiss grid: 240..576 | 18px gutter | 594..930 (total 690px)
+fn mode_pill_rect(i: usize) -> RectF {
+    RectF::new(594.0 + (i as f32) * 68.0, 60.0, 64.0, 26.0)
+}
 fn face_rect(i: usize) -> RectF {
     RectF::new(240.0 + (i as f32) * 175.5, 98.0, 163.5, 72.0)
 }
@@ -202,12 +205,16 @@ const BTN_TASKBAR_STYLE: RectF = RectF::new(241.0, 584.0, 334.0, 43.0);
 const TOGGLE_STRIP: RectF = RectF::new(595.0, 496.0, 334.0, 44.0);
 const TOGGLE_TOPMOST: RectF = RectF::new(595.0, 540.0, 334.0, 44.0);
 const TOGGLE_CLICKTHROUGH: RectF = RectF::new(595.0, 584.0, 334.0, 43.0);
-const TOGGLE_LIGHT_THEME: RectF = RectF::new(584.0, 646.0, 172.0, 28.0);
-const TOGGLE_DEMO: RectF = RectF::new(766.0, 646.0, 164.0, 28.0);
+const TOGGLE_AUTO_PILOT: RectF = RectF::new(240.0, 646.0, 184.0, 28.0);
+const BTN_PAD_PROFILE: RectF = RectF::new(432.0, 646.0, 168.0, 28.0);
+const TOGGLE_LIGHT_THEME: RectF = RectF::new(608.0, 646.0, 164.0, 28.0);
+const TOGGLE_DEMO: RectF = RectF::new(780.0, 646.0, 150.0, 28.0);
 
 // Tab 1 (DEVICE & LINK) geometry
 const BTN_RESCAN_USB: RectF = RectF::new(636.0, 356.0, 294.0, 38.0);
 const BTN_ELEVATE_ADMIN: RectF = RectF::new(636.0, 404.0, 294.0, 38.0);
+const BTN_UPLOAD_POSTER: RectF = RectF::new(606.0, 466.0, 182.0, 30.0);
+const BTN_CLEAR_GALLERY: RectF = RectF::new(796.0, 466.0, 134.0, 30.0);
 
 // Tab 2 (FIRMWARE LAB) geometry
 const BTN_REFRESH_PORTS: RectF = RectF::new(798.0, 94.0, 132.0, 34.0);
@@ -893,8 +900,20 @@ impl StudioRenderer {
     ) {
         let hover = rt_state.hover;
 
-        // 01 WATCHFACE
-        self.draw_section_header(rt, b, 66.0, "01 · WATCHFACE LAYOUT / 表盘风格", "SYNCED WITH USB + STRIP");
+        // 01 WATCHFACE & 5-MODE DOCK
+        self.draw_section_header(rt, b, 66.0, "01 · MONOLITH DOCK & WATCHFACE / 模态与表盘", "");
+        let modes = ["MON", "AUD", "GAL", "PAD", "LIF"];
+        for (i, label) in modes.iter().enumerate() {
+            let r = mode_pill_rect(i);
+            let active = st.device_mode as usize == i;
+            let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+            self.fill_rect(rt, b, r, if active { accent_soft } else if hov { COL_HOVER } else { COL_SURFACE });
+            self.stroke_rect(rt, b, r, if active { COL_SILVER } else { COL_RULE }, 1.0);
+            if active {
+                self.fill_rect(rt, b, RectF::new(r.x, r.y, r.w, 2.5), accent);
+            }
+            self.text(rt, b, &self.fonts.mono_sm, label, r, if active { COL_WHITE } else { COL_MUTED }, Align::Center, true);
+        }
         let faces = [
             ("01", "SWISS", "瑞士印刷大数字"),
             ("02", "BRAUN", "博朗工业游标尺"),
@@ -1118,20 +1137,48 @@ impl StudioRenderer {
         );
         self.stroke_rect(rt, b, CARD_STRIP, COL_RULE, 1.0);
 
-        // Footer utility strip: Hardware Nameplate + inline DEMO switch
+        // Footer utility strip: 4-pill symmetrical Swiss bar (Auto-Pilot | PAD Profile | Theme | Demo)
         self.line(rt, b, 240.0, 638.0, 930.0, 638.0, COL_RULE_DIM, 1.0);
-        let cpu_full = if st.cpu_full.is_empty() { "AUTO-DETECTING..." } else { &st.cpu_full };
-        let gpu_full = if st.gpu_full.is_empty() { "AUTO-DETECTING..." } else { &st.gpu_full };
-        self.text(
-            rt,
-            b,
-            &self.fonts.mono_sm,
-            &format!("{}  ·  {}", cpu_full, gpu_full),
-            RectF::new(240.0, 648.0, 336.0, 22.0),
-            COL_MUTED,
-            Align::Left,
-            true,
-        );
+        {
+            let r = TOGGLE_AUTO_PILOT;
+            let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+            self.fill_rect(rt, b, r, if hov { COL_HOVER } else { COL_SURFACE });
+            self.stroke_rect(rt, b, r, if st.auto_pilot { accent } else if hov { COL_SILVER } else { COL_RULE }, 1.0);
+            let ap_txt = if st.auto_pilot {
+                format!("AI 导演 · {}", st.auto_pilot_scene)
+            } else {
+                "智能场景导演".to_string()
+            };
+            self.text(
+                rt,
+                b,
+                &self.fonts.mono_sm,
+                &ap_txt,
+                RectF::new(r.x + 10.0, r.y, r.w - 54.0, r.h),
+                if st.auto_pilot || hov { COL_WHITE } else { COL_SILVER },
+                Align::Left,
+                true,
+            );
+            self.draw_rocker(rt, b, r.x + r.w - 42.0, r.y + (r.h - 18.0) * 0.5, st.auto_pilot, false, accent);
+        }
+        {
+            let r = BTN_PAD_PROFILE;
+            let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
+            let p_idx = (st.pad_profile as usize).min(2);
+            let pname = ["WORK", "GAMING", "CREATE"][p_idx];
+            self.fill_rect(rt, b, r, if hov { COL_HOVER } else { COL_SURFACE });
+            self.stroke_rect(rt, b, r, if hov { COL_SILVER } else { COL_RULE }, 1.0);
+            self.text(
+                rt,
+                b,
+                &self.fonts.mono_sm,
+                &format!("PAD 方案: {pname} ›"),
+                r,
+                if hov || p_idx > 0 { COL_WHITE } else { COL_SILVER },
+                Align::Center,
+                true,
+            );
+        }
         {
             let r = TOGGLE_LIGHT_THEME;
             let hov = hover.map(|(x, y)| r.contains(x, y)).unwrap_or(false);
@@ -1142,12 +1189,12 @@ impl StudioRenderer {
                 b,
                 &self.fonts.mono_sm,
                 if st.light_theme { "副屏白色主题" } else { "副屏纯黑主题" },
-                RectF::new(r.x + 12.0, r.y, r.w - 58.0, r.h),
+                RectF::new(r.x + 10.0, r.y, r.w - 54.0, r.h),
                 if st.light_theme || hov { COL_WHITE } else { COL_SILVER },
                 Align::Left,
                 true,
             );
-            self.draw_rocker(rt, b, r.x + r.w - 44.0, r.y + (r.h - 18.0) * 0.5, st.light_theme, false, accent);
+            self.draw_rocker(rt, b, r.x + r.w - 42.0, r.y + (r.h - 18.0) * 0.5, st.light_theme, false, accent);
         }
         {
             let r = TOGGLE_DEMO;
@@ -1159,12 +1206,12 @@ impl StudioRenderer {
                 b,
                 &self.fonts.mono_sm,
                 "DEMO 演示",
-                RectF::new(r.x + 12.0, r.y, r.w - 58.0, r.h),
+                RectF::new(r.x + 10.0, r.y, r.w - 54.0, r.h),
                 if st.demo_mode || hov { COL_WHITE } else { COL_SILVER },
                 Align::Left,
                 true,
             );
-            self.draw_rocker(rt, b, r.x + r.w - 44.0, r.y + (r.h - 18.0) * 0.5, st.demo_mode, false, accent);
+            self.draw_rocker(rt, b, r.x + r.w - 42.0, r.y + (r.h - 18.0) * 0.5, st.demo_mode, false, accent);
         }
     }
 
@@ -1337,8 +1384,26 @@ impl StudioRenderer {
             );
         }
 
-        // 03 LIVE PROTOCOL FRAME
-        self.draw_section_header(rt, b, 474.0, "03 · LIVE TELEMETRY FRAME / 实时下行协议帧 ($M)", "115200 8N1 · XOR CHECKSUM");
+        // 03 LIVE PROTOCOL FRAME + GALLERY POSTER UPLOADER (drag & drop supported!)
+        self.draw_section_header(rt, b, 474.0, "03 · TELEMETRY & 7MB GALLERY / 协议与画廊传图", "");
+        self.draw_button(
+            rt,
+            b,
+            BTN_UPLOAD_POSTER,
+            "POSTER / GIF 传图",
+            hover.map(|(x, y)| BTN_UPLOAD_POSTER.contains(x, y)).unwrap_or(false),
+            st.connected_port.is_some(),
+            Some(accent),
+        );
+        self.draw_button(
+            rt,
+            b,
+            BTN_CLEAR_GALLERY,
+            "CLEAR / 清空",
+            hover.map(|(x, y)| BTN_CLEAR_GALLERY.contains(x, y)).unwrap_or(false),
+            st.connected_port.is_some(),
+            None,
+        );
         let frame_box = RectF::new(240.0, 508.0, 690.0, 92.0);
         self.fill_rect(rt, b, frame_box, COL_RAIL);
         self.stroke_rect(rt, b, frame_box, COL_RULE, 1.0);
@@ -1465,9 +1530,12 @@ impl StudioRenderer {
         );
 
         // 03 MONOLITH FIRMWARE FLASH
-        self.draw_section_header(rt, b, 304.0, "03 · MONOLITH FIRMWARE FLASH / 一键刷入 5 页 Monolith 固件", "ESP-IDF 6.1 ESPTOOL");
+        self.draw_section_header(rt, b, 304.0, "03 · MONOLITH FIRMWARE FLASH / 一键刷入 5 页 Monolith 固件", "ESP-IDF 6.1 USB OTA");
         let fw_line = match rt_state.firmware_kb {
-            Some(kb) => format!("固件已就绪: firmware/build/case_subscreen_monitor.bin  ({:.1} KB · 0 ERRORS)", kb),
+            Some(kb) => match rt_state.firmware_tag {
+                Some(tag) => format!("固件已就绪: case_subscreen_monitor.bin  ({:.1} KB · {})", kb, tag),
+                None => format!("固件已就绪: firmware/build/case_subscreen_monitor.bin  ({:.1} KB · 0 ERRORS)", kb),
+            },
             None => "未检测到已编译固件: firmware/build/case_subscreen_monitor.bin".to_string(),
         };
         self.text(
@@ -1695,6 +1763,7 @@ struct InventorySnapshot {
     latest_backup: Option<(String, f64)>,
     latest_backup_path: Option<PathBuf>,
     firmware_kb: Option<f64>,
+    firmware_tag: Option<String>,
     autostart_enabled: bool,
     install_status: InstallStatus,
 }
@@ -1710,6 +1779,9 @@ struct StudioDisplayKey {
     cpu_full: Arc<str>,
     gpu_full: Arc<str>,
     active_face: u8,
+    device_mode: u8,
+    light_theme: bool,
+    rot180: bool,
     accent_rgb: u32,
     cpu_alert_c: u8,
     gpu_alert_c: u8,
@@ -1722,6 +1794,9 @@ struct StudioDisplayKey {
     widget_topmost: bool,
     widget_click_through: bool,
     demo_mode: bool,
+    auto_pilot: bool,
+    auto_pilot_scene: Arc<str>,
+    pad_profile: u8,
 }
 
 impl StudioDisplayKey {
@@ -1751,6 +1826,9 @@ impl StudioDisplayKey {
             cpu_full: st.cpu_full.clone(),
             gpu_full: st.gpu_full.clone(),
             active_face: st.widget_active_face,
+            device_mode: st.device_mode,
+            light_theme: st.light_theme,
+            rot180: st.rot180,
             accent_rgb: st.accent_rgb,
             cpu_alert_c: st.cpu_alert_c,
             gpu_alert_c: st.gpu_alert_c,
@@ -1763,6 +1841,9 @@ impl StudioDisplayKey {
             widget_topmost: st.widget_topmost,
             widget_click_through: st.widget_click_through,
             demo_mode: st.demo_mode,
+            auto_pilot: st.auto_pilot,
+            auto_pilot_scene: st.auto_pilot_scene.clone(),
+            pad_profile: st.pad_profile,
         }
     }
 }
@@ -1788,12 +1869,14 @@ struct StudioRuntime {
     latest_backup: Option<(String, f64)>,
     latest_backup_path: Option<PathBuf>,
     firmware_kb: Option<f64>,
+    firmware_tag: Option<String>,
     autostart_enabled: bool,
     install_status: InstallStatus,
     inv_box: Arc<Mutex<InventorySnapshot>>,
     inv_busy: Arc<AtomicBool>,
     pending_status: Arc<Mutex<Option<String>>>,
     status_msg: String,
+    next_poster_slot: u8,
     last_sample: u64,
     last_display_key: Option<StudioDisplayKey>,
 }
@@ -1823,6 +1906,29 @@ fn check_autostart_enabled() -> bool {
     let Some((ps, cmd)) = crate::tray::autostart_command("Check") else { return false };
     Command::new(ps).args(["-NoProfile", "-Command", &cmd]).creation_flags(CREATE_NO_WINDOW)
         .output().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "enabled")
+}
+
+fn format_file_mtime_local(meta: &fs::Metadata) -> Option<String> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+    use windows_sys::Win32::System::Time::FileTimeToSystemTime;
+    let ft_u64 = meta.last_write_time();
+    let utc = FILETIME {
+        dwLowDateTime: (ft_u64 & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ft_u64 >> 32) as u32,
+    };
+    let mut local = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut st = SYSTEMTIME {
+        wYear: 0, wMonth: 0, wDayOfWeek: 0, wDay: 0,
+        wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0,
+    };
+    unsafe {
+        if FileTimeToLocalFileTime(&utc, &mut local) == 0 || FileTimeToSystemTime(&local, &mut st) == 0 {
+            return None;
+        }
+    }
+    Some(format!("{:02}-{:02} {:02}:{:02}", st.wMonth, st.wDay, st.wHour, st.wMinute))
 }
 
 fn collect_inventory_blocking(project_root: &Path) -> InventorySnapshot {
@@ -1863,9 +1969,22 @@ fn collect_inventory_blocking(project_root: &Path) -> InventorySnapshot {
         .join("firmware")
         .join("build")
         .join("case_subscreen_monitor.bin");
-    let firmware_kb = fs::metadata(&fw_bin)
-        .ok()
-        .map(|m| (m.len() as f64) / 1024.0);
+    let (firmware_kb, firmware_tag) = match fs::metadata(&fw_bin) {
+        Ok(meta) => {
+            let kb = (meta.len() as f64) / 1024.0;
+            let sha8 = crate::windows_process::sha256_file_hex(&fw_bin)
+                .map(|h| h.chars().take(8).collect::<String>());
+            let mtime_str = format_file_mtime_local(&meta);
+            let tag = match (sha8, mtime_str) {
+                (Some(s), Some(t)) => Some(format!("SHA {s} · {t}")),
+                (Some(s), None) => Some(format!("SHA {s}")),
+                (None, Some(t)) => Some(t),
+                (None, None) => None,
+            };
+            (Some(kb), tag)
+        }
+        Err(_) => (None, None),
+    };
     let autostart_enabled = check_autostart_enabled();
     let installed_exe = crate::program_files()
         .map(|p| p.join("CaseSubscreen").join("case-subscreen-agent.exe"));
@@ -1887,6 +2006,7 @@ fn collect_inventory_blocking(project_root: &Path) -> InventorySnapshot {
         latest_backup,
         latest_backup_path,
         firmware_kb,
+        firmware_tag,
         autostart_enabled,
         install_status,
     }
@@ -1953,6 +2073,7 @@ impl StudioRuntime {
         self.latest_backup = snap.latest_backup;
         self.latest_backup_path = snap.latest_backup_path;
         self.firmware_kb = snap.firmware_kb;
+        self.firmware_tag = snap.firmware_tag;
         self.autostart_enabled = snap.autostart_enabled;
         self.install_status = snap.install_status;
 
@@ -2006,6 +2127,126 @@ impl StudioRuntime {
         let cw = (rc.right - rc.left).max(1) as f32;
         let ch = (rc.bottom - rc.top).max(1) as f32;
         ((mx as f32) * STUDIO_W / cw, (my as f32) * STUDIO_H / ch)
+    }
+
+    fn start_poster_upload(&mut self, img_path: PathBuf) {
+        let port = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connected_port
+            .as_deref()
+            .map(|s| s.to_string());
+        let Some(port) = port else {
+            self.status_msg = "请先通过右侧 USB 口连接 ESP32-P4 副屏后再上传海报".to_string();
+            return;
+        };
+        let is_gif = crate::gallery_upload::is_animated_gif(&img_path);
+        let slot = self.next_poster_slot % 10;
+        if !is_gif {
+            self.next_poster_slot = (slot + 1) % 10;
+        }
+        let fname = img_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image".into());
+        self.status_msg = if is_gif {
+            format!("正在编码动态 GIF 壁纸 [{fname}] -> 硬件 MJPEG 通道...")
+        } else {
+            format!("正在裁切并上传海报 [{fname}] -> 槽位 #{}...", slot + 1)
+        };
+
+        let tx = self.tx.clone();
+        let pending = Arc::clone(&self.pending_status);
+        let hwnd_raw = self.hwnd.0 as isize;
+        thread::spawn(move || {
+            let report = |msg: String| {
+                *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                unsafe {
+                    let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_S_STATUS, WPARAM(0), LPARAM(0));
+                }
+            };
+            enum Payload {
+                Static(Vec<u8>),
+                Clip(Vec<u8>, u16, u16),
+            }
+            let payload = if is_gif {
+                match crate::gallery_upload::convert_gif_to_mclp_clip(&img_path) {
+                    Ok((bin, frames, fps)) => Payload::Clip(bin, frames, fps),
+                    Err(e) => {
+                        report(format!("GIF 动态壁纸编码失败: {e}"));
+                        return;
+                    }
+                }
+            } else {
+                match crate::gallery_upload::convert_image_to_poster_jpeg(&img_path) {
+                    Ok(b) => Payload::Static(b),
+                    Err(e) => {
+                        report(format!("海报转换失败: {e}"));
+                        return;
+                    }
+                }
+            };
+            let (lease_tx, lease_rx) = mpsc::channel();
+            if tx.send(ControlCmd::LeaseUsb(lease_tx)).is_err() {
+                report("无法请求串口租约".into());
+                return;
+            }
+            let Ok(release_guard) = lease_rx.recv_timeout(Duration::from_secs(3)) else {
+                report("等待串口租约超时".into());
+                return;
+            };
+            let res = match payload {
+                Payload::Static(jpeg) => crate::gallery_upload::upload_poster_via_usb(&port, slot, &jpeg),
+                Payload::Clip(bin, frames, fps) => crate::gallery_upload::upload_clip_via_usb(&port, &bin, frames, fps),
+            };
+            drop(release_guard);
+            match res {
+                Ok(ok_msg) => report(ok_msg),
+                Err(err) => report(format!("画廊上传失败: {err}")),
+            }
+        });
+    }
+
+    fn start_clear_gallery(&mut self) {
+        let port = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connected_port
+            .as_deref()
+            .map(|s| s.to_string());
+        let Some(port) = port else {
+            self.status_msg = "副屏未连接，无法清空画廊".to_string();
+            return;
+        };
+        self.next_poster_slot = 0;
+        self.status_msg = "正在清空副屏 7MB 画廊槽位...".to_string();
+        let tx = self.tx.clone();
+        let pending = Arc::clone(&self.pending_status);
+        let hwnd_raw = self.hwnd.0 as isize;
+        thread::spawn(move || {
+            let report = |msg: String| {
+                *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                unsafe {
+                    let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_S_STATUS, WPARAM(0), LPARAM(0));
+                }
+            };
+            let (lease_tx, lease_rx) = mpsc::channel();
+            if tx.send(ControlCmd::LeaseUsb(lease_tx)).is_err() {
+                return;
+            }
+            let Ok(release_guard) = lease_rx.recv_timeout(Duration::from_secs(3)) else {
+                report("等待串口租约超时".into());
+                return;
+            };
+            let res = crate::gallery_upload::clear_gallery_via_usb(&port);
+            drop(release_guard);
+            match res {
+                Ok(()) => report("已清空副屏 7MB 画廊全部海报槽位".into()),
+                Err(e) => report(format!("清空失败: {e}")),
+            }
+        });
     }
 
     fn apply_slider(&mut self, which: DragSlider, lx: f32) {
@@ -2079,12 +2320,25 @@ impl StudioRuntime {
 
         match self.tab {
             0 => {
-                // Watchfaces
+                // 5-Mode Dock pills (MON / AUD / GAL / PAD / LIF)
+                for i in 0..5 {
+                    if mode_pill_rect(i).contains(lx, ly) {
+                        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.device_mode = i as u8;
+                        guard.widget_page = i as u8;
+                        drop(guard);
+                        let _ = self.tx.send(ControlCmd::SetMode(i as u8));
+                        act.invalidate = true;
+                        return act;
+                    }
+                }
+                // Watchfaces (inside MON)
                 for i in 0..4 {
                     if face_rect(i).contains(lx, ly) {
                         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.widget_active_face = i as u8;
-                        guard.widget_page = i as u8;
+                        guard.device_mode = 0;
+                        guard.widget_page = 0;
                         drop(guard);
                         let _ = self.tx.send(ControlCmd::SetPage(i as u8));
                         act.invalidate = true;
@@ -2175,6 +2429,24 @@ impl StudioRuntime {
                     act.invalidate = true;
                     return act;
                 }
+                if TOGGLE_AUTO_PILOT.contains(lx, ly) {
+                    let next = !st.auto_pilot;
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).auto_pilot = next;
+                    let _ = self.tx.send(ControlCmd::SetAutoPilot(next));
+                    act.invalidate = true;
+                    return act;
+                }
+                if BTN_PAD_PROFILE.contains(lx, ly) {
+                    let next = (st.pad_profile + 1) % 3;
+                    {
+                        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.pad_profile = next;
+                        g.pad.profile = next;
+                    }
+                    let _ = self.tx.send(ControlCmd::SetPadProfile(next));
+                    act.invalidate = true;
+                    return act;
+                }
                 if TOGGLE_LIGHT_THEME.contains(lx, ly) {
                     let next = !st.light_theme;
                     self.state.lock().unwrap_or_else(|e| e.into_inner()).light_theme = next;
@@ -2212,6 +2484,18 @@ impl StudioRuntime {
                             "已恢复副屏为 0° 正装方向".to_string()
                         };
                     }
+                    act.invalidate = true;
+                    return act;
+                }
+                if BTN_UPLOAD_POSTER.contains(lx, ly) && st.connected_port.is_some() {
+                    if let Some(path) = crate::gallery_upload::pick_image_file(self.hwnd) {
+                        self.start_poster_upload(path);
+                        act.invalidate = true;
+                    }
+                    return act;
+                }
+                if BTN_CLEAR_GALLERY.contains(lx, ly) && st.connected_port.is_some() {
+                    self.start_clear_gallery();
                     act.invalidate = true;
                     return act;
                 }
@@ -2414,6 +2698,7 @@ struct StudioView<'a> {
     backup_count: usize,
     latest_backup: Option<(&'a str, f64)>,
     firmware_kb: Option<f64>,
+    firmware_tag: Option<&'a str>,
     autostart_enabled: bool,
     install_status: &'a InstallStatus,
     status_msg: &'a str,
@@ -2475,6 +2760,7 @@ unsafe extern "system" fn studio_wnd_proc(
                             backup_count: rt.backup_count,
                             latest_backup: rt.latest_backup.as_ref().map(|(n, m)| (n.as_str(), *m)),
                             firmware_kb: rt.firmware_kb,
+                            firmware_tag: rt.firmware_tag.as_deref(),
                             autostart_enabled: rt.autostart_enabled,
                             install_status: &rt.install_status,
                             status_msg: &rt.status_msg,
@@ -2708,6 +2994,32 @@ unsafe extern "system" fn studio_wnd_proc(
             apply_studio_action(hwnd, act);
             LRESULT(0)
         }
+        0x0233 => {
+            // WM_DROPFILES: drag & drop any JPG/PNG/BMP/WEBP straight onto Monolith Studio!
+            use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            let mut dropped_path: Option<PathBuf> = None;
+            if count > 0 {
+                let mut buf = vec![0u16; 1024];
+                let len = DragQueryFileW(hdrop, 0, Some(&mut buf)) as usize;
+                if len > 0 {
+                    dropped_path = Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+                }
+            }
+            DragFinish(hdrop);
+            if let Some(path) = dropped_path {
+                STUDIO_RT.with(|cell| {
+                    if let Ok(mut g) = cell.try_borrow_mut() {
+                        if let Some(rt) = g.as_mut() {
+                            rt.start_poster_upload(path);
+                        }
+                    }
+                });
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_CLOSE | WM_S_QUIT => {
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
@@ -2830,6 +3142,20 @@ fn run_studio_thread(
             &corner as *const _ as *const _,
             std::mem::size_of_val(&corner) as u32,
         );
+        // Enable drag & drop image upload even when Studio is elevated as Administrator (bypass UIPI filter)
+        windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+        let _ = windows_sys::Win32::UI::WindowsAndMessaging::ChangeWindowMessageFilterEx(
+            hwnd.0 as _,
+            0x0233, // WM_DROPFILES
+            windows_sys::Win32::UI::WindowsAndMessaging::MSGFLT_ALLOW,
+            std::ptr::null_mut(),
+        );
+        let _ = windows_sys::Win32::UI::WindowsAndMessaging::ChangeWindowMessageFilterEx(
+            hwnd.0 as _,
+            0x0049, // WM_COPYGLOBALDATA
+            windows_sys::Win32::UI::WindowsAndMessaging::MSGFLT_ALLOW,
+            std::ptr::null_mut(),
+        );
         hwnd
     };
 
@@ -2854,12 +3180,14 @@ fn run_studio_thread(
         latest_backup: None,
         latest_backup_path: None,
         firmware_kb: None,
+        firmware_tag: None,
         autostart_enabled: false,
         install_status: InstallStatus::default(),
         inv_box: Arc::new(Mutex::new(InventorySnapshot::default())),
         inv_busy: Arc::new(AtomicBool::new(false)),
         pending_status: Arc::new(Mutex::new(None)),
-        status_msg: "READY · 所有更改均实时生效并持久化保存".to_string(),
+        status_msg: "READY · 所有更改均实时生效并持久化保存（支持直接拖拽图片上传海报）".to_string(),
+        next_poster_slot: 0,
         last_sample: 0,
         last_display_key: None,
     };

@@ -23,6 +23,7 @@ static const char *TAG = "usb_ota";
 
 static usb_ota_reply_fn_t s_reply = NULL;
 static usb_ota_progress_fn_t s_progress = NULL;
+static usb_ota_pre_reboot_fn_t s_pre_reboot = NULL;
 
 static atomic_bool s_active = false;
 static TaskHandle_t s_worker = NULL;
@@ -172,11 +173,15 @@ static void ota_worker_task(void *arg)
     }
 
     ok = true;
-    notify_progress(true, 100, "VERIFIED · REBOOTING");
-    ESP_LOGI(TAG, "USB OTA 校验通过，切换到分区 %s，即将重启...", s_target_part->label);
+    notify_progress(true, 100, "VERIFIED • REBOOTING");
+    ESP_LOGI(TAG, "USB OTA 校验通过，切换到分区 %s，正在优雅卸载并重启...", s_target_part->label);
     snprintf(msg, sizeof(msg), "$OTA_OK,%s\n", s_target_part->label);
     reply_str(msg);
-    vTaskDelay(pdMS_TO_TICKS(350));
+    vTaskDelay(pdMS_TO_TICKS(220));
+    if (s_pre_reboot != NULL) {
+        s_pre_reboot();
+    }
+    vTaskDelay(pdMS_TO_TICKS(150));
     esp_restart();
 
 abort_ota:
@@ -197,6 +202,11 @@ void usb_ota_init(usb_ota_reply_fn_t reply_fn, usb_ota_progress_fn_t progress_fn
 {
     s_reply = reply_fn;
     s_progress = progress_fn;
+}
+
+void usb_ota_set_pre_reboot_cb(usb_ota_pre_reboot_fn_t fn)
+{
+    s_pre_reboot = fn;
 }
 
 bool usb_ota_begin(uint32_t total_size, const char *expected_sha256_hex)

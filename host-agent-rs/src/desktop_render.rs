@@ -29,7 +29,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
-const TAB_LABELS: [&str; 5] = ["01", "02", "03", "04", "CTL"];
+const TAB_LABELS: [&str; 5] = ["MON", "AUD", "GAL", "PAD", "LIF"];
 const CARD_R: f32 = 22.0;
 
 #[inline]
@@ -92,6 +92,10 @@ fn accent_col(snap: &RenderSnapshot) -> D2D1_COLOR_F {
 #[inline]
 fn map_theme_color(col: D2D1_COLOR_F, light: bool) -> D2D1_COLOR_F {
     if !light {
+        return col;
+    }
+    // Preserve exact pure white (1.0, 1.0, 1.0) used strictly for glyphs on solid accent surfaces.
+    if col.r >= 0.999 && col.g >= 0.999 && col.b >= 0.999 {
         return col;
     }
     let max_c = col.r.max(col.g).max(col.b);
@@ -219,13 +223,31 @@ impl DirtyBands {
 /// Sub-unit float jitter (e.g. 25.1W -> 25.4W) produces zero bands and skips WARP rendering.
 fn dirty_bands(old: &RenderSnapshot, new: &RenderSnapshot) -> DirtyBands {
     let mut out = DirtyBands::default();
-    if new.page == 4 {
-        if old.active_face != new.active_face { out.include(430.0, 805.0); }
-        if old.usb_port != new.usb_port || old.sample_count != new.sample_count { out.include(1020.0, 1125.0); }
-        if old.cpu_source != new.cpu_source || old.gpu_source != new.gpu_source { out.include(1230.0, 1565.0); }
+    if new.page == 1 {
+        if old.audio != new.audio {
+            out.include(0.0, CONTENT_H);
+        }
+        return out;
+    }
+    if new.page == 3 {
+        if old.pad != new.pad {
+            out.include(0.0, CONTENT_H);
+            return out;
+        }
+    }
+    if new.page >= 2 {
+        let om = &old.smooth;
+        let nm = &new.smooth;
+        if om.cpu_temp.round() != nm.cpu_temp.round()
+            || om.gpu_temp.round() != nm.gpu_temp.round()
+            || (om.cpu_power_w + om.gpu_power_w).round() != (nm.cpu_power_w + nm.gpu_power_w).round()
+        {
+            out.include(1690.0, CONTENT_H);
+        }
         return out;
     }
 
+    let face = new.active_face.min(3);
     use crate::metrics::*;
     let (om, nm) = (&old.smooth, &new.smooth);
     let ok = |m: &Metrics, bit: u16| (m.valid & bit) != 0;
@@ -238,7 +260,7 @@ fn dirty_bands(old: &RenderSnapshot, new: &RenderSnapshot) -> DirtyBands {
                 || vis_round(om.fps_1p_low, ok(om, FPS_1P_LOW)) != vis_round(nm.fps_1p_low, ok(nm, FPS_1P_LOW))
                 || vis_scale(1000.0 / om.fps.max(1.0), ok(om, FPS), 10.0)
                     != vis_scale(1000.0 / nm.fps.max(1.0), ok(nm, FPS), 10.0)
-                || (new.page == 1 && vis_scale(om.fps, ok(om, FPS), 2.0) != vis_scale(nm.fps, ok(nm, FPS), 2.0))
+                || (face == 1 && vis_scale(om.fps, ok(om, FPS), 2.0) != vis_scale(nm.fps, ok(nm, FPS), 2.0))
         ));
 
     let cpu_w_changed = vis_round(om.cpu_power_w, ok(om, CPU_POWER_W)) != vis_round(nm.cpu_power_w, ok(nm, CPU_POWER_W));
@@ -247,7 +269,7 @@ fn dirty_bands(old: &RenderSnapshot, new: &RenderSnapshot) -> DirtyBands {
         != vis_round(nm.cpu_power_w + nm.gpu_power_w, ok(nm, CPU_POWER_W | GPU_POWER_W));
     let any_w_changed = cpu_w_changed || gpu_w_changed || tot_w_changed;
 
-    let temp_mult = if new.page == 1 { 4.0 } else { 1.0 }; // Braun ruler needle has 0.25°C precision
+    let temp_mult = if face == 1 { 4.0 } else { 1.0 }; // Braun ruler needle has 0.25°C precision
     let cpu_temp_changed = vis_scale(om.cpu_temp, ok(om, CPU_TEMP), temp_mult) != vis_scale(nm.cpu_temp, ok(nm, CPU_TEMP), temp_mult)
         || (om.cpu_temp >= old.cpu_alert_c) != (nm.cpu_temp >= new.cpu_alert_c)
         || old.cpu_alert_c != new.cpu_alert_c;
@@ -267,10 +289,10 @@ fn dirty_bands(old: &RenderSnapshot, new: &RenderSnapshot) -> DirtyBands {
         || vis_round(om.vram_total_gb, ok(om, VRAM_TOTAL_GB)) != vis_round(nm.vram_total_gb, ok(nm, VRAM_TOTAL_GB));
 
     if fps_changed || (!new_has_fps && any_w_changed) {
-        out.include(0.0, if new.page == 2 { 332.0 } else { 410.0 });
+        out.include(0.0, if face == 2 { 332.0 } else { 410.0 });
     }
 
-    if new.page == 2 {
+    if face == 2 {
         // Matrix: isolate header/temp stats from the heavy 32x14 dot equalizers
         let cpu_top_changed = cpu_temp_changed || cpu_usage_changed || cpu_clk_changed || cpu_w_changed || old.cpu_short != new.cpu_short;
         let gpu_top_changed = gpu_temp_changed || gpu_usage_changed || gpu_clk_changed || gpu_w_changed || vram_changed || old.gpu_short != new.gpu_short;
@@ -289,7 +311,7 @@ fn dirty_bands(old: &RenderSnapshot, new: &RenderSnapshot) -> DirtyBands {
             || scope_hist_changed(&old.hist_gpu, &new.hist_gpu);
         if cpu_changed { out.include(325.0, 945.0); }
         if gpu_changed { out.include(860.0, 1475.0); }
-        if new.page == 3 && (cpu_usage_changed || gpu_usage_changed) { out.include(455.0, 1415.0); }
+        if face == 3 && (cpu_usage_changed || gpu_usage_changed) { out.include(455.0, 1415.0); }
         if ram_changed || vram_changed { out.include(1390.0, 1715.0); }
         if any_w_changed { out.include(1620.0, CONTENT_H); }
     }
@@ -306,7 +328,7 @@ pub struct MonolithRenderer {
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     fonts: Fonts,
-    chrome: Option<(u8, u8, u32, bool, bool, bool, u32, u32)>,
+    chrome: Option<(u8, u8, u8, u32, bool, bool, bool, u32, u32)>,
     pixel_w: u32,
     pixel_h: u32,
 }
@@ -441,7 +463,7 @@ impl MonolithRenderer {
         };
 
         unsafe {
-            let key = (snap.page, snap.brightness, snap.accent_rgb, snap.light_theme, snap.demo_mode, snap.has_data, w, h);
+            let key = (snap.page, snap.active_face, snap.brightness, snap.accent_rgb, snap.light_theme, snap.demo_mode, snap.has_data, w, h);
             let whole = force_full || self.chrome != Some(key) || self.previous.is_none();
             let bands = if whole {
                 let mut b = DirtyBands::default();
@@ -500,11 +522,16 @@ impl MonolithRenderer {
 
         // Page body in logical y = HEADER_H .. HEADER_H + CONTENT_H
         match snap.page {
-            0 => self.draw_swiss(rt, brush, snap),
-            1 => self.draw_braun(rt, brush, snap),
-            2 => self.draw_matrix(rt, brush, snap, clip),
-            3 => self.draw_avionics(rt, brush, snap),
-            _ => self.draw_control(rt, brush, snap),
+            0 => match snap.active_face {
+                0 => self.draw_swiss(rt, brush, snap),
+                1 => self.draw_braun(rt, brush, snap),
+                2 => self.draw_matrix(rt, brush, snap, clip),
+                _ => self.draw_avionics(rt, brush, snap),
+            },
+            1 => self.draw_audio(rt, brush, snap),
+            2 => self.draw_gallery(rt, brush, snap),
+            3 => self.draw_pad(rt, brush, snap),
+            _ => self.draw_life(rt, brush, snap),
         }
 
         // Shared Bottom 5-Tab Bar
@@ -1115,29 +1142,25 @@ impl MonolithRenderer {
         let fy = LOGICAL_H - FOOTER_H;
         let acc = accent_col(snap);
         self.fill_rect(rt, brush, 0.0, fy, LOGICAL_W, FOOTER_H, COL_BG);
-        self.draw_hairline(rt, brush, 0.0, fy, LOGICAL_W, COL_RULE_DIM);
+        self.draw_hairline(rt, brush, 0.0, fy, LOGICAL_W, COL_RULE);
 
-        // Segmented control track (5 equal slots inside 12..428 so active pill never shifts text)
-        let track_x = 12.0;
-        let track_w = LOGICAL_W - 24.0;
-        self.fill_round(rt, brush, track_x, fy + 13.0, track_w, 50.0, 25.0, COL_SURFACE);
-        self.stroke_round(rt, brush, track_x, fy + 13.0, track_w, 50.0, 25.0, COL_BORDER, 1.0);
-
-        let slot_w = track_w / 5.0;
+        // Architectural Swiss 5-bay dock rail (zero bubbly pills)
+        let slot_w = LOGICAL_W / 5.0; // 88.0
+        let nums = ["01", "02", "03", "04", "05"];
         for (i, label) in TAB_LABELS.iter().enumerate() {
             let active = i as u8 == snap.page;
-            let cx = track_x + (i as f32 + 0.5) * slot_w;
+            let x = i as f32 * slot_w;
+            if i > 0 {
+                self.fill_rect(rt, brush, x, fy + 16.0, 1.0, FOOTER_H - 32.0, COL_RULE_DIM);
+            }
             if active {
-                let hw = slot_w - 8.0;
-                let hx = cx - hw * 0.5;
-                self.fill_round(rt, brush, hx, fy + 18.0, hw, 40.0, 20.0, COL_SURFACE_HI);
-                self.stroke_round(rt, brush, hx, fy + 18.0, hw, 40.0, 20.0, COL_BORDER_HI, 1.0);
-                let tw = self.measure(&self.fonts.lbl14, label, 1.2);
-                let tcx = cx + 4.5;
-                self.fill_circle(rt, brush, tcx - tw * 0.5 - 8.5, fy + 38.0, 3.0, acc);
-                self.draw_label(rt, brush, &self.fonts.lbl14, label, tcx - 40.0, fy + 18.0, 80.0, 40.0, COL_WHITE, Align::Center, true, 1.2);
+                // Razor-sharp 3px signal accent rail flush with top border
+                self.fill_rect(rt, brush, x + 8.0, fy, slot_w - 16.0, 3.0, acc);
+                self.draw_label(rt, brush, &self.fonts.lbl14, nums[i], x, fy + 15.0, slot_w, 16.0, acc, Align::Center, false, 1.6);
+                self.draw_label(rt, brush, &self.fonts.lbl14, label, x, fy + 38.0, slot_w, 22.0, COL_WHITE, Align::Center, false, 2.0);
             } else {
-                self.draw_label(rt, brush, &self.fonts.lbl14, label, cx - 40.0, fy + 18.0, 80.0, 40.0, COL_MUTED, Align::Center, true, 1.2);
+                self.draw_label(rt, brush, &self.fonts.lbl14, nums[i], x, fy + 15.0, slot_w, 16.0, COL_DIM, Align::Center, false, 1.6);
+                self.draw_label(rt, brush, &self.fonts.lbl14, label, x, fy + 38.0, slot_w, 22.0, COL_MUTED, Align::Center, false, 2.0);
             }
         }
     }
@@ -1863,6 +1886,864 @@ impl MonolithRenderer {
         }
     }
 
+    /// Shared borderless Swiss telemetry footer bar used across AUD / GAL / PAD / LIF.
+    fn draw_swiss_telemetry_strip(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        snap: &RenderSnapshot,
+        y: f32,
+        acc: D2D1_COLOR_F,
+    ) {
+        let mx = 32.0;
+        let iw = LOGICAL_W - mx * 2.0; // 376
+        self.draw_hairline(rt, brush, mx, y, iw, COL_RULE);
+        let c_temp = snap.smooth.cpu_temp;
+        let g_temp = snap.smooth.gpu_temp;
+        let pwr = snap.smooth.cpu_power_w + snap.smooth.gpu_power_w;
+        let c_col = if c_temp >= snap.cpu_alert_c { COL_RED } else { COL_WHITE };
+        let g_col = if g_temp >= snap.gpu_alert_c { COL_RED } else { COL_WHITE };
+
+        self.eyebrow(rt, brush, "CPU", mx, y + 22.0, 110.0, COL_DIM, Align::Left);
+        self.draw_value(rt, brush, &self.fonts.f28, &format!("{:.0}", c_temp), &self.fonts.f14, "°C", mx, y + 48.0, c_col, COL_MUTED, 2.0, false, false);
+
+        self.fill_rect(rt, brush, mx + 124.0, y + 26.0, 1.0, 56.0, COL_RULE_DIM);
+        self.eyebrow(rt, brush, "GPU", mx + 140.0, y + 22.0, 110.0, COL_DIM, Align::Left);
+        self.draw_value(rt, brush, &self.fonts.f28, &format!("{:.0}", g_temp), &self.fonts.f14, "°C", mx + 140.0, y + 48.0, g_col, COL_MUTED, 2.0, false, false);
+
+        self.fill_rect(rt, brush, mx + 258.0, y + 26.0, 1.0, 56.0, COL_RULE_DIM);
+        self.eyebrow(rt, brush, "PACKAGE", mx + 274.0, y + 22.0, 102.0, COL_DIM, Align::Left);
+        self.draw_value(rt, brush, &self.fonts.f28, &format!("{:.0}", pwr), &self.fonts.f14, "W", mx + 274.0, y + 48.0, COL_WHITE, acc, 3.0, false, false);
+    }
+
+    /// Minimalist geometric vector pictograms for PAD tactile keys (drawn cleanly at x,y size 28x28).
+    fn draw_pad_icon(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        idx: usize,
+        x: f32,
+        y: f32,
+        col: D2D1_COLOR_F,
+    ) {
+        match idx {
+            0 => {
+                // Speaker + dual acoustic arcs
+                self.fill_rect(rt, brush, x + 2.0, y + 9.0, 6.0, 10.0, col);
+                self.draw_line(rt, brush, x + 8.0, y + 9.0, x + 15.0, y + 4.0, col, 2.0);
+                self.draw_line(rt, brush, x + 8.0, y + 19.0, x + 15.0, y + 24.0, col, 2.0);
+                self.draw_line(rt, brush, x + 15.0, y + 4.0, x + 15.0, y + 24.0, col, 2.0);
+                self.draw_line(rt, brush, x + 20.0, y + 9.0, x + 20.0, y + 19.0, col, 1.8);
+                self.draw_line(rt, brush, x + 25.0, y + 6.0, x + 25.0, y + 22.0, col, 1.8);
+            }
+            1 => {
+                // Studio microphone capsule
+                self.stroke_round(rt, brush, x + 9.0, y + 2.0, 10.0, 15.0, 5.0, col, 2.0);
+                self.draw_line(rt, brush, x + 6.0, y + 14.0, x + 6.0, y + 18.0, col, 1.8);
+                self.draw_line(rt, brush, x + 22.0, y + 14.0, x + 22.0, y + 18.0, col, 1.8);
+                self.draw_line(rt, brush, x + 6.0, y + 18.0, x + 22.0, y + 18.0, col, 1.8);
+                self.draw_line(rt, brush, x + 14.0, y + 18.0, x + 14.0, y + 25.0, col, 2.0);
+                self.draw_line(rt, brush, x + 9.0, y + 25.0, x + 19.0, y + 25.0, col, 2.0);
+            }
+            2 => {
+                // Precision crop / viewfinder brackets
+                self.draw_line(rt, brush, x + 3.0, y + 3.0, x + 10.0, y + 3.0, col, 2.0);
+                self.draw_line(rt, brush, x + 3.0, y + 3.0, x + 3.0, y + 10.0, col, 2.0);
+                self.draw_line(rt, brush, x + 25.0, y + 3.0, x + 18.0, y + 3.0, col, 2.0);
+                self.draw_line(rt, brush, x + 25.0, y + 3.0, x + 25.0, y + 10.0, col, 2.0);
+                self.draw_line(rt, brush, x + 3.0, y + 25.0, x + 10.0, y + 25.0, col, 2.0);
+                self.draw_line(rt, brush, x + 3.0, y + 25.0, x + 3.0, y + 18.0, col, 2.0);
+                self.draw_line(rt, brush, x + 25.0, y + 25.0, x + 18.0, y + 25.0, col, 2.0);
+                self.draw_line(rt, brush, x + 25.0, y + 25.0, x + 25.0, y + 18.0, col, 2.0);
+                self.fill_circle(rt, brush, x + 14.0, y + 14.0, 2.5, col);
+            }
+            3 => {
+                // Minimal window frame
+                self.stroke_rect(rt, brush, x + 2.0, y + 4.0, 24.0, 18.0, col, 1.8);
+                self.draw_line(rt, brush, x + 2.0, y + 10.0, x + 26.0, y + 10.0, col, 1.5);
+                self.draw_line(rt, brush, x + 8.0, y + 25.0, x + 20.0, y + 25.0, col, 2.0);
+            }
+            4 => {
+                // Telemetry pulse wave
+                self.draw_line(rt, brush, x + 2.0, y + 16.0, x + 8.0, y + 16.0, col, 2.0);
+                self.draw_line(rt, brush, x + 8.0, y + 16.0, x + 12.0, y + 5.0, col, 2.0);
+                self.draw_line(rt, brush, x + 12.0, y + 5.0, x + 17.0, y + 23.0, col, 2.0);
+                self.draw_line(rt, brush, x + 17.0, y + 23.0, x + 21.0, y + 14.0, col, 2.0);
+                self.draw_line(rt, brush, x + 21.0, y + 14.0, x + 26.0, y + 14.0, col, 2.0);
+            }
+            5 => {
+                // Optical REC / capture aperture
+                self.stroke_round(rt, brush, x + 3.0, y + 3.0, 22.0, 22.0, 11.0, col, 1.8);
+                self.fill_circle(rt, brush, x + 14.0, y + 14.0, 5.0, col);
+            }
+            6 => {
+                // Architectural power bolt
+                self.draw_line(rt, brush, x + 16.0, y + 2.0, x + 7.0, y + 15.0, col, 2.2);
+                self.draw_line(rt, brush, x + 7.0, y + 15.0, x + 15.0, y + 15.0, col, 2.2);
+                self.draw_line(rt, brush, x + 15.0, y + 15.0, x + 11.0, y + 26.0, col, 2.2);
+                self.draw_line(rt, brush, x + 11.0, y + 26.0, x + 21.0, y + 12.0, col, 2.2);
+                self.draw_line(rt, brush, x + 21.0, y + 12.0, x + 13.0, y + 12.0, col, 2.2);
+            }
+            7 => {
+                // Yin-yang / half-filled contrast disc
+                self.stroke_round(rt, brush, x + 4.0, y + 4.0, 20.0, 20.0, 10.0, col, 2.0);
+                self.fill_rect(rt, brush, x + 14.0, y + 5.0, 9.0, 18.0, col);
+            }
+            8 => {
+                // Minimalist padlock
+                self.stroke_round(rt, brush, x + 9.0, y + 3.0, 10.0, 12.0, 5.0, col, 2.0);
+                self.stroke_round(rt, brush, x + 5.0, y + 12.0, 18.0, 13.0, 3.0, col, 2.0);
+                self.fill_circle(rt, brush, x + 14.0, y + 18.5, 2.0, col);
+            }
+            _ => {
+                // Standby power symbol
+                self.stroke_round(rt, brush, x + 4.0, y + 6.0, 20.0, 20.0, 10.0, col, 2.0);
+                self.fill_rect(rt, brush, x + 11.0, y + 2.0, 6.0, 8.0, COL_BG);
+                self.draw_line(rt, brush, x + 14.0, y + 2.0, x + 14.0, y + 14.0, col, 2.2);
+            }
+        }
+    }
+
+    fn draw_audio(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        snap: &RenderSnapshot,
+    ) {
+        // Pure borderless Teenage Engineering / Braun Atelier Hi-Fi Monolith (zero gray cards!)
+        let acc = accent_col(snap);
+        let mx = 32.0;
+        let iw = LOGICAL_W - mx * 2.0; // 376
+        let y0 = HEADER_H;
+        let aud = &snap.audio;
+
+        // ======================== 01 VINYL SLEEVE & NOW PLAYING HERO (y: 26..482) ========================
+        self.draw_label(rt, brush, &self.fonts.lbl14, "01", mx, y0 + 26.0, 30.0, 20.0, acc, Align::Left, false, 1.0);
+        let src = format!("NOW PLAYING // {}", aud.source);
+        self.eyebrow(rt, brush, &src, mx + 30.0, y0 + 26.0, 210.0, COL_MUTED, Align::Left);
+        let time_str = if aud.dur_sec > 0 {
+            format!("{:02}:{:02} / {:02}:{:02}", aud.pos_sec / 60, aud.pos_sec % 60, aud.dur_sec / 60, aud.dur_sec % 60)
+        } else if aud.playing {
+            "LIVE STREAM".into()
+        } else {
+            "--:-- / --:--".into()
+        };
+        self.draw_text(rt, brush, &self.fonts.f14, &time_str, mx + 230.0, y0 + 25.0, iw - 230.0, 20.0, COL_SILVER, Align::Right, false);
+
+        // Peeking 33-RPM Vinyl Record Disc behind the right edge of the sleeve
+        let vcx = mx + 268.0;
+        let vcy = y0 + 188.0;
+        self.fill_circle(rt, brush, vcx, vcy, 108.0, COL_SURFACE_HI);
+        self.stroke_round(rt, brush, vcx - 108.0, vcy - 108.0, 216.0, 216.0, 108.0, COL_RULE, 1.5);
+        for gr in [92.0f32, 78.0, 64.0, 50.0] {
+            self.stroke_round(rt, brush, vcx - gr, vcy - gr, gr * 2.0, gr * 2.0, gr, COL_RULE_DIM, 1.0);
+        }
+        self.fill_circle(rt, brush, vcx, vcy, 34.0, acc);
+        self.fill_circle(rt, brush, vcx, vcy, 6.0, COL_BG);
+
+        // Crisp 236x236 Architectural Album Cover Sleeve (left-aligned, overlapping vinyl)
+        let art_x = mx;
+        let art_y = y0 + 70.0;
+        let art_s = 236.0;
+        self.fill_round(rt, brush, art_x, art_y, art_s, art_s, 4.0, COL_SURFACE);
+        let mut drew_art = false;
+        if let Some(ref bgra) = aud.cover_bgra {
+            if bgra.len() == 144 * 144 * 4 {
+                let bmp_props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                let sz = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: 144, height: 144 };
+                if let Ok(bmp) = unsafe { rt.CreateBitmap(sz, Some(bgra.as_ptr() as *const _), 144 * 4, &bmp_props) } {
+                    let dst = D2D_RECT_F { left: art_x + 1.0, top: art_y + 1.0, right: art_x + art_s - 1.0, bottom: art_y + art_s - 1.0 };
+                    unsafe {
+                        rt.DrawBitmap(
+                            &bmp,
+                            Some(&dst),
+                            1.0,
+                            windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                    drew_art = true;
+                }
+            }
+        }
+        if !drew_art {
+            // Bauhaus Swiss geometric sleeve artwork when standby
+            self.fill_rect(rt, brush, art_x + 24.0, art_y + 24.0, 44.0, 4.0, acc);
+            self.stroke_round(rt, brush, art_x + 58.0, art_y + 58.0, 120.0, 120.0, 60.0, COL_RULE, 1.5);
+            self.fill_circle(rt, brush, art_x + 118.0, art_y + 118.0, 16.0, acc);
+            self.eyebrow(rt, brush, "HI-FI MONOLITH", art_x + 24.0, art_y + 198.0, 188.0, COL_DIM, Align::Left);
+        }
+        self.stroke_round(rt, brush, art_x, art_y, art_s, art_s, 4.0, COL_RULE, 1.0);
+
+        // Bold Editorial Title + Artist + Hairline Progress Needle
+        self.draw_text(rt, brush, &self.fonts.f28, &aud.title, mx, y0 + 334.0, iw, 38.0, COL_WHITE, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f16, &aud.artist, mx, y0 + 380.0, iw, 26.0, COL_SILVER, Align::Left, false);
+
+        let py = y0 + 434.0;
+        self.fill_rect(rt, brush, mx, py, iw, 3.0, COL_TRACK);
+        let pfrac = if aud.dur_sec > 0 { (aud.pos_sec as f32 / aud.dur_sec as f32).clamp(0.0, 1.0) } else if aud.playing { 1.0 } else { 0.0 };
+        let pw = (iw * pfrac).clamp(0.0, iw);
+        self.fill_rect(rt, brush, mx, py, pw, 3.0, acc);
+        self.fill_circle(rt, brush, mx + pw, py + 1.5, 4.5, acc);
+
+        self.draw_hairline(rt, brush, mx, y0 + 472.0, iw, COL_RULE);
+
+        // ======================== 02 PRECISION SPECTRAL RIBBON ANALYZER (y: 498..994) ========================
+        self.draw_label(rt, brush, &self.fonts.lbl14, "02", mx, y0 + 498.0, 30.0, 20.0, acc, Align::Left, false, 1.0);
+        self.eyebrow(rt, brush, "SPECTRUM // 32-BAND FFT", mx + 30.0, y0 + 498.0, 220.0, COL_MUTED, Align::Left);
+        let st_txt = if aud.live { if aud.playing { "LIVE 60HZ" } else { "SIGNAL" } } else { "STANDBY" };
+        self.eyebrow(rt, brush, st_txt, mx + 240.0, y0 + 498.0, iw - 240.0, if aud.playing { acc } else { COL_DIM }, Align::Right);
+
+        // Subtle horizontal dB graticule lines
+        let spec_top = y0 + 548.0;
+        let spec_h = 376.0;
+        let spec_bot = spec_top + spec_h;
+        for g in 0..=4 {
+            let gy = spec_top + spec_h * (g as f32 / 4.0);
+            self.draw_hairline(rt, brush, mx, gy, iw, if g == 4 { COL_RULE } else { COL_RULE_DIM });
+        }
+
+        // 32 razor-sharp pro-studio RTA ribbon columns: crisp silver/white body + hot crest >78% in accent + floating peak cap
+        let col_pitch = iw / 32.0; // 11.75
+        let bar_w = 5.5;
+        let max_bh = spec_h - 14.0;
+        let hot_h = max_bh * 0.78;
+        for col in 0..32usize {
+            let level = aud.bands[col].min(35) as f32 / 35.0;
+            let bx = mx + col as f32 * col_pitch + (col_pitch - bar_w) * 0.5;
+            let bh = (level * max_bh).max(2.0);
+            let by = spec_bot - bh;
+
+            if bh > hot_h {
+                // Lower precision body in white, top overload crest in signal accent
+                self.fill_rect(rt, brush, bx, spec_bot - hot_h, bar_w, hot_h, COL_WHITE);
+                self.fill_rect(rt, brush, bx, by, bar_w, bh - hot_h, acc);
+            } else {
+                let body_col = if level >= 0.48 { COL_WHITE } else { COL_SILVER };
+                self.fill_rect(rt, brush, bx, by, bar_w, bh, body_col);
+            }
+            if level > 0.08 {
+                let cap_y = (by - 9.0).max(spec_top);
+                self.fill_rect(rt, brush, bx, cap_y, bar_w, 3.0, acc);
+            }
+        }
+        for (i, mark) in ["32Hz", "125", "500", "2K", "8K", "16K"].iter().enumerate() {
+            let fx = mx + [0.0, 72.0, 148.0, 222.0, 290.0, 344.0][i];
+            self.draw_text(rt, brush, &self.fonts.f14, mark, fx, spec_bot + 14.0, 44.0, 20.0, COL_DIM, Align::Left, false);
+        }
+
+        self.draw_hairline(rt, brush, mx, y0 + 980.0, iw, COL_RULE);
+
+        // ======================== 03 BRAUN STEREO VU RAIL (y: 1006..1180) ========================
+        self.draw_label(rt, brush, &self.fonts.lbl14, "03", mx, y0 + 1006.0, 30.0, 20.0, acc, Align::Left, false, 1.0);
+        self.eyebrow(rt, brush, "STEREO VU // -48 TO +3 DB", mx + 30.0, y0 + 1006.0, 220.0, COL_MUTED, Align::Left);
+        let pk_max = aud.peak_l.max(aud.peak_r) as f32 / 100.0;
+        let db_str = if pk_max <= 0.01 { "-INF DB".to_string() } else { format!("{:+.1} DB", -48.0 + pk_max * 51.0) };
+        self.draw_text(rt, brush, &self.fonts.f16_semi, &db_str, mx + 240.0, y0 + 1004.0, iw - 240.0, 22.0, if pk_max >= 0.78 { acc } else { COL_SILVER }, Align::Right, false);
+
+        let segs_l = ((aud.peak_l as f32 / 100.0) * 36.0).round() as usize;
+        let segs_r = ((aud.peak_r as f32 / 100.0) * 36.0).round() as usize;
+        for (ch, (tag, segs)) in [("L", segs_l), ("R", segs_r)].iter().enumerate() {
+            let ry = y0 + if ch == 0 { 1052.0 } else { 1102.0 };
+            self.draw_text(rt, brush, &self.fonts.f14, tag, mx, ry + 3.0, 20.0, 20.0, COL_SILVER, Align::Left, false);
+            for i in 0..36usize {
+                let c = if i >= *segs {
+                    COL_TRACK
+                } else if i >= 28 {
+                    acc
+                } else if i >= 20 {
+                    COL_WHITE
+                } else {
+                    COL_SILVER
+                };
+                self.fill_rect(rt, brush, mx + 28.0 + i as f32 * 9.7, ry, 5.0, 26.0, c);
+            }
+        }
+        self.draw_text(rt, brush, &self.fonts.f14, "-40     -20     -12    -6   -3   0   +3", mx + 28.0, y0 + 1142.0, iw - 28.0, 20.0, COL_DIM, Align::Left, false);
+
+        self.draw_hairline(rt, brush, mx, y0 + 1184.0, iw, COL_RULE);
+
+        // ======================== 04 MACHINED TRANSPORT CONSOLE (y: 1216..1366) ========================
+        // Left: PREV (x: 32..140, y: 1246..1336)
+        self.stroke_round(rt, brush, mx, y0 + 1246.0, 108.0, 90.0, 8.0, COL_RULE, 1.0);
+        self.draw_text(rt, brush, &self.fonts.f28, "|<", mx, y0 + 1272.0, 108.0, 36.0, COL_WHITE, Align::Center, false);
+
+        // Center: ICONIC SOLID ACCENT CIRCULAR PLAY/PAUSE DISC (cx=220, cy=1291, r=56)
+        let pcx = LOGICAL_W * 0.5;
+        let pcy = y0 + 1291.0;
+        self.fill_circle(rt, brush, pcx, pcy, 56.0, acc);
+        let glyph_col = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        if aud.playing {
+            self.fill_round(rt, brush, pcx - 14.0, pcy - 18.0, 9.0, 36.0, 2.0, glyph_col);
+            self.fill_round(rt, brush, pcx + 5.0, pcy - 18.0, 9.0, 36.0, 2.0, glyph_col);
+        } else {
+            // Crisp geometric Play arrow
+            self.draw_text(rt, brush, &self.fonts.f44, "▶", pcx - 24.0, pcy - 26.0, 54.0, 52.0, glyph_col, Align::Center, false);
+        }
+
+        // Right: NEXT (x: 300..408, y: 1246..1336)
+        self.stroke_round(rt, brush, LOGICAL_W - mx - 108.0, y0 + 1246.0, 108.0, 90.0, 8.0, COL_RULE, 1.0);
+        self.draw_text(rt, brush, &self.fonts.f28, ">|", LOGICAL_W - mx - 108.0, y0 + 1272.0, 108.0, 36.0, COL_WHITE, Align::Center, false);
+
+        self.draw_hairline(rt, brush, mx, y0 + 1384.0, iw, COL_RULE);
+
+        // ======================== 05 BRAUN MASTER GAIN POTENTIOMETER (y: 1412..1810) ========================
+        self.draw_label(rt, brush, &self.fonts.lbl14, "04", mx, y0 + 1412.0, 30.0, 20.0, acc, Align::Left, false, 1.0);
+        self.eyebrow(rt, brush, "MASTER GAIN // CORE AUDIO", mx + 30.0, y0 + 1412.0, 220.0, COL_MUTED, Align::Left);
+
+        // Flush MUTE chip on top-right (x: 320..408, y: 1404..1436)
+        self.fill_round(rt, brush, LOGICAL_W - mx - 88.0, y0 + 1404.0, 88.0, 32.0, 4.0, if aud.muted { acc } else { COL_BG });
+        self.stroke_round(rt, brush, LOGICAL_W - mx - 88.0, y0 + 1404.0, 88.0, 32.0, 4.0, if aud.muted { acc } else { COL_RULE }, 1.0);
+        self.draw_label(
+            rt, brush, &self.fonts.lbl14, "MUTE",
+            LOGICAL_W - mx - 88.0, y0 + 1411.0, 88.0, 20.0,
+            if aud.muted { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } } else { COL_SILVER },
+            Align::Center, false, 1.5,
+        );
+
+        // Monumental Swiss Volume Hero
+        if aud.muted {
+            self.draw_value(rt, brush, &self.fonts.f144, "OFF", &self.fonts.f20_bold, "MUTED", mx - 4.0, y0 + 1450.0, acc, COL_MUTED, 10.0, false, false);
+        } else {
+            self.draw_value(rt, brush, &self.fonts.f144, &format!("{}", aud.volume_pct), &self.fonts.f20_bold, "%", mx - 4.0, y0 + 1450.0, COL_WHITE, acc, 10.0, false, false);
+        }
+
+        // Precision Linear Potentiometer Rail (y: 1682)
+        let vfrac = (aud.volume_pct as f32 / 100.0).clamp(0.0, 1.0);
+        let fy = y0 + 1682.0;
+        self.fill_rect(rt, brush, mx, fy, iw, 4.0, COL_TRACK);
+        self.fill_rect(rt, brush, mx, fy, iw * vfrac, 4.0, acc);
+        let kx = (mx + iw * vfrac - 5.0).clamp(mx, mx + iw - 10.0);
+        self.fill_round(rt, brush, kx, fy - 18.0, 10.0, 40.0, 2.0, COL_WHITE);
+        self.fill_rect(rt, brush, kx + 4.0, fy - 12.0, 2.0, 28.0, acc);
+
+        // 21-tick calibrated Braun fader ruler
+        for i in 0..=20 {
+            let major = i % 5 == 0;
+            let tx = mx + (iw * i as f32) / 20.0;
+            self.fill_rect(rt, brush, tx, fy + 34.0, if major { 1.5 } else { 1.0 }, if major { 12.0 } else { 6.0 }, if major { COL_SILVER } else { COL_RULE });
+        }
+        self.draw_text(rt, brush, &self.fonts.f14, "0", mx, fy + 56.0, 40.0, 20.0, COL_DIM, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f14, "50%", mx, fy + 56.0, iw, 20.0, COL_DIM, Align::Center, false);
+        self.draw_text(rt, brush, &self.fonts.f14, "100", mx, fy + 56.0, iw, 20.0, COL_DIM, Align::Right, false);
+    }
+
+    fn draw_pad(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        snap: &RenderSnapshot,
+    ) {
+        // Teenage Engineering EP-133 / Braun ET66 borderless hairline-grid workstation
+        let acc = accent_col(snap);
+        let mx = 32.0;
+        let iw = LOGICAL_W - mx * 2.0; // 376
+        let y0 = HEADER_H;
+
+        // ======================== 01 RADIAL CHRONOGRAPH POMODORO (y: 26..406) ========================
+        self.draw_label(rt, brush, &self.fonts.lbl14, "01", mx, y0 + 26.0, 30.0, 20.0, acc, Align::Left, false, 1.0);
+        self.eyebrow(rt, brush, "CHRONOGRAPH // FOCUS", mx + 30.0, y0 + 26.0, 210.0, COL_MUTED, Align::Left);
+        self.eyebrow(rt, brush, "READY", mx + 240.0, y0 + 26.0, iw - 240.0, COL_DIM, Align::Right);
+
+        // Left: 60-tick radial precision timer ring (cx=116, cy=176, r=78)
+        let rcx = mx + 84.0;
+        let rcy = y0 + 176.0;
+        for i in 0..60 {
+            let ang = (i as f32) * std::f32::consts::TAU / 60.0 - std::f32::consts::FRAC_PI_2;
+            let major = i % 5 == 0;
+            let r_out = 80.0;
+            let r_in = if major { 65.0 } else { 72.0 };
+            let lit = i < 25;
+            let col = if lit { if major { acc } else { COL_WHITE } } else { COL_RULE };
+            self.draw_line(
+                rt, brush,
+                rcx + ang.cos() * r_in, rcy + ang.sin() * r_in,
+                rcx + ang.cos() * r_out, rcy + ang.sin() * r_out,
+                col, if major { 2.2 } else { 1.2 },
+            );
+        }
+        self.fill_circle(rt, brush, rcx, rcy, 4.0, acc);
+        self.eyebrow(rt, brush, "25M", rcx - 32.0, rcy + 20.0, 64.0, COL_SILVER, Align::Center);
+
+        // Right: crisp bold digital timer + flush segmented duration strip
+        let rx = mx + 190.0;
+        let rw = iw - 190.0; // 186
+        self.draw_text(rt, brush, &self.fonts.f44, "25:00", rx, y0 + 114.0, rw, 58.0, COL_WHITE, Align::Left, false);
+        self.eyebrow(rt, brush, "FOCUS INTERVAL", rx, y0 + 178.0, rw, COL_DIM, Align::Left);
+        for (i, p) in ["15", "25", "45", "60"].iter().enumerate() {
+            let bx = rx + i as f32 * 46.5;
+            let sel = i == 1;
+            self.fill_rect(rt, brush, bx, y0 + 216.0, 42.0, 34.0, if sel { acc } else { COL_BG });
+            self.stroke_rect(rt, brush, bx, y0 + 216.0, 42.0, 34.0, if sel { acc } else { COL_RULE }, 1.0);
+            self.draw_text(
+                rt, brush, &self.fonts.f14, p, bx, y0 + 223.0, 42.0, 20.0,
+                if sel { D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } } else { COL_MUTED },
+                Align::Center, false,
+            );
+        }
+
+        // Tactile START (solid accent) + RESET (hairline) strip (y: 300..364)
+        self.fill_round(rt, brush, mx, y0 + 300.0, 240.0, 64.0, 6.0, acc);
+        self.draw_label(rt, brush, &self.fonts.lbl14, "START FOCUS", mx, y0 + 322.0, 240.0, 20.0, D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, Align::Center, false, 2.0);
+        self.stroke_round(rt, brush, mx + 252.0, y0 + 300.0, 124.0, 64.0, 6.0, COL_RULE, 1.0);
+        self.draw_label(rt, brush, &self.fonts.lbl14, "RESET", mx + 252.0, y0 + 322.0, 124.0, 20.0, COL_SILVER, Align::Center, false, 2.0);
+
+        self.draw_hairline(rt, brush, mx, y0 + 398.0, iw, COL_RULE);
+
+        // ======================== 02 SEAMLESS SWISS HAIRLINE 2x5 MATRIX (y: 424..1658) ========================
+        let pname = ["WORK", "GAMING", "CREATOR"][(snap.pad.profile as usize).min(2)];
+        self.draw_label(rt, brush, &self.fonts.lbl14, "02", mx, y0 + 424.0, 30.0, 20.0, acc, Align::Left, false, 1.0);
+        self.eyebrow(rt, brush, &format!("MACRO MATRIX // {pname}"), mx + 30.0, y0 + 424.0, 220.0, COL_MUTED, Align::Left);
+        self.eyebrow(rt, brush, "2x5 DECK", mx + 260.0, y0 + 424.0, iw - 260.0, COL_DIM, Align::Right);
+
+        let gx0 = mx;
+        let gy0 = y0 + 468.0;
+        let kw = iw * 0.5; // 188
+        let kh = 232.0;    // 5 * 232 = 1160 -> y: 468..1628
+        let defs = crate::macro_pad::pad_profile_slots(snap.pad.profile);
+        let nums = ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10"];
+
+        // Outer hairline frame
+        self.stroke_rect(rt, brush, gx0, gy0, iw, kh * 5.0, COL_RULE, 1.0);
+        // Center vertical divider & 4 horizontal dividers
+        self.fill_rect(rt, brush, gx0 + kw, gy0, 1.0, kh * 5.0, COL_RULE);
+        for r in 1..5 {
+            self.fill_rect(rt, brush, gx0, gy0 + r as f32 * kh, iw, 1.0, COL_RULE);
+        }
+
+        let pure_w = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        for (i, def) in defs.iter().enumerate() {
+            let col = (i % 2) as f32;
+            let row = (i / 2) as f32;
+            let x = gx0 + col * kw;
+            let y = gy0 + row * kh;
+            let sub: &str = if !def.custom {
+                match i {
+                    0 => snap.pad.audio_out.as_str(),
+                    1 => if snap.pad.mic_muted { "MUTED" } else { "LIVE" },
+                    6 => if snap.pad.high_perf { "HIGH PERF" } else { "BALANCED" },
+                    7 => if snap.light_theme { "WHITE THEME" } else { "PURE BLACK" },
+                    9 => "CLOSE FLOAT",
+                    _ => def.sub,
+                }
+            } else {
+                def.sub
+            };
+            // Teenage Engineering high-contrast inverted keycap when Mic is Muted or High-Perf is active!
+            let inverted_red = !def.custom && i == 1 && snap.pad.mic_muted;
+            let inverted_acc = !def.custom && i == 6 && snap.pad.high_perf;
+            let inverted = inverted_red || inverted_acc;
+            if inverted {
+                self.fill_rect(rt, brush, x + 1.0, y + 1.0, kw - 2.0, kh - 2.0, if inverted_red { COL_RED } else { acc });
+            }
+
+            let fg_num = if inverted { with_alpha(pure_w, 0.72) } else { COL_DIM };
+            let fg_ico = if inverted { pure_w } else if def.custom || i == 0 { COL_WHITE } else { COL_SILVER };
+            let fg_ttl = if inverted { pure_w } else { COL_WHITE };
+            let fg_sub = if inverted { with_alpha(pure_w, 0.85) } else { COL_MUTED };
+            let led_col = if inverted { pure_w } else if i == 0 || def.custom { acc } else { COL_TRACK };
+
+            self.eyebrow(rt, brush, nums[i], x + 18.0, y + 18.0, 48.0, fg_num, Align::Left);
+            self.fill_circle(rt, brush, x + kw - 22.0, y + 24.0, 4.0, led_col);
+            self.draw_pad_icon(rt, brush, i, x + 18.0, y + 66.0, fg_ico);
+            self.draw_text(rt, brush, &self.fonts.f20, def.title, x + 18.0, y + 132.0, kw - 32.0, 28.0, fg_ttl, Align::Left, false);
+            self.draw_text(rt, brush, &self.fonts.f14, sub, x + 18.0, y + 174.0, kw - 32.0, 22.0, fg_sub, Align::Left, false);
+        }
+
+        // ======================== 03 BORDERLESS SWISS TELEMETRY FOOTER ========================
+        self.draw_swiss_telemetry_strip(rt, brush, snap, y0 + 1680.0, acc);
+    }
+
+    fn draw_life(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        snap: &RenderSnapshot,
+    ) {
+        // Scientific Dot-Matrix Observatory + Polar Orbital Wattage Core (zero rounded cards!)
+        let acc = accent_col(snap);
+        let mx = 32.0;
+        let iw = LOGICAL_W - mx * 2.0; // 376
+        let y0 = HEADER_H;
+        let max_t = snap.smooth.cpu_temp.max(snap.smooth.gpu_temp);
+        let alert_t = snap.cpu_alert_c.min(snap.gpu_alert_c);
+        let tw = snap.smooth.cpu_power_w + snap.smooth.gpu_power_w;
+        let p_frac = (tw / 380.0).clamp(0.06, 1.0);
+        let (mood_txt, mood_short, mood_col) = if max_t >= alert_t {
+            ("THERMAL ALERT", "OVERHEAT!", COL_RED)
+        } else if max_t >= 72.0 {
+            ("SWEATING", "WARM", acc)
+        } else if max_t >= 52.0 {
+            ("ACTIVE", "ACTIVE", COL_WHITE)
+        } else {
+            ("CHILL", "CHILL", COL_WHITE)
+        };
+
+        // ======================== 01 THERMAL OBSERVATORY (y: 26..886) ========================
+        self.draw_label(rt, brush, &self.fonts.lbl14, "01", mx, y0 + 26.0, 30.0, 20.0, acc, Align::Left, false, 1.0);
+        self.eyebrow(rt, brush, "OBSERVATORY // MONO-BOT", mx + 30.0, y0 + 26.0, 230.0, COL_MUTED, Align::Left);
+        self.eyebrow(rt, brush, "60HZ LOCAL", mx + 260.0, y0 + 26.0, iw - 260.0, COL_DIM, Align::Right);
+
+        // Leica optical viewfinder corner brackets (no full box!)
+        let vx0 = mx;
+        let vy0 = y0 + 70.0;
+        let vh = 668.0;
+        for (x0, y1, dx, dy) in [
+            (vx0, vy0, 18.0, 18.0),
+            (vx0 + iw, vy0, -18.0, 18.0),
+            (vx0, vy0 + vh, 18.0, -18.0),
+            (vx0 + iw, vy0 + vh, -18.0, -18.0),
+        ] {
+            self.draw_line(rt, brush, x0, y1, x0 + dx, y1, COL_SILVER, 1.5);
+            self.draw_line(rt, brush, x0, y1, x0, y1 + dy, COL_SILVER, 1.5);
+        }
+
+        // Subtle scientific dot-matrix spatial grid + thermal horizon line
+        for gy in (0..11).map(|i| vy0 + 54.0 + i as f32 * 56.0) {
+            for gx in (0..8).map(|j| vx0 + 22.0 + j as f32 * 47.0) {
+                self.fill_circle(rt, brush, gx, gy, 1.0, COL_RULE);
+            }
+        }
+        // Minimalist architectural thermal horizon ridge + pixel celestial disc in upper observatory sky
+        let moon_x = vx0 + iw - 72.0;
+        let moon_y = vy0 + 116.0;
+        self.stroke_round(rt, brush, moon_x - 26.0, moon_y - 26.0, 52.0, 52.0, 26.0, COL_RULE, 1.2);
+        self.fill_circle(rt, brush, moon_x, moon_y, 7.0, if max_t >= 70.0 { acc } else { COL_SILVER });
+        self.eyebrow(rt, brush, &format!("ALT {:.0}C", max_t), vx0 + 18.0, vy0 + 22.0, 120.0, COL_DIM, Align::Left);
+        // Right-edge vertical micro-altimeter ticks
+        for t in 0..16 {
+            let ty = vy0 + 84.0 + t as f32 * 30.0;
+            let maj = t % 4 == 0;
+            self.fill_rect(rt, brush, vx0 + iw - if maj { 14.0 } else { 8.0 }, ty, if maj { 10.0 } else { 4.0 }, 1.0, if maj { COL_MUTED } else { COL_RULE });
+        }
+        // Subtle dual-layer wireframe thermal terrain silhouette across mid-horizon
+        let ridge_y = vy0 + 368.0;
+        for seg in 0..24usize {
+            let x1 = vx0 + 14.0 + ((iw - 28.0) * seg as f32) / 24.0;
+            let x2 = vx0 + 14.0 + ((iw - 28.0) * (seg + 1) as f32) / 24.0;
+            let h1 = ((seg as f32 * 0.42).sin() * 44.0 + (seg as f32 * 0.85).cos() * 24.0).abs();
+            let h2 = (((seg + 1) as f32 * 0.42).sin() * 44.0 + ((seg + 1) as f32 * 0.85).cos() * 24.0).abs();
+            self.draw_line(rt, brush, x1, ridge_y - h1, x2, ridge_y - h2, COL_RULE, 1.2);
+        }
+
+        // Ambient thermal weather particles floating across the sky
+        let phase = (snap.sample_count as f32) * 0.13;
+        for i in 0..18usize {
+            let fi = i as f32;
+            let px = vx0 + 18.0 + ((fi * 67.3 + phase * 11.0) % (iw - 36.0));
+            let py = vy0 + 38.0 + ((fi * 93.7 + phase * 23.0) % 410.0);
+            let hot = max_t >= 70.0 && i % 3 == 0;
+            self.fill_circle(rt, brush, px, py, if hot { 2.5 } else { 1.6 }, if hot { acc } else { COL_DIM });
+        }
+
+        // Floor datum line + architectural registration ticks
+        let floor_y = vy0 + vh - 66.0;
+        self.draw_hairline(rt, brush, vx0 + 12.0, floor_y, iw - 24.0, COL_RULE);
+        for t in 0..=8 {
+            let tx = vx0 + 12.0 + ((iw - 24.0) * t as f32) / 8.0;
+            self.fill_rect(rt, brush, tx, floor_y, 1.0, if t % 4 == 0 { 8.0 } else { 4.0 }, COL_DIM);
+        }
+
+        // Larger, ultra-crisp MONO-BOT pixel sprite (14px grid step) + floor shadow
+        let bx = vx0 + 114.0;
+        let by = floor_y - 112.0;
+        self.fill_round(rt, brush, bx + 12.0, floor_y - 3.0, 118.0, 6.0, 3.0, COL_TRACK);
+        // Antenna stem & glowing beacon
+        self.fill_circle(rt, brush, bx + 63.0, by - 16.0, 3.5, COL_SILVER);
+        self.fill_circle(rt, brush, bx + 63.0, by - 32.0, 5.5, if max_t >= alert_t { COL_RED } else { acc });
+        for r in 0..6 {
+            for c in 0..10 {
+                if (r == 0 || r == 5) && (c == 0 || c == 9) { continue; }
+                let visor = (r == 2 || r == 3) && (2..=7).contains(&c);
+                self.fill_circle(rt, brush, bx + c as f32 * 14.0, by + r as f32 * 14.0, 5.0, if visor { COL_BG } else { COL_WHITE });
+            }
+        }
+        // Expressive glowing pixel eyes + little feet
+        let eye_col = if max_t >= alert_t { COL_RED } else { acc };
+        self.fill_circle(rt, brush, bx + 42.0, by + 35.0, 5.2, eye_col);
+        self.fill_circle(rt, brush, bx + 84.0, by + 35.0, 5.2, eye_col);
+        self.fill_circle(rt, brush, bx + 42.0, by + 84.0, 4.5, COL_SILVER);
+        self.fill_circle(rt, brush, bx + 84.0, by + 84.0, 4.5, COL_SILVER);
+
+        // Crisp architectural telemetry callout leader above MONO-BOT
+        let call_y = by - 96.0;
+        self.draw_line(rt, brush, bx + 63.0, by - 42.0, bx + 84.0, call_y + 30.0, COL_RULE, 1.0);
+        self.stroke_round(rt, brush, bx + 16.0, call_y, 174.0, 30.0, 4.0, COL_RULE, 1.0);
+        self.fill_circle(rt, brush, bx + 28.0, call_y + 15.0, 3.5, eye_col);
+        self.draw_label(
+            rt, brush, &self.fonts.lbl14,
+            &format!("{} · {:.0}°C", mood_short, max_t),
+            bx + 38.0, call_y + 7.0, 144.0, 18.0, COL_WHITE, Align::Left, false, 1.2,
+        );
+
+        // Borderless Habitat Mood Bar (y: 774..854)
+        self.eyebrow(rt, brush, &format!("HABITAT // {}", mood_txt), mx, y0 + 772.0, 240.0, mood_col, Align::Left);
+        self.eyebrow(rt, brush, &format!("{:.0}% LOAD", p_frac * 100.0), mx + 240.0, y0 + 772.0, iw - 240.0, COL_SILVER, Align::Right);
+        self.capsule_bar(rt, brush, mx, y0 + 808.0, iw, 6.0, p_frac * 100.0, if max_t >= alert_t { COL_RED } else { acc });
+        self.draw_hairline(rt, brush, mx, y0 + 860.0, iw, COL_RULE);
+
+        // ======================== 02 POLAR ORBITAL WATTAGE CORE (y: 888..1658) ========================
+        self.draw_label(rt, brush, &self.fonts.lbl14, "02", mx, y0 + 888.0, 30.0, 20.0, acc, Align::Left, false, 1.0);
+        self.eyebrow(rt, brush, "WATTAGE CORE // POLAR", mx + 30.0, y0 + 888.0, 220.0, COL_MUTED, Align::Left);
+        self.eyebrow(rt, brush, "TAP SHOCKWAVE", mx + 240.0, y0 + 888.0, iw - 240.0, COL_DIM, Align::Right);
+
+        let rcx = LOGICAL_W * 0.5;
+        let rcy = y0 + 1280.0;
+        // 3 concentric precision astrolabe circles
+        for (rad, col) in [(64.0f32, COL_RULE), (120.0, COL_RULE), (174.0, COL_RULE_DIM)] {
+            self.stroke_round(rt, brush, rcx - rad, rcy - rad, rad * 2.0, rad * 2.0, rad, col, 1.0);
+        }
+        // 12 azimuth spokes (30 deg) + 72 outer compass ticks
+        for i in 0..12 {
+            let ang = (i as f32) * std::f32::consts::TAU / 12.0;
+            self.draw_line(
+                rt, brush,
+                rcx + ang.cos() * 64.0, rcy + ang.sin() * 64.0,
+                rcx + ang.cos() * 174.0, rcy + ang.sin() * 174.0,
+                COL_RULE_DIM, 1.0,
+            );
+        }
+        for i in 0..72 {
+            let ang = (i as f32) * std::f32::consts::TAU / 72.0;
+            let major = i % 6 == 0;
+            let r0 = if major { 166.0 } else { 170.0 };
+            self.draw_line(
+                rt, brush,
+                rcx + ang.cos() * r0, rcy + ang.sin() * r0,
+                rcx + ang.cos() * 178.0, rcy + ang.sin() * 178.0,
+                if major { COL_SILVER } else { COL_RULE }, 1.0,
+            );
+        }
+        // Cardinal degree stamps
+        self.draw_text(rt, brush, &self.fonts.f14, "000°", rcx - 24.0, rcy - 204.0, 48.0, 18.0, COL_DIM, Align::Center, false);
+        self.draw_text(rt, brush, &self.fonts.f14, "180°", rcx - 24.0, rcy + 188.0, 48.0, 18.0, COL_DIM, Align::Center, false);
+
+        // Orbiting energy particles + subtle velocity tails
+        for i in 0..38usize {
+            let fi = i as f32;
+            let orbit = 78.0 + ((fi * 29.7) % 90.0);
+            let ang = fi * 2.39996 + phase * (0.35 + p_frac * 0.9);
+            let px = rcx + ang.cos() * orbit;
+            let py = rcy + ang.sin() * orbit;
+            let tx = rcx + (ang - 0.08).cos() * orbit;
+            let ty = rcy + (ang - 0.08).sin() * orbit;
+            let hot = i % 4 == 0;
+            let col = if hot { acc } else if i % 2 == 0 { COL_WHITE } else { COL_SILVER };
+            self.draw_line(rt, brush, tx, ty, px, py, with_alpha(col, 0.45), 1.5);
+            self.fill_circle(rt, brush, px, py, if hot { 3.8 } else { 2.5 }, col);
+        }
+
+        // Central Live Wattage Core Readout inside inner ring
+        self.fill_circle(rt, brush, rcx, rcy, 58.0, COL_BG);
+        self.stroke_round(rt, brush, rcx - 58.0, rcy - 58.0, 116.0, 116.0, 58.0, acc, 1.5);
+        self.draw_text(rt, brush, &self.fonts.f44, &format!("{:.0}", tw), rcx - 54.0, rcy - 30.0, 108.0, 48.0, COL_WHITE, Align::Center, false);
+        self.eyebrow(rt, brush, "WATTS", rcx - 44.0, rcy + 20.0, 88.0, acc, Align::Center);
+
+        // ======================== 03 BORDERLESS SWISS TELEMETRY FOOTER ========================
+        self.draw_swiss_telemetry_strip(rt, brush, snap, y0 + 1680.0, acc);
+    }
+
+    fn draw_gallery(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        snap: &RenderSnapshot,
+    ) {
+        // Mondaine Swiss Railway Analog Clock + Monumental Digital + 35mm Leica Contact-Sheet Filmstrip
+        let acc = accent_col(snap);
+        let mx = 32.0;
+        let iw = LOGICAL_W - mx * 2.0; // 376
+        let y0 = HEADER_H;
+
+        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st); }
+        const WDAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+        const MONS: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+        let date_str = format!(
+            "{} · {} {:02} · {:04}",
+            WDAYS[(st.wDayOfWeek as usize) % 7],
+            MONS[((st.wMonth as usize).saturating_sub(1)) % 12],
+            st.wDay,
+            st.wYear
+        );
+
+        // ======================== 01 MONDAINE SWISS RAILWAY ANALOG DIAL (y: 26..560) ========================
+        self.draw_label(rt, brush, &self.fonts.lbl14, "01", mx, y0 + 26.0, 30.0, 20.0, acc, Align::Left, false, 1.0);
+        self.eyebrow(rt, brush, "CHRONOMETER", mx + 30.0, y0 + 26.0, 150.0, COL_MUTED, Align::Left);
+        self.eyebrow(rt, brush, &date_str, mx + 170.0, y0 + 26.0, iw - 170.0, COL_SILVER, Align::Right);
+
+        let dcx = LOGICAL_W * 0.5;
+        let dcy = y0 + 296.0;
+        let dr = 178.0;
+        // Crisp chapter ring
+        self.stroke_round(rt, brush, dcx - dr, dcy - dr, dr * 2.0, dr * 2.0, dr, COL_RULE, 1.5);
+        self.stroke_round(rt, brush, dcx - 144.0, dcy - 144.0, 288.0, 288.0, 144.0, COL_RULE_DIM, 1.0);
+
+        // 60 minute ticks + 12 bold Swiss Railway hour batons
+        for i in 0..60 {
+            let ang = (i as f32) * std::f32::consts::TAU / 60.0 - std::f32::consts::FRAC_PI_2;
+            let is_hour = i % 5 == 0;
+            let r_out = dr - 8.0;
+            let r_in = if i == 0 { dr - 34.0 } else if is_hour { dr - 28.0 } else { dr - 16.0 };
+            let w = if is_hour { 4.2 } else { 1.4 };
+            let col = if i == 0 { acc } else if is_hour { COL_WHITE } else { COL_MUTED };
+            self.draw_line(
+                rt, brush,
+                dcx + ang.cos() * r_in, dcy + ang.sin() * r_in,
+                dcx + ang.cos() * r_out, dcy + ang.sin() * r_out,
+                col, w,
+            );
+        }
+
+        // Hour, Minute, and Iconic Mondaine Red Lollipop Second Hand
+        let h_ang = (((st.wHour % 12) as f32 + st.wMinute as f32 / 60.0) / 12.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+        let m_ang = ((st.wMinute as f32 + st.wSecond as f32 / 60.0) / 60.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+        let s_ang = (st.wSecond as f32 / 60.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+
+        // Hour hand (architectural blunt baton)
+        self.draw_line(
+            rt, brush,
+            dcx - h_ang.cos() * 20.0, dcy - h_ang.sin() * 20.0,
+            dcx + h_ang.cos() * 98.0, dcy + h_ang.sin() * 98.0,
+            COL_WHITE, 7.0,
+        );
+        // Minute hand (long sleek baton)
+        self.draw_line(
+            rt, brush,
+            dcx - m_ang.cos() * 24.0, dcy - m_ang.sin() * 24.0,
+            dcx + m_ang.cos() * 144.0, dcy + m_ang.sin() * 144.0,
+            COL_WHITE, 4.5,
+        );
+        // Sweeping Mondaine Lollipop Second Hand (Leica Red / Accent)
+        self.draw_line(
+            rt, brush,
+            dcx - s_ang.cos() * 34.0, dcy - s_ang.sin() * 34.0,
+            dcx + s_ang.cos() * 136.0, dcy + s_ang.sin() * 136.0,
+            acc, 2.2,
+        );
+        self.fill_circle(rt, brush, dcx + s_ang.cos() * 124.0, dcy + s_ang.sin() * 124.0, 9.0, acc);
+        self.fill_circle(rt, brush, dcx, dcy, 6.0, acc);
+        self.fill_circle(rt, brush, dcx, dcy, 2.5, COL_BG);
+
+        self.draw_hairline(rt, brush, mx, y0 + 530.0, iw, COL_RULE);
+
+        // ======================== 02 MONUMENTAL DIGITAL TIME & VERNIER (y: 556..888) ========================
+        self.draw_label(rt, brush, &self.fonts.lbl14, "02", mx, y0 + 556.0, 30.0, 20.0, acc, Align::Left, false, 1.0);
+        self.eyebrow(rt, brush, "DIGITAL SYNC // 24H", mx + 30.0, y0 + 556.0, 220.0, COL_MUTED, Align::Left);
+        self.draw_text(rt, brush, &self.fonts.f20, &format!(":{:02}", st.wSecond), mx + 260.0, y0 + 552.0, iw - 260.0, 28.0, acc, Align::Right, false);
+
+        // Giant edge-to-edge Swiss numerals
+        let hm = format!("{:02}:{:02}", st.wHour, st.wMinute);
+        self.draw_text(rt, brush, &self.fonts.f144, &hm, mx - 8.0, y0 + 596.0, iw + 16.0, 166.0, COL_WHITE, Align::Center, false);
+
+        // 60-tick precision linear seconds vernier ruler
+        let vy = y0 + 826.0;
+        for i in 0..60 {
+            let tx = mx + (iw * i as f32) / 59.0;
+            let is_cur = i == st.wSecond as i32;
+            let is_lit = i <= st.wSecond as i32;
+            let major = i % 5 == 0;
+            let th = if is_cur { 28.0 } else if major { 18.0 } else { 10.0 };
+            let tw = if is_cur { 3.5 } else if major { 1.8 } else { 1.0 };
+            let c = if is_cur { acc } else if is_lit { COL_WHITE } else { COL_RULE };
+            self.fill_rect(rt, brush, tx - tw * 0.5, vy - th, tw, th, c);
+        }
+        self.draw_text(rt, brush, &self.fonts.f14, "00", mx, vy + 10.0, 32.0, 20.0, COL_DIM, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f14, "15", mx + iw * 0.25 - 16.0, vy + 10.0, 32.0, 20.0, COL_DIM, Align::Center, false);
+        self.draw_text(rt, brush, &self.fonts.f14, "30", mx + iw * 0.50 - 16.0, vy + 10.0, 32.0, 20.0, COL_DIM, Align::Center, false);
+        self.draw_text(rt, brush, &self.fonts.f14, "45", mx + iw * 0.75 - 16.0, vy + 10.0, 32.0, 20.0, COL_DIM, Align::Center, false);
+        self.draw_text(rt, brush, &self.fonts.f14, "59", mx + iw - 32.0, vy + 10.0, 32.0, 20.0, COL_DIM, Align::Right, false);
+
+        self.draw_hairline(rt, brush, mx, y0 + 886.0, iw, COL_RULE);
+
+        // ======================== 03 35MM LEICA CONTACT-SHEET FILMSTRIP (y: 914..1658) ========================
+        self.draw_label(rt, brush, &self.fonts.lbl14, "03", mx, y0 + 914.0, 30.0, 20.0, acc, Align::Left, false, 1.0);
+        self.eyebrow(rt, brush, "7MB FLASH // 35MM FILMSTRIP", mx + 30.0, y0 + 914.0, 240.0, COL_MUTED, Align::Left);
+        self.eyebrow(rt, brush, "0 / 10", mx + 270.0, y0 + 914.0, iw - 270.0, COL_SILVER, Align::Right);
+
+        // Two authentic 35mm contact-sheet filmstrips (5 frames each)
+        for row in 0..2usize {
+            let sy = y0 + 972.0 + row as f32 * 294.0;
+            // Top & bottom film rails with precision sprocket holes
+            self.draw_hairline(rt, brush, mx, sy, iw, COL_RULE);
+            self.draw_hairline(rt, brush, mx, sy + 244.0, iw, COL_RULE);
+            for sp in 0..16 {
+                let sx = mx + 6.0 + sp as f32 * 23.4;
+                self.fill_round(rt, brush, sx, sy + 7.0, 10.0, 7.0, 1.5, COL_TRACK);
+                self.fill_round(rt, brush, sx, sy + 230.0, 10.0, 7.0, 1.5, COL_TRACK);
+            }
+            for col in 0..5usize {
+                let idx = row * 5 + col;
+                let fx = mx + col as f32 * 76.0;
+                let fy = sy + 24.0;
+                let fw = 70.0;
+                let fh = 196.0;
+                self.stroke_rect(rt, brush, fx, fy, fw, fh, COL_RULE, 1.0);
+                // Subtle viewfinder crosshair in empty film frame
+                self.draw_line(rt, brush, fx + fw * 0.5 - 6.0, fy + fh * 0.5, fx + fw * 0.5 + 6.0, fy + fh * 0.5, COL_RULE_DIM, 1.0);
+                self.draw_line(rt, brush, fx + fw * 0.5, fy + fh * 0.5 - 6.0, fx + fw * 0.5, fy + fh * 0.5 + 6.0, COL_RULE_DIM, 1.0);
+                self.draw_text(rt, brush, &self.fonts.f14, &format!("{:02}A", idx + 1), fx, fy + 16.0, fw, 20.0, COL_DIM, Align::Center, false);
+                self.fill_circle(rt, brush, fx + fw * 0.5, fy + fh - 20.0, 3.0, COL_TRACK);
+            }
+        }
+        self.eyebrow(rt, brush, "DRAG JPG / PNG / GIF INTO MONOLITH STUDIO", mx, y0 + 1592.0, iw, COL_DIM, Align::Center);
+
+        // ======================== 04 BORDERLESS SWISS TELEMETRY FOOTER ========================
+        self.draw_swiss_telemetry_strip(rt, brush, snap, y0 + 1680.0, acc);
+    }
+
+    #[allow(dead_code)]
+    fn draw_mode_placeholder(
+        &self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        snap: &RenderSnapshot,
+        mode_idx: u8,
+    ) {
+        let slot = (mode_idx.saturating_sub(2) as usize).min(2);
+        let acc = accent_col(snap);
+        let mx = 28.0;
+        let iw = LOGICAL_W - mx * 2.0;
+        let y0 = HEADER_H;
+        let nums = ["03", "04", "05"];
+        let eyebrows = [
+            "MODULE 03 // STORAGE 7MB FAT",
+            "MODULE 04 // BIDIRECTIONAL $ACT",
+            "MODULE 05 // 400MHZ LOCAL 60HZ",
+        ];
+        let titles = ["GALLERY", "MACRO PAD", "PIXEL LIFE"];
+        let subs = [
+            "CUSTOM POSTERS & FLIP CLOCK",
+            "2x5 TACTILE DESKTOP DECK",
+            "THERMAL-DRIVEN PARTICLE WORLD",
+        ];
+
+        self.eyebrow(rt, brush, eyebrows[slot], mx, y0 + 40.0, iw, COL_MUTED, Align::Left);
+        self.draw_text(rt, brush, &self.fonts.f144, nums[slot], mx - 4.0, y0 + 104.0, iw, 150.0, COL_WHITE, Align::Left, false);
+        self.fill_rect(rt, brush, mx, y0 + 286.0, 64.0, 4.0, acc);
+        self.draw_text(rt, brush, &self.fonts.f44, titles[slot], mx, y0 + 318.0, iw, 54.0, COL_WHITE, Align::Left, false);
+        self.draw_text(rt, brush, &self.fonts.f16, subs[slot], mx, y0 + 386.0, iw, 26.0, COL_SILVER, Align::Left, false);
+        self.draw_hairline(rt, brush, mx, y0 + 444.0, iw, COL_RULE);
+
+        self.eyebrow(rt, brush, "MONOLITH OS v4.0 // READY FOR MODULE", mx, y0 + 1690.0, iw, COL_DIM, Align::Left);
+        self.draw_hairline(rt, brush, mx, y0 + 1732.0, iw, COL_RULE);
+        let foot = format!(
+            "CPU {:.0}C   GPU {:.0}C   {:.0}W",
+            snap.smooth.cpu_temp,
+            snap.smooth.gpu_temp,
+            snap.smooth.cpu_power_w + snap.smooth.gpu_power_w
+        );
+        self.draw_text(rt, brush, &self.fonts.f16, &foot, mx, y0 + 1762.0, iw, 24.0, COL_MUTED, Align::Left, false);
+    }
+
+    #[allow(dead_code)]
     fn draw_control(
         &self,
         rt: &ID2D1RenderTarget,
@@ -2000,11 +2881,19 @@ mod tests {
                 active_face:0,brightness:70,accent_rgb:0xff2211,light_theme:false,cpu_alert_c:82.0,gpu_alert_c:82.0,
                 cpu_short:"CPU".into(),cpu_full:"CPU".into(),gpu_short:"GPU".into(),gpu_full:"GPU".into(),
                 demo_mode:false,has_data:true,cpu_source:"PawnIO 需要管理员权限".into(),gpu_source:"显卡设备驱动暂时不可用".into(),
-                usb_port:None,sample_count:2
+                usb_port:None,sample_count:2,
+                audio: Default::default(),
+                pad: Default::default(),
             };
             for light in [false, true] {
                 snap.light_theme = light;
-                for page in 0..5 {
+                for face in 0..4 {
+                    snap.page = 0;
+                    snap.active_face = face;
+                    assert!(r.render(hwnd, 216, 943, &snap, false));
+                    assert!(!r.render(hwnd, 216, 943, &snap, false));
+                }
+                for page in 1..5 {
                     snap.page = page;
                     assert!(r.render(hwnd, 216, 943, &snap, false));
                     assert!(!r.render(hwnd, 216, 943, &snap, false));
@@ -2036,11 +2925,13 @@ mod tests {
             demo_mode: false, has_data: true,
             cpu_source: "PAWNIO ZEN5".into(), gpu_source: "AMD ADL2".into(),
             usb_port: Some("COM7".into()), sample_count: 4821,
+            audio: Default::default(),
+            pad: Default::default(),
         }
     }
 
-    /// Design-review harness: renders every page to PNG at native 440x1920 and at the
-    /// real desktop widget size. `cargo test export_ui_preview -- --ignored --nocapture`
+    /// Design-review harness: renders all 5 Monolith OS v4.0 modes + Light Theme + a horizontal
+    /// 6-panel showcase contact sheet PNG. `cargo test export_ui_preview -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn export_ui_preview() {
@@ -2049,52 +2940,160 @@ mod tests {
         use windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_TYPE_DEFAULT;
         let dir = std::env::var("UI_PREVIEW_DIR").unwrap_or_else(|_| "target/ui-preview".into());
         std::fs::create_dir_all(&dir).unwrap();
+
+        let make_rich_audio = || {
+            let mut bands = [0u8; 32];
+            for (i, b) in bands.iter_mut().enumerate() {
+                let x = i as f32 / 31.0;
+                let v = (0.85 * (-x * 1.1).exp() + 0.35 * (x * 9.0).sin().abs()).clamp(0.08, 1.0);
+                *b = (v * 35.0).round() as u8;
+            }
+            // Synthesize a rich geometric Bauhaus/Leica demo album cover (144x144 BGRA)
+            let mut bgra = vec![0u8; 144 * 144 * 4];
+            for y in 0..144usize {
+                for x in 0..144usize {
+                    let dx = x as f32 - 72.0;
+                    let dy = y as f32 - 72.0;
+                    let r = (dx * dx + dy * dy).sqrt();
+                    let idx = (y * 144 + x) * 4;
+                    let (rr, gg, bb) = if r < 18.0 {
+                        (229u8, 37u8, 33u8) // Leica Red core
+                    } else if r < 52.0 && ((r as i32) % 8 < 2) {
+                        (42, 45, 52)
+                    } else if r < 56.0 {
+                        (22, 24, 29)
+                    } else {
+                        ((18.0 + (y as f32 / 144.0) * 18.0) as u8, 20, 26)
+                    };
+                    bgra[idx] = bb;
+                    bgra[idx + 1] = gg;
+                    bgra[idx + 2] = rr;
+                    bgra[idx + 3] = 255;
+                }
+            }
+            crate::audio_engine::AudioTelemetry {
+                live: true,
+                bands,
+                peak_l: 82,
+                peak_r: 76,
+                volume_pct: 68,
+                muted: false,
+                playing: true,
+                pos_sec: 94,
+                dur_sec: 226,
+                title: "夜曲 · Nocturne".into(),
+                artist: "周杰伦 · Jay Chou".into(),
+                source: "NETEASE".into(),
+                cover_bgra: Some(std::sync::Arc::from(bgra)),
+                cover_ver: 1,
+            }
+        };
+
+        let make_rich_pad = || crate::macro_pad::PadState {
+            mic_muted: true,
+            high_perf: true,
+            audio_out: "HEADSET".into(),
+            profile: 0,
+        };
+
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
             let r = MonolithRenderer::new().unwrap();
-            let cases: [(&str, u8, bool); 7] = [
-                ("p0", 0, true), ("p0idle", 0, false), ("p1", 1, true), ("p2", 2, true), ("p2idle", 2, false), ("p3", 3, false), ("p4", 4, true),
-            ];
-            for (w, h) in [(440u32, 1920u32), (240, 1047)] {
-                for (name, page, fps) in cases {
-                    let snap = preview_snapshot(page, fps);
-                    let bmp = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand).unwrap();
-                    let props = D2D1_RENDER_TARGET_PROPERTIES {
-                        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                        dpiX: 96.0, dpiY: 96.0, ..Default::default()
-                    };
-                    let rt = r.d2d.CreateWicBitmapRenderTarget(&bmp, &props).unwrap();
-                    rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                    rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                    let brush = rt.CreateSolidColorBrush(&COL_WHITE, None).unwrap();
-                    let s = (w as f32 / LOGICAL_W).min(h as f32 / LOGICAL_H);
-                    rt.BeginDraw();
-                    rt.SetTransform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 });
-                    r.draw_frame(&rt, &brush, &snap, true, (0.0, LOGICAL_H));
-                    rt.EndDraw(None, None).unwrap();
 
-                    let path = format!("{}/{}_{}.png", dir, name, w);
-                    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-                    let stream = wic.CreateStream().unwrap();
-                    stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), 0x4000_0000).unwrap();
-                    let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).unwrap();
-                    enc.Initialize(&stream, WICBitmapEncoderNoCache).unwrap();
-                    let mut frame = None;
-                    enc.CreateNewFrame(&mut frame, std::ptr::null_mut()).unwrap();
-                    let frame = frame.unwrap();
-                    frame.Initialize(None).unwrap();
-                    frame.SetSize(w, h).unwrap();
-                    let mut fmt = GUID_WICPixelFormat32bppPBGRA;
-                    frame.SetPixelFormat(&mut fmt).unwrap();
-                    frame.WriteSource(&bmp, std::ptr::null()).unwrap();
-                    frame.Commit().unwrap();
-                    enc.Commit().unwrap();
-                    println!("wrote {path}");
-                }
+            // 6 showcase panels: MON(SWISS), MON(AVIONICS), AUD(DARK+CJK+COVER), GAL(FLIP), PAD(KEYS), LIF(MONO-BOT) + AUD(LIGHT)
+            let panels: Vec<(&str, RenderSnapshot)> = vec![
+                ("01_mon_swiss", { let mut s = preview_snapshot(0, true); s.active_face = 0; s }),
+                ("02_aud_dark", { let mut s = preview_snapshot(1, true); s.audio = make_rich_audio(); s }),
+                ("03_gal_flip", preview_snapshot(2, false)),
+                ("04_pad_keys", { let mut s = preview_snapshot(3, false); s.pad = make_rich_pad(); s }),
+                ("05_lif_bot", preview_snapshot(4, true)),
+                ("06_aud_light", { let mut s = preview_snapshot(1, true); s.light_theme = true; s.audio = make_rich_audio(); s }),
+            ];
+
+            let pw = 240u32;
+            let ph = 1047u32;
+            let gap = 20u32;
+            let pad_x = 24u32;
+            let pad_y = 24u32;
+            let sheet_w = pad_x * 2 + (panels.len() as u32) * pw + ((panels.len() as u32 - 1) * gap);
+            let sheet_h = pad_y * 2 + ph;
+            let sheet_bmp = wic.CreateBitmap(sheet_w, sheet_h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand).unwrap();
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0, dpiY: 96.0, ..Default::default()
+            };
+            let sheet_rt = r.d2d.CreateWicBitmapRenderTarget(&sheet_bmp, &props).unwrap();
+            sheet_rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            sheet_rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let sheet_brush = sheet_rt.CreateSolidColorBrush(&COL_WHITE, None).unwrap();
+            sheet_rt.BeginDraw();
+            sheet_rt.Clear(Some(&D2D1_COLOR_F { r: 0.06, g: 0.065, b: 0.08, a: 1.0 }));
+            let scale = pw as f32 / LOGICAL_W;
+            for (idx, (name, snap)) in panels.iter().enumerate() {
+                let ox = pad_x as f32 + idx as f32 * (pw + gap) as f32;
+                let oy = pad_y as f32;
+                sheet_rt.SetTransform(&Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: ox, M32: oy });
+                let clip_rc = D2D_RECT_F { left: 0.0, top: 0.0, right: LOGICAL_W, bottom: LOGICAL_H };
+                sheet_rt.PushAxisAlignedClip(&clip_rc, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+                r.draw_frame(&sheet_rt, &sheet_brush, snap, true, (0.0, LOGICAL_H));
+                sheet_rt.PopAxisAlignedClip();
+
+                // Also export individual crisp panel PNG
+                let bmp = wic.CreateBitmap(440, 1920, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand).unwrap();
+                let rt = r.d2d.CreateWicBitmapRenderTarget(&bmp, &props).unwrap();
+                rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                let brush = rt.CreateSolidColorBrush(&COL_WHITE, None).unwrap();
+                rt.BeginDraw();
+                rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
+                r.draw_frame(&rt, &brush, snap, true, (0.0, LOGICAL_H));
+                rt.EndDraw(None, None).unwrap();
+                let path = format!("{}/{}.png", dir, name);
+                let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+                let stream = wic.CreateStream().unwrap();
+                stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), 0x4000_0000).unwrap();
+                let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).unwrap();
+                enc.Initialize(&stream, WICBitmapEncoderNoCache).unwrap();
+                let mut frame = None;
+                enc.CreateNewFrame(&mut frame, std::ptr::null_mut()).unwrap();
+                let frame = frame.unwrap();
+                frame.Initialize(None).unwrap();
+                frame.SetSize(440, 1920).unwrap();
+                let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+                frame.SetPixelFormat(&mut fmt).unwrap();
+                frame.WriteSource(&bmp, std::ptr::null()).unwrap();
+                frame.Commit().unwrap();
+                enc.Commit().unwrap();
+                println!("wrote {path}");
             }
-            // COM objects must be released before the apartment is torn down.
+            sheet_rt.EndDraw(None, None).unwrap();
+
+            let sheet_path = format!("{}/monolith_v4_showcase.png", dir);
+            let wide: Vec<u16> = sheet_path.encode_utf16().chain(std::iter::once(0)).collect();
+            let stream = wic.CreateStream().unwrap();
+            stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), 0x4000_0000).unwrap();
+            let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).unwrap();
+            enc.Initialize(&stream, WICBitmapEncoderNoCache).unwrap();
+            let mut frame = None;
+            enc.CreateNewFrame(&mut frame, std::ptr::null_mut()).unwrap();
+            let frame = frame.unwrap();
+            frame.Initialize(None).unwrap();
+            frame.SetSize(sheet_w, sheet_h).unwrap();
+            let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+            frame.SetPixelFormat(&mut fmt).unwrap();
+            frame.WriteSource(&sheet_bmp, std::ptr::null()).unwrap();
+            frame.Commit().unwrap();
+            enc.Commit().unwrap();
+            println!("wrote {sheet_path}");
+
+            drop(frame);
+            drop(enc);
+            drop(stream);
+            drop(sheet_brush);
+            drop(sheet_rt);
+            drop(sheet_bmp);
             drop(r);
             drop(wic);
             CoUninitialize();
@@ -2103,7 +3102,8 @@ mod tests {
 
     #[test]
     fn matrix_dirty_bands_skip_subpixel_jitter_and_equalizers_on_power_tick() {
-        let base = preview_snapshot(2, false);
+        let mut base = preview_snapshot(0, false);
+        base.active_face = 2;
         // 1) Sub-watt float jitter that rounds to the same displayed watt produces zero dirty bands
         let mut jitter = base.clone();
         jitter.smooth.cpu_power_w += 0.18;

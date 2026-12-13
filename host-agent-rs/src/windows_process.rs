@@ -119,16 +119,20 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
-pub fn sha256_file_hex(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let digest = sha256_bytes(&bytes);
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let digest = sha256_bytes(bytes);
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(64);
     for b in digest {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0xF) as usize] as char);
     }
-    Some(out)
+    out
+}
+
+pub fn sha256_file_hex(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(sha256_bytes_hex(&bytes))
 }
 
 pub fn encode_powershell_utf16_b64(script: &str) -> String {

@@ -110,7 +110,11 @@ const CMD_PAGE_0: usize = 2000;
 const CMD_PAGE_1: usize = 2001;
 const CMD_PAGE_2: usize = 2002;
 const CMD_PAGE_3: usize = 2003;
-const CMD_PAGE_4: usize = 2004;
+const CMD_MODE_0: usize = 2005;
+const CMD_MODE_1: usize = 2006;
+const CMD_MODE_2: usize = 2007;
+const CMD_MODE_3: usize = 2008;
+const CMD_MODE_4: usize = 2009;
 const CMD_BRIGHT_15: usize = 2010;
 const CMD_BRIGHT_45: usize = 2011;
 const CMD_BRIGHT_75: usize = 2012;
@@ -123,11 +127,15 @@ const CMD_QUIT: usize = 2099;
 
 pub enum ControlCmd {
     SetPage(u8),
+    SetMode(u8),
     SetBrightness(u8),
     SetTheme(u32, u8, u8),
     SetLightTheme(bool),
     SetRot180(bool),
-    DeviceStateSync { page: u8, brightness: u8, light_theme: bool, rot180: bool },
+    DeviceStateSync { face: u8, mode: Option<u8>, brightness: u8, light_theme: bool, rot180: bool },
+    DeviceAction(String),
+    SetAutoPilot(bool),
+    SetPadProfile(u8),
     SetDemo(bool),
     RescanUsb,
     UsbDeviceChanged,
@@ -168,6 +176,9 @@ pub struct SharedState {
     pub widget_click_through: bool,
     pub widget_page: u8,
     pub widget_active_face: u8,
+    pub device_mode: u8,
+    pub audio: crate::audio_engine::AudioTelemetry,
+    pub pad: crate::macro_pad::PadState,
     pub widget_brightness: u8,
     pub widget_opacity: u8,
     pub accent_rgb: u32,
@@ -179,6 +190,9 @@ pub struct SharedState {
     pub taskbar_style: u8,
     pub taskbar_compact: bool,
     pub taskbar_hide_fullscreen: bool,
+    pub auto_pilot: bool,
+    pub auto_pilot_scene: Arc<str>,
+    pub pad_profile: u8,
 }
 
 impl Default for SharedState {
@@ -206,6 +220,9 @@ impl Default for SharedState {
             widget_click_through: false,
             widget_page: 0,
             widget_active_face: 0,
+            device_mode: 0,
+            audio: crate::audio_engine::AudioTelemetry::default(),
+            pad: crate::macro_pad::PadState::default(),
             widget_brightness: 100,
             widget_opacity: 100,
             accent_rgb: 0xE52521,
@@ -217,6 +234,9 @@ impl Default for SharedState {
             taskbar_style: 0,
             taskbar_compact: false,
             taskbar_hide_fullscreen: true,
+            auto_pilot: false,
+            auto_pilot_scene: Arc::from("MANUAL"),
+            pad_profile: 0,
         }
     }
 }
@@ -590,16 +610,24 @@ unsafe fn show_context_menu(hwnd: HWND) {
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
-    // Submenu: Switch Watchface / Page
+    // Submenu: Switch Mode (5-Mode Dock)
+    let mode_menu = CreatePopupMenu();
+    let m_flag = |m: u8| if st.device_mode == m { MF_STRING | MF_CHECKED } else { MF_STRING };
+    AppendMenuW(mode_menu, m_flag(0), CMD_MODE_0, to_wide("01 · 硬件监控 (MON)").as_ptr());
+    AppendMenuW(mode_menu, m_flag(1), CMD_MODE_1, to_wide("02 · 声学频谱 + Hi-Fi (AUD)").as_ptr());
+    AppendMenuW(mode_menu, m_flag(2), CMD_MODE_2, to_wide("03 · 艺术画廊 (GAL)").as_ptr());
+    AppendMenuW(mode_menu, m_flag(3), CMD_MODE_3, to_wide("04 · 工业按键 (PAD)").as_ptr());
+    AppendMenuW(mode_menu, m_flag(4), CMD_MODE_4, to_wide("05 · 像素生态 (LIF)").as_ptr());
+    AppendMenuW(menu, MF_POPUP, mode_menu as usize, to_wide("切换功能模态 (Dock)").as_ptr());
+
+    // Submenu: Switch Monitor Watchface
     let page_menu = CreatePopupMenu();
-    let p_flag = |p: u8| if st.widget_page == p { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let p_flag = |p: u8| if st.widget_active_face == p { MF_STRING | MF_CHECKED } else { MF_STRING };
     AppendMenuW(page_menu, p_flag(0), CMD_PAGE_0, to_wide("01 · 瑞士印刷 (SWISS)").as_ptr());
     AppendMenuW(page_menu, p_flag(1), CMD_PAGE_1, to_wide("02 · 博朗游标 (BRAUN)").as_ptr());
     AppendMenuW(page_menu, p_flag(2), CMD_PAGE_2, to_wide("03 · 点阵先锋 (MATRIX)").as_ptr());
     AppendMenuW(page_menu, p_flag(3), CMD_PAGE_3, to_wide("04 · 航电光轴 (AVIONICS)").as_ptr());
-    AppendMenuW(page_menu, MF_SEPARATOR, 0, ptr::null());
-    AppendMenuW(page_menu, p_flag(4), CMD_PAGE_4, to_wide("05 · 亮度与控制 (CONTROL)").as_ptr());
-    AppendMenuW(menu, MF_POPUP, page_menu as usize, to_wide("切换副屏表盘").as_ptr());
+    AppendMenuW(menu, MF_POPUP, page_menu as usize, to_wide("切换监控表盘 (MON)").as_ptr());
 
     // Submenu: Brightness
     let bright_menu = CreatePopupMenu();
@@ -735,7 +763,11 @@ unsafe extern "system" fn wnd_proc(
                 CMD_PAGE_1 => send_cmd(ControlCmd::SetPage(1)),
                 CMD_PAGE_2 => send_cmd(ControlCmd::SetPage(2)),
                 CMD_PAGE_3 => send_cmd(ControlCmd::SetPage(3)),
-                CMD_PAGE_4 => send_cmd(ControlCmd::SetPage(4)),
+                CMD_MODE_0 => send_cmd(ControlCmd::SetMode(0)),
+                CMD_MODE_1 => send_cmd(ControlCmd::SetMode(1)),
+                CMD_MODE_2 => send_cmd(ControlCmd::SetMode(2)),
+                CMD_MODE_3 => send_cmd(ControlCmd::SetMode(3)),
+                CMD_MODE_4 => send_cmd(ControlCmd::SetMode(4)),
                 CMD_BRIGHT_15 => send_cmd(ControlCmd::SetBrightness(15)),
                 CMD_BRIGHT_45 => send_cmd(ControlCmd::SetBrightness(45)),
                 CMD_BRIGHT_75 => send_cmd(ControlCmd::SetBrightness(75)),

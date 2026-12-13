@@ -12,8 +12,14 @@ extern "C" {
 
 typedef void (*usb_ota_reply_fn_t)(const char *text, size_t len);
 typedef void (*usb_ota_progress_fn_t)(bool active, uint8_t pct, const char *status_text);
+typedef void (*usb_ota_pre_reboot_fn_t)(void);
 
 void usb_ota_init(usb_ota_reply_fn_t reply_fn, usb_ota_progress_fn_t progress_fn);
+
+/**
+ * @brief 注册 OTA 完成、调用 esp_restart() 前的优雅卸载钩子（关背光降功耗 + 断开 USB）。
+ */
+void usb_ota_set_pre_reboot_cb(usb_ota_pre_reboot_fn_t fn);
 
 /**
  * @brief 启动 USB OTA 会话（收到校验通过的 $OTA_BEGIN,<size>,<sha256> 后调用）。

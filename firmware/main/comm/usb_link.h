@@ -18,6 +18,11 @@ esp_err_t usb_link_init(void);
  */
 void usb_link_send(const char *data, size_t len);
 
+/**
+ * @brief 软重启前冲刷 CDC 发送队列并主动断开 USB D+ 上拉，避免 Windows usbser.sys 残留句柄。
+ */
+void usb_link_prepare_reboot(void);
+
 #ifdef __cplusplus
 }
 #endif

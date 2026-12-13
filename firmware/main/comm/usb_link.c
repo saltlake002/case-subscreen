@@ -2,12 +2,17 @@
 #include "usb_link.h"
 #include "protocol.h"
 #include "usb_ota.h"
+#include "core/audio_store.h"
+#include "core/gallery_store.h"
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 #include "tinyusb_cdc_acm.h"
+#include "tusb.h"
 
 static const char *TAG = "usb_link";
 static uint8_t s_rx_buf[1024];
@@ -20,6 +25,10 @@ static void cdc_rx_callback(int itf, cdcacm_event_t *event)
            rx_size > 0) {
         if (usb_ota_is_active()) {
             usb_ota_feed_bytes(s_rx_buf, rx_size);
+        } else if (gallery_upload_is_active()) {
+            gallery_upload_feed_bytes(s_rx_buf, rx_size);
+        } else if (audio_store_rx_is_active()) {
+            audio_store_rx_feed_bytes(s_rx_buf, rx_size);
         } else {
             protocol_feed_bytes(s_rx_buf, rx_size);
         }
@@ -33,6 +42,13 @@ void usb_link_send(const char *data, size_t len)
     }
     tinyusb_cdcacm_write_queue(TINYUSB_CDC_ACM_0, (const uint8_t *)data, len);
     tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, 0);
+}
+
+void usb_link_prepare_reboot(void)
+{
+    (void)tinyusb_cdcacm_write_flush(TINYUSB_CDC_ACM_0, pdMS_TO_TICKS(150));
+    vTaskDelay(pdMS_TO_TICKS(60));
+    (void)tud_disconnect();
 }
 
 esp_err_t usb_link_init(void)

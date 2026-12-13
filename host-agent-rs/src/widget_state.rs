@@ -86,8 +86,9 @@ pub struct WidgetPrefs {
     pub x: i32,
     pub y: i32,
     pub width: i32,
-    pub page: u8,
-    pub active_face: u8,
+    pub page: u8,        // 0=MON, 1=AUD, 2=GAL, 3=PAD, 4=LIF (desktop widget mode)
+    pub mode: u8,        // 0=MON, 1=AUD, 2=GAL, 3=PAD, 4=LIF (synced dock mode)
+    pub active_face: u8, // 0=SWISS, 1=BRAUN, 2=MATRIX, 3=AVIONICS (inside MON)
     pub brightness: u8,
     pub opacity: u8, // 65..100 (%)
     pub topmost: bool,
@@ -104,6 +105,9 @@ pub struct WidgetPrefs {
     pub taskbar_compact: bool,
     pub taskbar_locked: bool,
     pub taskbar_hide_fullscreen: bool,
+    pub auto_pilot: bool,
+    pub idle_timeout_sec: u16,
+    pub pad_profile: u8, // 0=WORK, 1=GAMING, 2=CREATOR
 }
 
 impl Default for WidgetPrefs {
@@ -113,6 +117,7 @@ impl Default for WidgetPrefs {
             y: 48,
             width: 216, // 216 x 943 exact 440:1920
             page: 0,
+            mode: 0,
             active_face: 0,
             brightness: 100,
             opacity: 100,
@@ -130,6 +135,9 @@ impl Default for WidgetPrefs {
             taskbar_compact: false,
             taskbar_locked: false,
             taskbar_hide_fullscreen: true,
+            auto_pilot: false,
+            idle_timeout_sec: 180,
+            pad_profile: 0,
         }
     }
 }
@@ -201,7 +209,12 @@ impl WidgetPrefs {
                 "active_face" => {
                     if let Ok(n) = v.parse::<u8>() {
                         prefs.active_face = n.min(3);
-                        prefs.page = prefs.active_face;
+                    }
+                }
+                "mode" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        prefs.mode = n.min(4);
+                        prefs.page = prefs.mode;
                     }
                 }
                 "brightness" => {
@@ -248,6 +261,17 @@ impl WidgetPrefs {
                 "taskbar_hide_fullscreen" => {
                     prefs.taskbar_hide_fullscreen = v == "1" || v.eq_ignore_ascii_case("true")
                 }
+                "auto_pilot" => prefs.auto_pilot = v == "1" || v.eq_ignore_ascii_case("true"),
+                "idle_timeout_sec" => {
+                    if let Ok(n) = v.parse::<u16>() {
+                        prefs.idle_timeout_sec = n.clamp(30, 3600);
+                    }
+                }
+                "pad_profile" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        prefs.pad_profile = n.min(2);
+                    }
+                }
                 _ => {}
             }
         }
@@ -262,11 +286,12 @@ impl WidgetPrefs {
             fs::create_dir_all(dir)?;
         }
         let body = format!(
-            "x={}\ny={}\nwidth={}\nactive_face={}\nbrightness={}\nopacity={}\ntopmost={}\naccent_rgb={:06X}\nlight_theme={}\nrot180={}\ncpu_alert_c={}\ngpu_alert_c={}\ntaskbar_enabled={}\ntaskbar_x={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_locked={}\ntaskbar_hide_fullscreen={}\n",
+            "x={}\ny={}\nwidth={}\nactive_face={}\nmode={}\nbrightness={}\nopacity={}\ntopmost={}\naccent_rgb={:06X}\nlight_theme={}\nrot180={}\ncpu_alert_c={}\ngpu_alert_c={}\ntaskbar_enabled={}\ntaskbar_x={}\ntaskbar_style={}\ntaskbar_compact={}\ntaskbar_locked={}\ntaskbar_hide_fullscreen={}\nauto_pilot={}\nidle_timeout_sec={}\npad_profile={}\n",
             self.x,
             self.y,
             self.width,
             self.active_face.min(3),
+            self.mode.min(4),
             self.brightness.clamp(15, 100),
             self.opacity.clamp(55, 100),
             if self.topmost { 1 } else { 0 },
@@ -281,6 +306,9 @@ impl WidgetPrefs {
             if self.taskbar_compact { 1 } else { 0 },
             if self.taskbar_locked { 1 } else { 0 },
             if self.taskbar_hide_fullscreen { 1 } else { 0 },
+            if self.auto_pilot { 1 } else { 0 },
+            self.idle_timeout_sec.clamp(30, 3600),
+            self.pad_profile.min(2),
         );
         // Atomic write via sibling temp file so concurrent/crash writes never truncate widget.ini.
         let tmp = path.with_extension(format!("ini.{}.tmp",std::process::id()));
@@ -300,11 +328,39 @@ impl WidgetPrefs {
         });
     }
 
-    pub fn save_device_sync(page: u8, brightness: u8, light_theme: bool, rot180: bool) {
+    pub fn save_mode(mode: u8) {
         Self::update(|merged| {
-            if page < 4 {
-                merged.active_face = page;
-                merged.page = page;
+            merged.mode = mode.min(4);
+            merged.page = merged.mode;
+        });
+    }
+
+    pub fn save_active_face(face: u8) {
+        Self::update(|merged| {
+            merged.active_face = face.min(3);
+        });
+    }
+
+    pub fn save_auto_pilot(enabled: bool) {
+        Self::update(|merged| {
+            merged.auto_pilot = enabled;
+        });
+    }
+
+    pub fn save_pad_profile(profile: u8) {
+        Self::update(|merged| {
+            merged.pad_profile = profile.min(2);
+        });
+    }
+
+    pub fn save_device_sync(face: u8, mode: Option<u8>, brightness: u8, light_theme: bool, rot180: bool) {
+        Self::update(|merged| {
+            if face < 4 {
+                merged.active_face = face;
+            }
+            if let Some(m) = mode {
+                merged.mode = m.min(4);
+                merged.page = merged.mode;
             }
             merged.brightness = brightness.clamp(15, 100);
             merged.light_theme = light_theme;
@@ -319,6 +375,7 @@ impl WidgetPrefs {
         merged.y = self.y;
         merged.width = self.width;
         merged.active_face = self.active_face;
+        merged.mode = self.mode;
         merged.brightness = self.brightness;
         merged.opacity = self.opacity;
         merged.topmost = self.topmost;
@@ -426,6 +483,8 @@ pub struct RenderSnapshot {
     pub gpu_source: Arc<str>,
     pub usb_port: Option<Arc<str>>,
     pub sample_count: u64,
+    pub audio: crate::audio_engine::AudioTelemetry,
+    pub pad: crate::macro_pad::PadState,
 }
 
 pub struct SmoothTelemetry {

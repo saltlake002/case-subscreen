@@ -112,7 +112,43 @@ def main() -> int:
             return 5
 
         dt = time.monotonic() - t0
-        print(f"✅ USB OTA 升级成功！({final}) 用时 {dt:.2f}s，设备正在自动重启...")
+        ok_parts = final.split(",")
+        confirmed_slot = ok_parts[1].strip() if len(ok_parts) > 1 and ok_parts[1].strip() else target_slot
+        print(f"  镜像已写入 {confirmed_slot}（用时 {dt:.2f}s），等待设备优雅重启并二次验槽...")
+
+    # 5. 重启后自动重连串口发 $PING 复核实际运行槽位，防止静默回滚
+    time.sleep(1.8)
+    verify_deadline = time.monotonic() + 14.0
+    reconnected_pong = None
+    while time.monotonic() < verify_deadline:
+        try:
+            with serial.Serial(args.port, 115200, timeout=0.25, write_timeout=1.0) as ser:
+                ser.reset_input_buffer()
+                ser.write(b"$PING\n")
+                ser.flush()
+                reconnected_pong = read_line_matching(ser, ("$PONG,",), 1.5)
+                break
+        except Exception:
+            time.sleep(0.4)
+
+    if not reconnected_pong:
+        print(
+            f"[WARN] 14s 内未在 {args.port} 收到重启后的 $PONG（可能串口号变化或尚未枚举完成），请在控制中心核对运行槽位。",
+            file=sys.stderr,
+        )
+        return 7
+
+    p_parts = [p.strip() for p in reconnected_pong.split(",")]
+    booted_ver = p_parts[3] if len(p_parts) > 3 else "unknown"
+    booted_slot = p_parts[4] if len(p_parts) > 4 else ""
+    if booted_slot and booted_slot != confirmed_slot:
+        print(
+            f"[ERROR] 检测到 Bootloader 自动回滚！目标槽位 {confirmed_slot}，但重启后仍运行在 {booted_slot} ({booted_ver})！",
+            file=sys.stderr,
+        )
+        return 6
+
+    print(f"✅ USB OTA 升级并二次验槽通过！当前运行: {booted_ver} · {booted_slot or confirmed_slot}")
     return 0
 
 

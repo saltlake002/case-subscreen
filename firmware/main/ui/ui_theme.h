@@ -14,6 +14,8 @@ LV_FONT_DECLARE(font_monolith_44);
 
 typedef struct {
     uint32_t bg;
+    uint32_t surface;
+    uint32_t surface_hi;
     uint32_t rule;
     uint32_t rule_dim;
     uint32_t track;
@@ -28,8 +30,10 @@ void ui_theme_set_light(bool light);
 bool ui_theme_is_light(void);
 const ui_palette_t *ui_theme_palette(void);
 
-// 动态双主题令牌（Dark=#000000 纯黑防泛白 · Light=#FFFFFF 美术馆纸白）
+// 动态双主题令牌（Dark=#000000 纯黑防泛白 · Light=#FFFFFF 美术馆纸白，含双阶工业面板材质层次）
 #define UI_COLOR_BG             lv_color_hex(ui_theme_palette()->bg)
+#define UI_COLOR_SURFACE        lv_color_hex(ui_theme_palette()->surface)
+#define UI_COLOR_SURFACE_HI     lv_color_hex(ui_theme_palette()->surface_hi)
 #define UI_COLOR_BG_PURE        lv_color_hex(ui_theme_palette()->bg)
 #define UI_COLOR_BG_BRAUN       lv_color_hex(ui_theme_palette()->bg)
 #define UI_COLOR_BG_HUD         lv_color_hex(ui_theme_palette()->bg)
