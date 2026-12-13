@@ -271,17 +271,34 @@ void usb_ota_feed_bytes(const uint8_t *data, size_t len)
     }
 }
 
-void usb_ota_confirm_running_app(void)
+static atomic_bool s_boot_ready;
+bool usb_ota_boot_ready(void) { return atomic_load(&s_boot_ready); }
+
+bool usb_ota_finish_boot(bool healthy)
 {
     const esp_partition_t *running = esp_ota_get_running_partition();
     esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
-    if (running != NULL && esp_ota_get_state_partition(running, &state) == ESP_OK) {
-        if (state == ESP_OTA_IMG_PENDING_VERIFY) {
-            if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
-                ESP_LOGI(TAG, "新 OTA 固件 (%s) 首次启动自检通过，已确认有效（取消自动回滚）", running->label);
+    if (running == NULL) return false;
+    esp_err_t status = esp_ota_get_state_partition(running, &state);
+    // A fresh full flash can have an empty otadata partition.
+    if (status != ESP_OK && status != ESP_ERR_NOT_FOUND) {
+        ESP_LOGE(TAG, "读取启动槽位状态失败: %s", esp_err_to_name(status));
+        return false;
+    }
+    if (state == ESP_OTA_IMG_PENDING_VERIFY) {
+        if (!healthy || esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) {
+            ESP_LOGE(TAG, "OTA 自检或确认失败，尝试回滚");
+            if (esp_ota_check_rollback_is_possible()) {
+                esp_err_t err = esp_ota_mark_app_invalid_rollback_and_reboot();
+                ESP_LOGE(TAG, "回滚失败: %s", esp_err_to_name(err));
+            } else {
+                ESP_LOGE(TAG, "没有可回滚镜像，请使用 UART 恢复");
             }
+            return false;
         }
     }
+    atomic_store(&s_boot_ready, healthy);
+    return healthy;
 }
 
 const char *usb_ota_running_partition_label(void)

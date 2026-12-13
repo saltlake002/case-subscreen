@@ -43,6 +43,7 @@ const WM_W_SET_ALERTS: u32 = WM_APP + 20;
 const WM_W_WAKE: u32 = WM_APP + 21;
 const WM_W_LOCKED: u32 = WM_APP + 22;
 const WM_W_SET_LIGHT: u32 = WM_APP + 23;
+const WM_W_DIM: u32 = WM_APP + 25;
 const WM_W_SET_FACE: u32 = WM_APP + 24;
 const WM_W_QUIT: u32 = WM_APP + 19;
 
@@ -181,6 +182,11 @@ impl WidgetHandle {
             });
             sync_prefs_to_shared(&self.state, &prefs, false);
         }
+    }
+
+    pub fn set_idle_dim(&self, dim: bool) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).idle_dimmed = dim;
+        self.post_if_open(WM_W_DIM, 0, 0);
     }
 
     pub fn set_brightness(&self, pct: u8) {
@@ -345,6 +351,7 @@ struct WidgetRuntime {
     in_menu: bool,
     dirty_save_since: Option<Instant>,
     timer_active: bool,
+    session_locked: bool,
     telemetry_paint: bool,
 }
 
@@ -423,6 +430,7 @@ impl WidgetRuntime {
     }
 
     fn ensure_timer(&mut self) {
+        if self.session_locked { return; }
         if !self.timer_active {
             unsafe {
                 let _ = SetTimer(self.hwnd, TIMER_RENDER_ID, 66, None);
@@ -533,6 +541,7 @@ impl WidgetRuntime {
     }
 
     fn handle_paint_inner(&mut self) {
+        if self.session_locked { return; }
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
@@ -543,12 +552,13 @@ impl WidgetRuntime {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (hist_cpu, hist_gpu) = self.smooth.copy_history();
         let snap = RenderSnapshot {
+            clock: crate::widget_state::local_clock(),
             smooth: self.smooth.smooth,
             hist_cpu,
             hist_gpu,
             page: self.prefs.page,
             active_face: self.prefs.active_face,
-            brightness: self.prefs.brightness,
+            brightness: if st.idle_dimmed { self.prefs.brightness.min(35) } else { self.prefs.brightness },
             accent_rgb: self.prefs.accent_rgb,
             light_theme: self.prefs.light_theme,
             cpu_alert_c: self.prefs.cpu_alert_c as f32,
@@ -577,6 +587,7 @@ impl WidgetRuntime {
     }
 
     fn handle_tick(&mut self) -> bool {
+        if self.session_locked { self.sleep_timer(); return false; }
         self.flush_dirty_save_if_ready(false);
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f32();
@@ -599,8 +610,13 @@ impl WidgetRuntime {
         if !changed && !audio_changed && self.prefs.page != 1 && self.dirty_save_since.is_none() {
             // Completely settled: stop the 15Hz timer so the UI thread sleeps at 0Hz until WM_W_WAKE
             self.sleep_timer();
+            if self.visible && self.prefs.page == 2 {
+                // A clock needs a second tick even at sub-Hz telemetry rates.
+                unsafe { SetTimer(self.hwnd, TIMER_RENDER_ID, 1000, None); }
+                self.timer_active = true;
+            }
         }
-        self.visible && !self.in_menu && (changed || sample_bumped || audio_changed)
+        self.visible && !self.in_menu && (changed || sample_bumped || audio_changed || matches!(self.prefs.page, 2 | 3))
     }
 
     /// Returns `(hit_interactive_control, action)`.
@@ -1102,6 +1118,10 @@ unsafe extern "system" fn widget_wnd_proc(
             apply_win_action(hwnd, act);
             LRESULT(0)
         }
+        WM_W_DIM => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_W_LOCKED => {
             let locked = wparam.0 != 0;
             let need_inv = WIDGET_RT.with(|cell| {
@@ -1109,6 +1129,7 @@ unsafe extern "system" fn widget_wnd_proc(
                     .ok()
                     .and_then(|mut g| {
                         let rt = g.as_mut()?;
+                        rt.session_locked = locked;
                         if locked {
                             rt.sleep_timer();
                             Some(false)
@@ -1256,6 +1277,7 @@ fn run_widget_thread(
             in_menu: false,
             dirty_save_since: None,
             timer_active: true,
+            session_locked: false,
             telemetry_paint: false,
         };
         runtime.sync_shared_flags();

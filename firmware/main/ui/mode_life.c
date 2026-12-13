@@ -687,10 +687,9 @@ void mode_life_tick(float dt_sec, const telemetry_snapshot_t *tel)
                             ? tel->smooth.cpu_temp
                             : tel->smooth.gpu_temp;
     s_last_max_t = max_t;
-    const float alert_t = (float)((tel->cpu_alert_c < tel->gpu_alert_c) ? tel->cpu_alert_c : tel->gpu_alert_c);
     s_last_power_w = tel->smooth.cpu_power_w + tel->smooth.gpu_power_w;
 
-    if (max_t >= alert_t) s_mood = MOOD_ALERT;
+    if (telemetry_hot(tel)) s_mood = MOOD_ALERT;
     else if (max_t >= 72.0f) s_mood = MOOD_HOT;
     else if (max_t >= 52.0f || s_last_power_w >= 120.0f) s_mood = MOOD_ACTIVE;
     else s_mood = MOOD_CHILL;
@@ -848,15 +847,15 @@ void mode_life_update(const telemetry_snapshot_t *tel)
                           (s_mood == MOOD_ALERT) ? UI_COLOR_RED : accent);
 
     char lbuf[20], wbuf[12], cbuf[12], gbuf[12];
-    snprintf(lbuf, sizeof(lbuf), "%d%% LOAD", (int)lroundf(cl * 100.0f));
+    TEL_FORMAT(lbuf, &tel->smooth, TEL_POWER, "%d%% LOAD", (int)lroundf(cl * 100.0f));
     ui_label_set_text_if_changed(s_ui.load_lbl, lbuf);
 
-    snprintf(wbuf, sizeof(wbuf), "%d", (int)lroundf(s_last_power_w));
+    TEL_FORMAT(wbuf, &tel->smooth, TEL_POWER, "%d", (int)lroundf(s_last_power_w));
     ui_label_set_text_if_changed(s_ui.core_w_lbl, wbuf);
     ui_label_set_text_if_changed(s_ui.foot_pwr, wbuf);
 
-    snprintf(cbuf, sizeof(cbuf), "%dC", (int)lroundf(tel->smooth.cpu_temp));
-    snprintf(gbuf, sizeof(gbuf), "%dC", (int)lroundf(tel->smooth.gpu_temp));
+    TEL_FORMAT(cbuf, &tel->smooth, TEL_CPU_TEMP, "%dC", (int)lroundf(tel->smooth.cpu_temp));
+    TEL_FORMAT(gbuf, &tel->smooth, TEL_GPU_TEMP, "%dC", (int)lroundf(tel->smooth.gpu_temp));
     ui_label_set_text_if_changed(s_ui.foot_cpu, cbuf);
     ui_label_set_text_if_changed(s_ui.foot_gpu, gbuf);
     ui_set_text_color_if_changed(s_ui.foot_cpu, (tel->smooth.cpu_temp >= (float)tel->cpu_alert_c) ? UI_COLOR_RED : UI_COLOR_WHITE);

@@ -301,6 +301,10 @@ fn parse_worker_line(line: &str) -> Result<(Metrics, Option<[String; 5]>), ()> {
     Ok((Metrics::from_fields(values), names))
 }
 
+fn sample_anchor(due: Instant, started: Instant, reset: bool) -> Instant {
+    if reset || started < due { started } else { due }
+}
+
 impl AsyncClient {
     pub fn new(interval: Duration, wake_on_first: Option<mpsc::Sender<ControlCmd>>) -> Self {
         let shared = Arc::new((Mutex::new(DeviceSnapshot::new()), std::sync::Condvar::new()));
@@ -322,6 +326,10 @@ impl AsyncClient {
                     break;
                 }
 
+                // Notifications may interrupt a future deadline. Rebase once,
+                // otherwise every lock/unlock or rescan adds another interval.
+                let started = Instant::now();
+                next_tick = sample_anchor(next_tick, started, resume || rescan);
                 let mut failed = false;
                 if worker.is_none() {
                     if Instant::now() >= retry {
@@ -420,12 +428,12 @@ impl AsyncClient {
         cv.notify_one();
     }
 
-    pub fn power_resume(&mut self) {
+    pub fn power_resume(&mut self, locked: bool) {
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.sensors = metrics::SensorCache::new();
         st.resume = true;
-        st.locked = false;
+        st.locked = locked;
         cv.notify_one();
     }
 
@@ -481,6 +489,17 @@ impl Drop for AsyncClient {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    fn lock_then_unlock_rebases_future_deadline() {
+        let start = Instant::now();
+        let t = |ms| start + Duration::from_millis(ms);
+        let lock_due = sample_anchor(t(1000), t(100), false) + Duration::from_secs(5);
+        let next = sample_anchor(lock_due, t(200), false) + Duration::from_secs(1);
+        assert_eq!(next, t(1200));
+        assert_eq!(sample_anchor(next, t(1205), false), next);
+        assert_eq!(sample_anchor(next, t(2000), true), t(2000));
+    }
 
     #[test]
     fn fast_fps_reply_preserves_hardware_sample() {

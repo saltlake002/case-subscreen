@@ -89,10 +89,10 @@ cargo test --release --locked --offline export_ui_preview -- --ignored --nocaptu
 ### 二、构建与刷写 ESP32-P4 固件（ESP-IDF 6.1）
 
 ```powershell
-# 首次刷入双 OTA + 7MB storage 分区表（插左侧 UART 口执行一次）：
-.\tools\flash_monolith.ps1 -Port COM3
+# 首次刷入前先备份。插左侧 UART 口，确认目标板并按提示输入实际端口号
+.\tools\flash_monolith.ps1 -Port COM3 -FullFlash
 
-# 之后插在右侧 USB 口即可免拔线 2 秒高速 OTA（或在 Studio 03 页一键刷机）：
+# 后续升级用右侧 USB 口，等待重启后核对实际运行槽位
 .\tools\flash_monolith.ps1 -Port COM4
 ```
 
@@ -100,16 +100,23 @@ cargo test --release --locked --offline export_ui_preview -- --ignored --nocaptu
 
 ## 通信协议简览（USB CDC `115200 8N1`）
 
+升级顺序建议先更新 Studio 和脚本，再用新脚本升级固件。端口未知、缺少工具或镜像时会停止。Studio 在 UART 模式下需要输入 `FLASH` 并确认端口，USB 监控口仅允许 OTA。写入成功后缺少运行槽位会报告启动未确认。
+
+设备握手在 PONG 的槽位后追加 `M2` 能力标记。新主机连接旧固件时保留 `$M`，不发送临时调光，也不在缺少槽位清单时尝试上传或清空。新固件兼容旧主机的 14 字段遥测。
+
 所有控制行以 `$` 开头、以 `*XX\n`（8 位 ASCII 异或校验）结尾：
 
 | 帧类型 | 示例 | 说明 |
 | :--- | :--- | :--- |
 | 硬件监控 (`$M`) | `$M,cpu_u,cpu_t,...,fps,fps1*XX\n` | CPU / GPU / VRAM / RAM / FPS / 1% Low 实时遥测 |
+| 有效位遥测 (`$M2`) | `$M2,mask,cpu_u,cpu_t,...,fps,fps1*XX` | 十进制掩码，位 0 到 13 对应原有 14 字段，缺失项显示 `--` |
+| 临时背光 | `$DIM,1*XX` / `$DIM,0*XX` | 限制到 35% 或恢复用户亮度，不写入偏好和 NVS |
+| 画廊清单与清空 | `$GAL_LIST*XX` / `$GAL_CLEAR*XX` | 清单返回十位占用掩码及动态壁纸标志。清空以 `$GAL_CLEARED` 确认 |
 | 模态与表盘 (`$MODE`/`$P`) | `$MODE,1*XX` / `$P,2*XX` | 切换 5 模态 Dock（`0..4`）或 `MON` 内 4 款表盘（`0..3`） |
 | 声学与媒体 (`$A`/`$MEDIA`) | `$A,<32_b36>,pL,pR,vol,mute*XX` | 30Hz 32 段频谱、立体声 VU、主音量与播放进度 |
 | 封面与中日韩歌名 (`$ART_PUT`/`$NP_BMP`) | `$ART_PUT,<bytes>*XX` / `$NP_BMP,216,72,7776*XX` | 144×144 硬件 JPEG 专辑封面与 216×72 A4 抗锯齿歌名位图 |
 | 7MB 画廊与动态 GIF (`$GAL_PUT`/`$CLIP_PUT`) | `$GAL_PUT,<slot>,<sz>,<sha256>*XX` / `$CLIP_PUT,<sz>,<sha256>*XX` | 4KB ACK 流控 + SHA-256 校验静态海报 / `MCLP` 动态壁纸上传 |
-| 宏键盘与方案 (`$PAD`/`$PAD_CFG`/`$ACT`) | `$PAD_CFG,<slot>,<custom>,<title>\|<sub>*XX` | 同步自定义键帽、麦静音/电源状态与触屏动作回传 |
+| 宏键盘与方案 (`$PAD`/`$PAD_CFG`/`$ACT`) | `$PAD_CFG,<slot>,<custom>,<title>\|<sub>*XX` | 麦克风状态 0 为开启、1 为静音、2 为未知。触屏请求等待主机回读 |
 | 时钟/主题/背光/电源 (`$TIME`/`$C`/`$B`/`$S`) | `$TIME,2026,12,12,19,30,0,6*XX` / `$S,LIGHT,1*XX` | 日历同步、主题色与红警、CIE 调光、休眠与 180° 倒装 |
 | 免拔线高速 OTA (`$OTA_BEGIN`) | `$OTA_BEGIN,<bytes>,<sha256>*XX\n` | 右侧 USB 口 4KB 流控高速写入另一 OTA 分区并校验重启 |
 

@@ -219,6 +219,12 @@ impl DirtyBands {
     }
 }
 
+fn life_alert(s: &RenderSnapshot) -> bool {
+    let m = &s.smooth;
+    (m.valid & crate::metrics::CPU_TEMP != 0 && m.cpu_temp >= s.cpu_alert_c) ||
+    (m.valid & crate::metrics::GPU_TEMP != 0 && m.gpu_temp >= s.gpu_alert_c)
+}
+
 /// Computes minimal disjoint dirty Y-bands based strictly on *visible rendered output*.
 /// Sub-unit float jitter (e.g. 25.1W -> 25.4W) produces zero bands and skips WARP rendering.
 fn dirty_bands(old: &RenderSnapshot, new: &RenderSnapshot) -> DirtyBands {
@@ -229,6 +235,13 @@ fn dirty_bands(old: &RenderSnapshot, new: &RenderSnapshot) -> DirtyBands {
         }
         return out;
     }
+    if new.page == 2 {
+        let key = |s: &RenderSnapshot| {
+            let c = s.clock;
+            (c.wYear, c.wMonth, c.wDay, c.wHour, c.wMinute, c.wSecond)
+        };
+        if key(old) != key(new) { out.include(0.0, 890.0); }
+    }
     if new.page == 3 {
         if old.pad != new.pad {
             out.include(0.0, CONTENT_H);
@@ -238,11 +251,19 @@ fn dirty_bands(old: &RenderSnapshot, new: &RenderSnapshot) -> DirtyBands {
     if new.page >= 2 {
         let om = &old.smooth;
         let nm = &new.smooth;
-        if om.cpu_temp.round() != nm.cpu_temp.round()
+        if new.page == 4 && (old.sample_count != new.sample_count ||
+            om.cpu_temp != nm.cpu_temp || om.gpu_temp != nm.gpu_temp ||
+            om.cpu_power_w != nm.cpu_power_w || om.gpu_power_w != nm.gpu_power_w ||
+            old.cpu_alert_c != new.cpu_alert_c || old.gpu_alert_c != new.gpu_alert_c ||
+            om.valid != nm.valid) {
+            out.include(0.0, CONTENT_H);
+            return out;
+        }
+        if om.valid != nm.valid || om.cpu_temp.round() != nm.cpu_temp.round()
             || om.gpu_temp.round() != nm.gpu_temp.round()
             || (om.cpu_power_w + om.gpu_power_w).round() != (nm.cpu_power_w + nm.gpu_power_w).round()
         {
-            out.include(1690.0, CONTENT_H);
+            out.include(1680.0, CONTENT_H);
         }
         return out;
     }
@@ -1900,16 +1921,16 @@ impl MonolithRenderer {
         self.draw_hairline(rt, brush, mx, y, iw, COL_RULE);
         let c_temp = snap.smooth.cpu_temp;
         let g_temp = snap.smooth.gpu_temp;
-        let pwr = snap.smooth.cpu_power_w + snap.smooth.gpu_power_w;
-        let c_col = if c_temp >= snap.cpu_alert_c { COL_RED } else { COL_WHITE };
-        let g_col = if g_temp >= snap.gpu_alert_c { COL_RED } else { COL_WHITE };
+        let pwr = snap.smooth.total_power();
+        let c_col = if snap.smooth.valid & crate::metrics::CPU_TEMP != 0 && c_temp >= snap.cpu_alert_c { COL_RED } else { COL_WHITE };
+        let g_col = if snap.smooth.valid & crate::metrics::GPU_TEMP != 0 && g_temp >= snap.gpu_alert_c { COL_RED } else { COL_WHITE };
 
         self.eyebrow(rt, brush, "CPU", mx, y + 22.0, 110.0, COL_DIM, Align::Left);
-        self.draw_value(rt, brush, &self.fonts.f28, &format!("{:.0}", c_temp), &self.fonts.f14, "°C", mx, y + 48.0, c_col, COL_MUTED, 2.0, false, false);
+        self.draw_value(rt, brush, &self.fonts.f28, &format!("{:.0}", snap.smooth.reading(crate::metrics::CPU_TEMP, c_temp)), &self.fonts.f14, "°C", mx, y + 48.0, c_col, COL_MUTED, 2.0, false, false);
 
         self.fill_rect(rt, brush, mx + 124.0, y + 26.0, 1.0, 56.0, COL_RULE_DIM);
         self.eyebrow(rt, brush, "GPU", mx + 140.0, y + 22.0, 110.0, COL_DIM, Align::Left);
-        self.draw_value(rt, brush, &self.fonts.f28, &format!("{:.0}", g_temp), &self.fonts.f14, "°C", mx + 140.0, y + 48.0, g_col, COL_MUTED, 2.0, false, false);
+        self.draw_value(rt, brush, &self.fonts.f28, &format!("{:.0}", snap.smooth.reading(crate::metrics::GPU_TEMP, g_temp)), &self.fonts.f14, "°C", mx + 140.0, y + 48.0, g_col, COL_MUTED, 2.0, false, false);
 
         self.fill_rect(rt, brush, mx + 258.0, y + 26.0, 1.0, 56.0, COL_RULE_DIM);
         self.eyebrow(rt, brush, "PACKAGE", mx + 274.0, y + 22.0, 102.0, COL_DIM, Align::Left);
@@ -2327,7 +2348,7 @@ impl MonolithRenderer {
             let sub: &str = if !def.custom {
                 match i {
                     0 => snap.pad.audio_out.as_str(),
-                    1 => if snap.pad.mic_muted { "MUTED" } else { "LIVE" },
+                    1 => match snap.pad.mic_muted { Some(true) => "MUTED", Some(false) => "LIVE", None => "--" },
                     6 => if snap.pad.high_perf { "HIGH PERF" } else { "BALANCED" },
                     7 => if snap.light_theme { "WHITE THEME" } else { "PURE BLACK" },
                     9 => "CLOSE FLOAT",
@@ -2337,7 +2358,7 @@ impl MonolithRenderer {
                 def.sub
             };
             // Teenage Engineering high-contrast inverted keycap when Mic is Muted or High-Perf is active!
-            let inverted_red = !def.custom && i == 1 && snap.pad.mic_muted;
+            let inverted_red = !def.custom && i == 1 && snap.pad.mic_muted == Some(true);
             let inverted_acc = !def.custom && i == 6 && snap.pad.high_perf;
             let inverted = inverted_red || inverted_acc;
             if inverted {
@@ -2372,11 +2393,19 @@ impl MonolithRenderer {
         let mx = 32.0;
         let iw = LOGICAL_W - mx * 2.0; // 376
         let y0 = HEADER_H;
-        let max_t = snap.smooth.cpu_temp.max(snap.smooth.gpu_temp);
-        let alert_t = snap.cpu_alert_c.min(snap.gpu_alert_c);
+        use crate::metrics::{CPU_TEMP, GPU_TEMP};
+        let m = snap.smooth;
+        let max_t = match (m.valid & CPU_TEMP != 0, m.valid & GPU_TEMP != 0) {
+            (true, true) => m.cpu_temp.max(m.gpu_temp),
+            (true, false) => m.cpu_temp,
+            (false, true) => m.gpu_temp,
+            _ => 0.0,
+        };
+        let displayed_temp = m.reading(if m.valid & CPU_TEMP != 0 { CPU_TEMP } else { GPU_TEMP }, max_t);
+        let overheat = life_alert(snap);
         let tw = snap.smooth.cpu_power_w + snap.smooth.gpu_power_w;
         let p_frac = (tw / 380.0).clamp(0.06, 1.0);
-        let (mood_txt, mood_short, mood_col) = if max_t >= alert_t {
+        let (mood_txt, mood_short, mood_col) = if overheat {
             ("THERMAL ALERT", "OVERHEAT!", COL_RED)
         } else if max_t >= 72.0 {
             ("SWEATING", "WARM", acc)
@@ -2416,7 +2445,7 @@ impl MonolithRenderer {
         let moon_y = vy0 + 116.0;
         self.stroke_round(rt, brush, moon_x - 26.0, moon_y - 26.0, 52.0, 52.0, 26.0, COL_RULE, 1.2);
         self.fill_circle(rt, brush, moon_x, moon_y, 7.0, if max_t >= 70.0 { acc } else { COL_SILVER });
-        self.eyebrow(rt, brush, &format!("ALT {:.0}C", max_t), vx0 + 18.0, vy0 + 22.0, 120.0, COL_DIM, Align::Left);
+        self.eyebrow(rt, brush, &format!("ALT {:.0}C", displayed_temp), vx0 + 18.0, vy0 + 22.0, 120.0, COL_DIM, Align::Left);
         // Right-edge vertical micro-altimeter ticks
         for t in 0..16 {
             let ty = vy0 + 84.0 + t as f32 * 30.0;
@@ -2457,7 +2486,7 @@ impl MonolithRenderer {
         self.fill_round(rt, brush, bx + 12.0, floor_y - 3.0, 118.0, 6.0, 3.0, COL_TRACK);
         // Antenna stem & glowing beacon
         self.fill_circle(rt, brush, bx + 63.0, by - 16.0, 3.5, COL_SILVER);
-        self.fill_circle(rt, brush, bx + 63.0, by - 32.0, 5.5, if max_t >= alert_t { COL_RED } else { acc });
+        self.fill_circle(rt, brush, bx + 63.0, by - 32.0, 5.5, if overheat { COL_RED } else { acc });
         for r in 0..6 {
             for c in 0..10 {
                 if (r == 0 || r == 5) && (c == 0 || c == 9) { continue; }
@@ -2466,7 +2495,7 @@ impl MonolithRenderer {
             }
         }
         // Expressive glowing pixel eyes + little feet
-        let eye_col = if max_t >= alert_t { COL_RED } else { acc };
+        let eye_col = if overheat { COL_RED } else { acc };
         self.fill_circle(rt, brush, bx + 42.0, by + 35.0, 5.2, eye_col);
         self.fill_circle(rt, brush, bx + 84.0, by + 35.0, 5.2, eye_col);
         self.fill_circle(rt, brush, bx + 42.0, by + 84.0, 4.5, COL_SILVER);
@@ -2479,14 +2508,14 @@ impl MonolithRenderer {
         self.fill_circle(rt, brush, bx + 28.0, call_y + 15.0, 3.5, eye_col);
         self.draw_label(
             rt, brush, &self.fonts.lbl14,
-            &format!("{} · {:.0}°C", mood_short, max_t),
+            &format!("{} · {:.0}°C", mood_short, displayed_temp),
             bx + 38.0, call_y + 7.0, 144.0, 18.0, COL_WHITE, Align::Left, false, 1.2,
         );
 
         // Borderless Habitat Mood Bar (y: 774..854)
         self.eyebrow(rt, brush, &format!("HABITAT // {}", mood_txt), mx, y0 + 772.0, 240.0, mood_col, Align::Left);
         self.eyebrow(rt, brush, &format!("{:.0}% LOAD", p_frac * 100.0), mx + 240.0, y0 + 772.0, iw - 240.0, COL_SILVER, Align::Right);
-        self.capsule_bar(rt, brush, mx, y0 + 808.0, iw, 6.0, p_frac * 100.0, if max_t >= alert_t { COL_RED } else { acc });
+        self.capsule_bar(rt, brush, mx, y0 + 808.0, iw, 6.0, p_frac * 100.0, if overheat { COL_RED } else { acc });
         self.draw_hairline(rt, brush, mx, y0 + 860.0, iw, COL_RULE);
 
         // ======================== 02 POLAR ORBITAL WATTAGE CORE (y: 888..1658) ========================
@@ -2543,7 +2572,7 @@ impl MonolithRenderer {
         // Central Live Wattage Core Readout inside inner ring
         self.fill_circle(rt, brush, rcx, rcy, 58.0, COL_BG);
         self.stroke_round(rt, brush, rcx - 58.0, rcy - 58.0, 116.0, 116.0, 58.0, acc, 1.5);
-        self.draw_text(rt, brush, &self.fonts.f44, &format!("{:.0}", tw), rcx - 54.0, rcy - 30.0, 108.0, 48.0, COL_WHITE, Align::Center, false);
+        self.draw_text(rt, brush, &self.fonts.f44, &format!("{:.0}", m.total_power()), rcx - 54.0, rcy - 30.0, 108.0, 48.0, COL_WHITE, Align::Center, false);
         self.eyebrow(rt, brush, "WATTS", rcx - 44.0, rcy + 20.0, 88.0, acc, Align::Center);
 
         // ======================== 03 BORDERLESS SWISS TELEMETRY FOOTER ========================
@@ -2562,8 +2591,7 @@ impl MonolithRenderer {
         let iw = LOGICAL_W - mx * 2.0; // 376
         let y0 = HEADER_H;
 
-        let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
-        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st); }
+        let st = snap.clock;
         const WDAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
         const MONS: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
         let date_str = format!(
@@ -2877,6 +2905,7 @@ mod tests {
             let hwnd=CreateWindowExW(Default::default(),w!("STATIC"),w!(""),WS_POPUP,0,0,216,943,None,None,None,None).unwrap();
             let mut r=MonolithRenderer::new().unwrap();
             let mut snap=RenderSnapshot {
+                clock: crate::widget_state::local_clock(),
                 smooth: crate::metrics::Metrics::demo(1.0), hist_cpu:[50.0;60], hist_gpu:[60.0;60], page:0,
                 active_face:0,brightness:70,accent_rgb:0xff2211,light_theme:false,cpu_alert_c:82.0,gpu_alert_c:82.0,
                 cpu_short:"CPU".into(),cpu_full:"CPU".into(),gpu_short:"GPU".into(),gpu_full:"GPU".into(),
@@ -2907,6 +2936,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn clock_life_and_independent_thresholds() {
+        let a = preview_snapshot(2, false);
+        let mut b = a.clone();
+        b.clock.wSecond = (a.clock.wSecond + 1) % 60;
+        assert_eq!(dirty_bands(&a, &b).as_slice()[0].0, 0.0);
+        let a = preview_snapshot(4, false);
+        let mut b = a.clone();
+        b.sample_count += 1;
+        assert_eq!(dirty_bands(&a, &b).as_slice()[0].0, 0.0);
+        b.smooth.valid |= crate::metrics::CPU_TEMP | crate::metrics::GPU_TEMP;
+        (b.cpu_alert_c, b.gpu_alert_c) = (60.0, 80.0);
+        (b.smooth.cpu_temp, b.smooth.gpu_temp) = (55.0, 70.0);
+        assert!(!life_alert(&b));
+        b.smooth.gpu_temp = 80.0;
+        assert!(life_alert(&b));
+        b.smooth.valid &= !crate::metrics::GPU_TEMP;
+        assert!(!life_alert(&b));
+    }
+
     fn preview_snapshot(page: u8, fps: bool) -> RenderSnapshot {
         let mut smooth = crate::metrics::Metrics::demo(1.7);
         if !fps { smooth.fps = 0.0; smooth.fps_1p_low = 0.0; }
@@ -2918,6 +2967,7 @@ mod tests {
             hist_gpu[i] = (74.0 + 14.0 * (t * 0.6).cos() + 6.0 * (t * 1.7).sin()).clamp(2.0, 99.0);
         }
         RenderSnapshot {
+            clock: crate::widget_state::local_clock(),
             smooth, hist_cpu, hist_gpu, page,
             active_face: page.min(3), brightness: 100, accent_rgb: 0xE52521, light_theme: false, cpu_alert_c: 82.0, gpu_alert_c: 82.0,
             cpu_short: "9850X3D".into(), cpu_full: "RYZEN 7 9850X3D".into(),
@@ -2990,7 +3040,7 @@ mod tests {
         };
 
         let make_rich_pad = || crate::macro_pad::PadState {
-            mic_muted: true,
+            mic_muted: Some(true),
             high_perf: true,
             audio_out: "HEADSET".into(),
             profile: 0,

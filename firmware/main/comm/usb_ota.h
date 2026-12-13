@@ -36,10 +36,9 @@ bool usb_ota_is_active(void);
  */
 void usb_ota_feed_bytes(const uint8_t *data, size_t len);
 
-/**
- * @brief 开机自检通过后调用：确认当前 OTA 槽位有效并取消自动回滚。
- */
-void usb_ota_confirm_running_app(void);
+/** Confirm a pending image only after local self-tests, or try rollback. */
+bool usb_ota_finish_boot(bool healthy);
+bool usb_ota_boot_ready(void);
 
 /**
  * @brief 获取当前运行的分区名（例如 "ota_0" / "ota_1" / "factory"）。

@@ -243,14 +243,14 @@ static bool parse_time_cmd(const char *s)
 
 static bool parse_pad_cmd(char *s)
 {
-    // <mic_muted_0|1>,<high_perf_0|1>,<audio_out_short>
+    // <mic_muted_0|1|2_unknown>,<high_perf_0|1>,<audio_out_short>
     char *end = NULL;
     const long mic = strtol(s, &end, 10);
-    if (end == s || *end != ',' || (mic != 0 && mic != 1)) return false;
+    if (end == s || *end != ',' || (mic < 0 || mic > 2)) return false;
     char *p = end + 1;
     const long pwr = strtol(p, &end, 10);
     if (end == p || *end != ',' || (pwr != 0 && pwr != 1)) return false;
-    pad_store_push_status(mic == 1, pwr == 1, end + 1);
+    pad_store_push_status(mic != 2, mic == 1, pwr == 1, end + 1);
     return true;
 }
 
@@ -286,11 +286,12 @@ static void handle_line(char *line)
     }
 
     if (strcmp(body, "PING") == 0) {
+        if (!usb_ota_boot_ready()) return;
         if (s_cbs.on_reply != NULL) {
             char pong[72];
             const esp_app_desc_t *desc = esp_app_get_description();
             const int n = snprintf(pong, sizeof(pong),
-                                   "$PONG,case-subscreen,440x1920,v4.0-%02X%02X%02X,%s\n",
+                                   "$PONG,case-subscreen,440x1920,v4.0-%02X%02X%02X,%s,M2\n",
                                    desc ? desc->app_elf_sha256[0] : 0,
                                    desc ? desc->app_elf_sha256[1] : 0,
                                    desc ? desc->app_elf_sha256[2] : 0,
@@ -302,13 +303,31 @@ static void handle_line(char *line)
         return;
     }
 
-    if (body[0] == 'M' && body[1] == ',') {
+    if (!strcmp(body, "DIM,0") || !strcmp(body, "DIM,1")) {
+        if (s_cbs.on_dim_req) s_cbs.on_dim_req(body[4] == '1');
+        return;
+    }
+
+    const bool extended = strncmp(body, "M2,", 3) == 0;
+    if (extended || strncmp(body, "M,", 2) == 0) {
+        char *fields = body + 2;
+        long mask = TEL_ALL;
+        if (extended) {
+            char *comma = strchr(body + 3, ',');
+            if (comma) *comma = 0;
+            if (!comma || !parse_long_strict(body + 3, &mask) || mask < 0 || mask > TEL_ALL) {
+                telemetry_store_record_rx_error();
+                return;
+            }
+            fields = comma + 1;
+        }
         float v[14] = {0};
-        if (!parse_float_fields(body + 2, v, 14)) {
+        if (!parse_float_fields(fields, v, 14)) {
             telemetry_store_record_rx_error();
             return;
         }
         const telemetry_metrics_t m = {
+            .valid = (uint16_t)mask,
             .cpu_usage     = v[0],
             .cpu_temp      = v[1],
             .cpu_clock_mhz = v[2],
@@ -416,7 +435,7 @@ static void handle_line(char *line)
     }
 
     if (strcmp(body, "CLIP_DEL") == 0) {
-        gallery_clip_delete();
+        gallery_store_delete_slot(GALLERY_CLIP_SLOT);
         return;
     }
 
@@ -456,6 +475,11 @@ static void handle_line(char *line)
             return;
         }
         gallery_store_delete_slot((uint8_t)slot);
+        return;
+    }
+
+    if (strcmp(body, "GAL_LIST") == 0) {
+        gallery_store_list();
         return;
     }
 

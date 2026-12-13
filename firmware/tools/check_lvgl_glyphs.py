@@ -213,7 +213,7 @@ def audit() -> int:
         r"(?P<var>[A-Za-z_][A-Za-z0-9_.\->\[\]]*)\s*,\s*(?P<buf>[A-Za-z_][A-Za-z0-9_]*)\s*\)"
     )
     snprintf_re = re.compile(
-        r"snprintf\s*\(\s*(?P<buf>[A-Za-z_][A-Za-z0-9_]*)\s*,[^,]+,\s*\"(?P<fmt>(?:\\.|[^\"\\])*)\""
+        r"(?:snprintf|TEL_FORMAT)\s*\(\s*(?P<buf>[A-Za-z_][A-Za-z0-9_]*)\s*,[^,]+,(?:\s*TEL_[A-Z0-9_ |]+,)?\s*\"(?P<fmt>(?:\\.|[^\"\\])*)\""
     )
     any_str_re = re.compile(r"\"((?:\\.|[^\"\\])*)\"")
 
@@ -244,7 +244,10 @@ def audit() -> int:
         last_snprintf_fmt: Dict[str, Tuple[int, str]] = {}
         for lineno, line in enumerate(lines, 1):
             for m in snprintf_re.finditer(line):
-                last_snprintf_fmt[m.group("buf")] = (lineno, decode_c_string(m.group("fmt")))
+                fmt = decode_c_string(m.group("fmt"))
+                if m.group(0).startswith("TEL_FORMAT"):
+                    fmt += "--"  # missing-data branch must also have glyph coverage
+                last_snprintf_fmt[m.group("buf")] = (lineno, fmt)
 
             for m in set_text_lit_re.finditer(line):
                 var = m.group("var")

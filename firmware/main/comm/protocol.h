@@ -27,6 +27,7 @@ typedef struct {
     protocol_page_req_fn_t on_page_req;
     protocol_mode_req_fn_t on_mode_req;
     protocol_brightness_req_fn_t on_brightness_req;
+    void (*on_dim_req)(bool dim);
     protocol_theme_req_fn_t on_theme_req;
     protocol_sleep_req_fn_t on_sleep_req;
     protocol_rot180_req_fn_t on_rot180_req;

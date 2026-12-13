@@ -440,25 +440,42 @@ fn main() {
             worker_widget.clone(),
             worker_stop.clone(),
         );
-        let spawn_pad_sync = |act: Option<String>,
-                              profile: u8,
-                              st: Arc<Mutex<SharedState>>,
-                              ls: serial_link::LinkSender,
-                              wid: WidgetHandle| {
+        // One FIFO worker orders actions and refreshes. Re-read the selected
+        // profile when committing a result so an old query cannot undo a change.
+        enum PadJob { Query, Mic, Action(String, u8) }
+        let (pad_tx, pad_rx) = mpsc::channel();
+        let mut next_mic = Instant::now();
+        {
+            let st = worker_state.clone();
+            let ls = link.sender();
+            let wid = worker_widget.clone();
+            let stopping = worker_stop.clone();
             thread::spawn(move || {
-                let ps = match act {
-                    Some(cmd) => macro_pad::execute_pad_action(&cmd, profile),
-                    None => macro_pad::query_pad_state(profile),
-                };
-                let wire = metrics::encode_pad_cmd(ps.mic_muted, ps.high_perf, &ps.audio_out);
-                st.lock().unwrap_or_else(|e| e.into_inner()).pad = ps;
-                ls.publish_pad(Arc::from(wire));
-                wid.notify_sample();
+                while let Ok(job) = pad_rx.recv() {
+                    if stopping.load(Ordering::Acquire) { break; }
+                    let mut ps = match job {
+                        PadJob::Action(act, profile) => macro_pad::execute_pad_action(&act, profile),
+                        PadJob::Query => macro_pad::query_pad_state(0),
+                        PadJob::Mic => {
+                            let mic = macro_pad::refresh_mic();
+                            let mut pad = st.lock().unwrap_or_else(|e| e.into_inner()).pad.clone();
+                            pad.mic_muted = mic;
+                            pad
+                        }
+                    };
+                    let wire = metrics::encode_pad_cmd(ps.mic_muted, ps.high_perf, &ps.audio_out);
+                    {
+                        let mut state = st.lock().unwrap_or_else(|e| e.into_inner());
+                        ps.profile = state.pad_profile;
+                        state.pad = ps;
+                    }
+                    ls.publish_pad(Arc::from(wire));
+                    wid.notify_sample();
+                }
             });
-        };
+        }
         let mut pad_profile = init_pad_profile;
         let mut auto_pilot_enabled = init_auto_pilot;
-        let mut user_brightness = init_brightness;
         let mut ap_idle_dimmed = false;
         let mut ap_manual_override_until = Instant::now();
         let mut ap_last_music_seen = Instant::now() - Duration::from_secs(60);
@@ -466,7 +483,7 @@ fn main() {
 
         // Seed initial PAD profile & status (active audio output + mic mute + power plan)
         link.set_pad_cfg(macro_pad::encode_pad_profile_frames(pad_profile));
-        spawn_pad_sync(None, pad_profile, worker_state.clone(), link.sender(), worker_widget.clone());
+        let _ = pad_tx.send(PadJob::Query);
         let mut demo = cfg.demo;
         let mut session_locked = false;
         let start = Instant::now();
@@ -491,6 +508,10 @@ fn main() {
                 let frame: Arc<str> = Arc::from(m.encode_frame());
                 let taskbar_enabled = {
                     let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !session_locked && st.device_mode == 3 && sampled_at >= next_mic {
+                        next_mic = sampled_at + Duration::from_secs(2);
+                        let _ = pad_tx.send(PadJob::Mic);
+                    }
                     st.metrics = m;
                     if let Some(prev)=st.sampled_at {st.actual_period_ms=(sampled_at-prev).as_secs_f64()*1000.0;}
                     st.sampled_at = Some(sampled_at);
@@ -507,7 +528,7 @@ fn main() {
                     if taskbar_enabled { worker_taskbar.notify_sample(); }
                     worker_widget.notify_sample();
                 }
-                link.publish(frame, sampled_at);
+                link.publish(frame, sampled_at, m.valid);
 
                 // Context-Aware Auto-Pilot Scene Director (1Hz, zero extra threads)
                 if auto_pilot_enabled && !session_locked {
@@ -539,15 +560,10 @@ fn main() {
                         (0, false, "DESKTOP · MON")
                     };
 
-                    if want_dim && !ap_idle_dimmed {
-                        ap_idle_dimmed = true;
-                        let dim_bl = user_brightness.min(35);
-                        link.set_brightness(dim_bl);
-                        worker_widget.set_brightness(dim_bl);
-                    } else if !want_dim && ap_idle_dimmed {
-                        ap_idle_dimmed = false;
-                        link.set_brightness(user_brightness);
-                        worker_widget.set_brightness(user_brightness);
+                    if want_dim != ap_idle_dimmed {
+                        ap_idle_dimmed = want_dim;
+                        link.set_idle_dim(want_dim);
+                        worker_widget.set_idle_dim(want_dim);
                     }
 
                     let allow_switch = thermal_alert || now_ap >= ap_manual_override_until;
@@ -609,12 +625,13 @@ fn main() {
                     worker_widget.set_page(mode);
                     link.set_mode(mode);
                     if mode == 3 {
-                        spawn_pad_sync(None, pad_profile, worker_state.clone(), link.sender(), worker_widget.clone());
+                        let _ = pad_tx.send(PadJob::Query);
                     }
                 }
                 Ok(ControlCmd::SetBrightness(b)) => {
-                    user_brightness = b;
                     ap_idle_dimmed = false;
+                    link.set_idle_dim(false);
+                    worker_widget.set_idle_dim(false);
                     worker_widget.set_brightness(b);
                     link.set_brightness(b);
                 }
@@ -651,7 +668,7 @@ fn main() {
                         ap_last_mode = None;
                         worker_widget.set_page(m.min(4));
                         if m == 3 {
-                            spawn_pad_sync(None, pad_profile, worker_state.clone(), link.sender(), worker_widget.clone());
+                            let _ = pad_tx.send(PadJob::Query);
                         }
                     }
                     worker_widget.set_brightness(brightness);
@@ -659,7 +676,11 @@ fn main() {
                 }
                 Ok(ControlCmd::DeviceAction(act)) => {
                     if macro_pad::is_pad_action(&act) {
-                        spawn_pad_sync(Some(act), pad_profile, worker_state.clone(), link.sender(), worker_widget.clone());
+                        if act == "PAD_MIC_MUTE" {
+                            worker_state.lock().unwrap_or_else(|e| e.into_inner()).pad.mic_muted = None;
+                            worker_widget.notify_sample();
+                        }
+                        let _ = pad_tx.send(PadJob::Action(act, pad_profile));
                     } else {
                         audio_engine.send_action(act);
                     }
@@ -670,8 +691,8 @@ fn main() {
                     ap_manual_override_until = Instant::now();
                     if !en && ap_idle_dimmed {
                         ap_idle_dimmed = false;
-                        link.set_brightness(user_brightness);
-                        worker_widget.set_brightness(user_brightness);
+                        link.set_idle_dim(false);
+                        worker_widget.set_idle_dim(false);
                     }
                     widget_state::WidgetPrefs::save_auto_pilot(en);
                     {
@@ -704,11 +725,11 @@ fn main() {
                 },
                 Ok(ControlCmd::RefreshInventory) => worker_studio.refresh_inventory(),
                 Ok(ControlCmd::DisplayChanged) => { if let Some(e)=engine.as_mut(){e.display_changed();} },
-                Ok(ControlCmd::PowerResume) => {
-                    session_locked = false;
-                    audio_engine.set_session_locked(false);
-                    if let Some(e) = engine.as_mut() { e.power_resume(); }
-                    link.set_sleep(false);
+                Ok(ControlCmd::PowerResume(locked)) => {
+                    session_locked = locked;
+                    audio_engine.set_session_locked(locked);
+                    if let Some(e) = engine.as_mut() { e.power_resume(locked); }
+                    link.set_sleep(locked);
                     link.rescan(false);
                     next = Instant::now();
                 }
@@ -721,6 +742,7 @@ fn main() {
                         next = Instant::now();
                     }
                 }
+                Ok(ControlCmd::RefreshPad) => { let _ = pad_tx.send(PadJob::Query); }
                 Ok(ControlCmd::DeviceReady) => {
                     if !demo {
                         next = Instant::now();

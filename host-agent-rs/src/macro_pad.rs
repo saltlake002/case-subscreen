@@ -98,7 +98,7 @@ pub fn encode_pad_profile_frames(profile: u8) -> Arc<[String]> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PadState {
-    pub mic_muted: bool,
+    pub mic_muted: Option<bool>,
     pub high_perf: bool,
     pub audio_out: String,
     pub profile: u8,
@@ -107,7 +107,7 @@ pub struct PadState {
 impl Default for PadState {
     fn default() -> Self {
         Self {
-            mic_muted: false,
+            mic_muted: None,
             high_perf: false,
             audio_out: "DEFAULT".to_string(),
             profile: 0,
@@ -125,7 +125,7 @@ pub fn query_pad_state(profile: u8) -> PadState {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let st = PadState {
-        mic_muted: unsafe { read_mic_muted().unwrap_or(false) },
+        mic_muted: unsafe { read_mic_muted() },
         high_perf: query_is_high_perf(),
         audio_out: unsafe { read_default_output_label().unwrap_or_else(|| "DEFAULT".into()) },
         profile: profile.min(2),
@@ -175,13 +175,12 @@ pub fn parse_key_chord(spec: &str) -> Vec<VIRTUAL_KEY> {
         .collect()
 }
 
-fn dispatch_action_inner(act: &str, profile: u8) {
+fn dispatch_action_inner(act: &str, profile: u8) -> bool {
     if let Some(slot_str) = act.strip_prefix("PAD_SLOT,") {
         if let Ok(idx) = slot_str.trim().parse::<usize>() {
             let slots = pad_profile_slots(profile);
             if let Some(def) = slots.get(idx) {
-                dispatch_action_inner(def.action, profile);
-                return;
+                return dispatch_action_inner(def.action, profile);
             }
         }
     }
@@ -190,18 +189,18 @@ fn dispatch_action_inner(act: &str, profile: u8) {
         if !chord.is_empty() {
             send_chord(&chord);
         }
-        return;
+        return true;
     }
     if let Some(app) = act.strip_prefix("APP:") {
         launch_app(app.trim());
-        return;
+        return true;
     }
     match act {
         "PAD_AUDIO_NEXT" => unsafe {
             let _ = cycle_default_audio_output();
         },
         "PAD_MIC_MUTE" => unsafe {
-            let _ = toggle_mic_mute();
+            return toggle_mic_mute().is_some();
         },
         "PAD_SNIP" => send_chord(&[VK_LWIN, VK_SHIFT, VK_S]),
         "PAD_DESKTOP" => send_chord(&[VK_LWIN, VK_D]),
@@ -213,6 +212,7 @@ fn dispatch_action_inner(act: &str, profile: u8) {
         },
         _ => {}
     }
+    true
 }
 
 /// Executes a `PAD_*` touchscreen command and returns the refreshed `PadState`.
@@ -220,9 +220,9 @@ pub fn execute_pad_action(act: &str, profile: u8) -> PadState {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    dispatch_action_inner(act, profile);
+    let succeeded = dispatch_action_inner(act, profile);
     let st = PadState {
-        mic_muted: unsafe { read_mic_muted().unwrap_or(false) },
+        mic_muted: if succeeded { unsafe { read_mic_muted() } } else { None },
         high_perf: query_is_high_perf(),
         audio_out: unsafe { read_default_output_label().unwrap_or_else(|| "DEFAULT".into()) },
         profile: profile.min(2),
@@ -288,6 +288,15 @@ fn toggle_power_plan() {
         .output();
 }
 
+pub fn refresh_mic() -> Option<bool> {
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let result = read_mic_muted();
+        if init.is_ok() { CoUninitialize(); }
+        result
+    }
+}
+
 unsafe fn read_mic_muted() -> Option<bool> {
     let enumerator: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
@@ -302,8 +311,8 @@ unsafe fn toggle_mic_mute() -> Option<bool> {
     let device = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?;
     let vol: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
     let cur = vol.GetMute().ok()?.as_bool();
-    let _ = vol.SetMute(!cur, std::ptr::null());
-    Some(!cur)
+    vol.SetMute(!cur, std::ptr::null()).ok()?;
+    vol.GetMute().ok().map(|b| b.as_bool())
 }
 
 unsafe fn device_id_string(dev: &IMMDevice) -> Option<String> {

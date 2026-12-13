@@ -405,7 +405,7 @@ void face_braun_update(const telemetry_snapshot_t *snap)
         }
         ui_set_text_color_if_changed(s_ui.hero_pill_lbl, accent);
 
-        snprintf(buf, sizeof(buf), "%d", (int)lroundf(m->fps));
+        TEL_FORMAT(buf, m, TEL_FPS, "%d", (int)lroundf(m->fps));
         const bool v_chg = ui_label_set_text_if_changed(s_ui.hero_val, buf);
         const bool u_chg = ui_label_set_text_if_changed(s_ui.hero_unit, "FPS");
         if (v_chg || u_chg) {
@@ -414,7 +414,7 @@ void face_braun_update(const telemetry_snapshot_t *snap)
         }
 
         if (m->fps_1p_low > 1.0f) {
-            snprintf(buf, sizeof(buf), "1%% LOW\n%d FPS", (int)lroundf(m->fps_1p_low));
+            TEL_FORMAT(buf, m, TEL_FPS_1P_LOW, "1%% LOW\n%d FPS", (int)lroundf(m->fps_1p_low));
         } else {
             snprintf(buf, sizeof(buf), "1%% LOW\n-- FPS");
         }
@@ -425,7 +425,7 @@ void face_braun_update(const telemetry_snapshot_t *snap)
         ui_label_set_text_if_changed(s_ui.hero_scale_lbls[4], "240");
         update_ruler(s_ui.hero_ruler, &s_ui.hero_rs, m->fps / 240.0f);
     } else {
-        const float total_w = m->cpu_power_w + m->gpu_power_w;
+        const float total_w = telemetry_has(m, TEL_POWER) ? m->cpu_power_w + m->gpu_power_w : 0.0f;
         ui_label_set_text_if_changed(s_ui.hero_title, "01  SYS POWER");
         ui_label_set_text_if_changed(s_ui.hero_pill_lbl, "IDLE");
         if (!lv_color_eq(lv_obj_get_style_border_color(s_ui.hero_pill, 0), UI_COLOR_RULE)) {
@@ -433,7 +433,7 @@ void face_braun_update(const telemetry_snapshot_t *snap)
         }
         ui_set_text_color_if_changed(s_ui.hero_pill_lbl, UI_COLOR_SILVER);
 
-        snprintf(buf, sizeof(buf), "%d", (int)lroundf(total_w));
+        TEL_FORMAT(buf, m, TEL_POWER, "%d", (int)lroundf(total_w));
         const bool v_chg = ui_label_set_text_if_changed(s_ui.hero_val, buf);
         const bool u_chg = ui_label_set_text_if_changed(s_ui.hero_unit, "W");
         if (v_chg || u_chg) {
@@ -441,7 +441,7 @@ void face_braun_update(const telemetry_snapshot_t *snap)
             lv_obj_align_to(s_ui.hero_unit, s_ui.hero_val, LV_ALIGN_OUT_RIGHT_BOTTOM, 10, -10);
         }
 
-        snprintf(buf, sizeof(buf), "CPU %dW\nGPU %dW",
+        TEL_FORMAT(buf, m, TEL_POWER, "CPU %dW\nGPU %dW",
                  (int)lroundf(m->cpu_power_w), (int)lroundf(m->gpu_power_w));
         ui_label_set_text_if_changed(s_ui.hero_side, buf);
         ui_label_set_text_if_changed(s_ui.hero_scale_lbls[1], "100");
@@ -452,33 +452,33 @@ void face_braun_update(const telemetry_snapshot_t *snap)
     }
 
     // 2. CPU
-    snprintf(buf, sizeof(buf), "%.2f GHz / %dW", m->cpu_clock_mhz / 1000.0f, (int)lroundf(m->cpu_power_w));
+    TEL_FORMAT(buf, m, TEL_CPU_CLOCK_MHZ | TEL_CPU_POWER_W, "%.2f GHz / %dW", m->cpu_clock_mhz / 1000.0f, (int)lroundf(m->cpu_power_w));
     ui_label_set_text_if_changed(s_ui.cpu_pill_lbl, buf);
 
-    snprintf(buf, sizeof(buf), "%d", (int)lroundf(m->cpu_temp));
+    TEL_FORMAT(buf, m, TEL_CPU_TEMP, "%d", (int)lroundf(m->cpu_temp));
     if (ui_label_set_text_if_changed(s_ui.cpu_val, buf)) {
         lv_obj_update_layout(s_ui.cpu_val);
         lv_obj_align_to(s_ui.cpu_deg, s_ui.cpu_val, LV_ALIGN_OUT_RIGHT_TOP, 6, 8);
     }
     ui_set_text_color_if_changed(s_ui.cpu_val, ui_temp_color_thresh(m->cpu_temp, snap->cpu_alert_c));
 
-    snprintf(buf, sizeof(buf), "LOAD  %d%%\nTCTL  %s",
+    TEL_FORMAT(buf, m, TEL_CPU_USAGE | TEL_CPU_TEMP, "LOAD  %d%%\nTCTL  %s",
              (int)lroundf(m->cpu_usage), (m->cpu_temp >= (float)snap->cpu_alert_c) ? "HOT" : "OK");
     ui_label_set_text_if_changed(s_ui.cpu_side, buf);
     update_ruler(s_ui.cpu_ruler, &s_ui.cpu_rs, (m->cpu_temp - 20.0f) / 80.0f);
 
     // 3. GPU
-    snprintf(buf, sizeof(buf), "%d MHz / %dW", (int)lroundf(m->gpu_clock_mhz), (int)lroundf(m->gpu_power_w));
+    TEL_FORMAT(buf, m, TEL_GPU_CLOCK_MHZ | TEL_GPU_POWER_W, "%d MHz / %dW", (int)lroundf(m->gpu_clock_mhz), (int)lroundf(m->gpu_power_w));
     ui_label_set_text_if_changed(s_ui.gpu_pill_lbl, buf);
 
-    snprintf(buf, sizeof(buf), "%d", (int)lroundf(m->gpu_temp));
+    TEL_FORMAT(buf, m, TEL_GPU_TEMP, "%d", (int)lroundf(m->gpu_temp));
     if (ui_label_set_text_if_changed(s_ui.gpu_val, buf)) {
         lv_obj_update_layout(s_ui.gpu_val);
         lv_obj_align_to(s_ui.gpu_deg, s_ui.gpu_val, LV_ALIGN_OUT_RIGHT_TOP, 6, 8);
     }
     ui_set_text_color_if_changed(s_ui.gpu_val, ui_temp_color_thresh(m->gpu_temp, snap->gpu_alert_c));
 
-    snprintf(buf, sizeof(buf), "LOAD  %d%%\nEDGE  %s",
+    TEL_FORMAT(buf, m, TEL_GPU_USAGE | TEL_GPU_TEMP, "LOAD  %d%%\nEDGE  %s",
              (int)lroundf(m->gpu_usage), (m->gpu_temp >= (float)snap->gpu_alert_c) ? "HOT" : "OK");
     ui_label_set_text_if_changed(s_ui.gpu_side, buf);
     update_ruler(s_ui.gpu_ruler, &s_ui.gpu_rs, (m->gpu_temp - 20.0f) / 80.0f);
@@ -497,24 +497,24 @@ void face_braun_update(const telemetry_snapshot_t *snap)
         lv_obj_invalidate(s_ui.mem_bar_obj);
     }
 
-    snprintf(buf, sizeof(buf), "RAM %.1fG / VRAM %.1fG", m->ram_used_gb, m->vram_used_gb);
+    TEL_FORMAT(buf, m, TEL_RAM_USED_GB | TEL_VRAM_USED_GB, "RAM %.1fG / VRAM %.1fG", m->ram_used_gb, m->vram_used_gb);
     ui_label_set_text_if_changed(s_ui.mem_hdr_val, buf);
-    snprintf(buf, sizeof(buf), "RAM  %d%%   %.1f / %.0f GB",
+    TEL_FORMAT(buf, m, TEL_RAM, "RAM  %d%%   %.1f / %.0f GB",
              (int)lroundf(s_ui.mem_st.ram_frac * 100.0f), m->ram_used_gb, m->ram_total_gb);
     ui_label_set_text_if_changed(s_ui.mem_ram_sub, buf);
-    snprintf(buf, sizeof(buf), "VRAM  %d%%  %.1f / %.0f GB",
+    TEL_FORMAT(buf, m, TEL_VRAM, "VRAM  %d%%  %.1f / %.0f GB",
              (int)lroundf(s_ui.mem_st.vram_frac * 100.0f), m->vram_used_gb, m->vram_total_gb);
     ui_label_set_text_if_changed(s_ui.mem_vram_sub, buf);
 
-    snprintf(buf, sizeof(buf), "%dW", (int)lroundf(m->cpu_power_w + m->gpu_power_w));
+    TEL_FORMAT(buf, m, TEL_POWER, "%dW", (int)lroundf(m->cpu_power_w + m->gpu_power_w));
     ui_label_set_text_if_changed(s_ui.total_pwr_lbl, buf);
 
     // 5. History scopes
     if (snap->hist_version != s_ui.last_hist_ver) {
         s_ui.last_hist_ver = snap->hist_version;
         for (int i = 0; i < TELEMETRY_HISTORY_LEN; i++) {
-            lv_chart_set_value_by_id(s_ui.cpu_chart, s_ui.cpu_ser, i, snap->hist_cpu_usage[i]);
-            lv_chart_set_value_by_id(s_ui.gpu_chart, s_ui.gpu_ser, i, snap->hist_gpu_usage[i]);
+            lv_chart_set_value_by_id(s_ui.cpu_chart, s_ui.cpu_ser, i, snap->hist_cpu_usage[i] < 0 ? LV_CHART_POINT_NONE : snap->hist_cpu_usage[i]);
+            lv_chart_set_value_by_id(s_ui.gpu_chart, s_ui.gpu_ser, i, snap->hist_gpu_usage[i] < 0 ? LV_CHART_POINT_NONE : snap->hist_gpu_usage[i]);
         }
         lv_chart_refresh(s_ui.cpu_chart);
         lv_chart_refresh(s_ui.gpu_chart);

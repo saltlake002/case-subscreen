@@ -76,7 +76,7 @@ bool gallery_store_decode_slot(uint8_t slot, lv_image_dsc_t *out_dsc);
 bool gallery_clip_prepare(uint16_t *out_frames, uint16_t *out_fps);
 bool gallery_clip_decode_frame(uint16_t frame_idx, lv_image_dsc_t *out_dsc);
 void gallery_clip_release_ram(void);
-void gallery_clip_delete(void);
+void gallery_store_list(void);
 
 /**
  * @brief 启动高速 4KB ACK 流控 + SHA-256 校验的 USB 上传（slot 0..9 为海报，GALLERY_CLIP_SLOT 为动态壁纸）。

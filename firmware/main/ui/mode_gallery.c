@@ -625,6 +625,16 @@ void mode_gallery_update(const telemetry_snapshot_t *tel)
 
     const bool cfg_changed = (tel->config_version != s_ui.last_cfg_ver);
     const bool gal_changed = (info.version != s_ui.last_gal_ver);
+    if (gal_changed && !info.has_clip) {
+        gallery_clip_release_ram();
+        if (s_clip_mode) {
+            s_clip_mode = s_poster_mode = s_has_decoded = false;
+            s_clip_frames = 0;
+        }
+    }
+    if (gal_changed && !s_clip_mode && !(info.slot_mask & (1U << s_cur_slot))) {
+        s_poster_mode = s_has_decoded = false;
+    }
     if (cfg_changed || gal_changed) {
         s_ui.last_cfg_ver = tel->config_version;
         s_ui.last_gal_ver = info.version;
@@ -713,11 +723,11 @@ void mode_gallery_update(const telemetry_snapshot_t *tel)
         ui_label_set_text_if_changed(s_ui.date_lbl, b);
 
         if (s_clip_mode) {
-            snprintf(b, sizeof(b), "%02u:%02u  |  LIVE %uFPS  |  CPU %dC",
+            TEL_FORMAT(b, &tel->smooth, TEL_CPU_TEMP, "%02u:%02u  |  LIVE %uFPS  |  CPU %dC",
                      (unsigned)tm.hour, (unsigned)tm.minute,
                      (unsigned)s_clip_fps, (int)lroundf(tel->smooth.cpu_temp));
         } else {
-            snprintf(b, sizeof(b), "%02u:%02u  |  CPU %dC  GPU %dC  |  #%02u",
+            TEL_FORMAT(b, &tel->smooth, TEL_CPU_TEMP | TEL_GPU_TEMP, "%02u:%02u  |  CPU %dC  GPU %dC  |  #%02u",
                      (unsigned)tm.hour, (unsigned)tm.minute,
                      (int)lroundf(tel->smooth.cpu_temp),
                      (int)lroundf(tel->smooth.gpu_temp),
@@ -727,9 +737,9 @@ void mode_gallery_update(const telemetry_snapshot_t *tel)
     }
 
     char cbuf[12], gbuf[12], pbuf[12];
-    snprintf(cbuf, sizeof(cbuf), "%dC", (int)lroundf(tel->smooth.cpu_temp));
-    snprintf(gbuf, sizeof(gbuf), "%dC", (int)lroundf(tel->smooth.gpu_temp));
-    snprintf(pbuf, sizeof(pbuf), "%d", (int)lroundf(tel->smooth.cpu_power_w + tel->smooth.gpu_power_w));
+    TEL_FORMAT(cbuf, &tel->smooth, TEL_CPU_TEMP, "%dC", (int)lroundf(tel->smooth.cpu_temp));
+    TEL_FORMAT(gbuf, &tel->smooth, TEL_GPU_TEMP, "%dC", (int)lroundf(tel->smooth.gpu_temp));
+    TEL_FORMAT(pbuf, &tel->smooth, TEL_POWER, "%d", (int)lroundf(tel->smooth.cpu_power_w + tel->smooth.gpu_power_w));
     ui_label_set_text_if_changed(s_ui.foot_cpu, cbuf);
     ui_label_set_text_if_changed(s_ui.foot_gpu, gbuf);
     ui_label_set_text_if_changed(s_ui.foot_pwr, pbuf);

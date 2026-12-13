@@ -1,5 +1,8 @@
 // -*- coding: utf-8 -*-
 #include "pad_store.h"
+#include "esp_timer.h"
+
+static int64_t s_mic_at;
 
 #include <string.h>
 
@@ -53,10 +56,12 @@ void pad_store_init(void)
     portEXIT_CRITICAL(&s_lock);
 }
 
-void pad_store_push_status(bool mic_muted, bool high_perf, const char *audio_out)
+void pad_store_push_status(bool mic_known, bool mic_muted, bool high_perf, const char *audio_out)
 {
     portENTER_CRITICAL(&s_lock);
-    s_st.mic_muted = mic_muted;
+    s_mic_at = esp_timer_get_time();
+    s_st.mic_known = mic_known;
+    s_st.mic_muted = mic_known && mic_muted;
     s_st.high_perf = high_perf;
     copy_label(s_st.audio_out, sizeof(s_st.audio_out), audio_out, "DEFAULT");
     s_st.version++;
@@ -74,10 +79,10 @@ void pad_store_set_slot_label(uint8_t slot, const char *title, const char *sub, 
     portEXIT_CRITICAL(&s_lock);
 }
 
-void pad_store_toggle_local_mic(void)
+void pad_store_invalidate_mic(void)
 {
     portENTER_CRITICAL(&s_lock);
-    s_st.mic_muted = !s_st.mic_muted;
+    s_st.mic_known = s_st.mic_muted = false;
     s_st.version++;
     portEXIT_CRITICAL(&s_lock);
 }
@@ -94,6 +99,10 @@ void pad_store_get(pad_status_t *out)
 {
     if (out == NULL) return;
     portENTER_CRITICAL(&s_lock);
+    if (s_st.mic_known && esp_timer_get_time() - s_mic_at > 7000000LL) {
+        s_st.mic_known = s_st.mic_muted = false;
+        s_st.version++;
+    }
     *out = s_st;
     portEXIT_CRITICAL(&s_lock);
 }

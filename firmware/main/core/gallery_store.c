@@ -4,6 +4,7 @@
 #include "gallery_store.h"
 
 #include <stdatomic.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -112,6 +113,45 @@ static void slot_path(uint8_t slot, char *buf, size_t sz, bool tmp)
     }
 }
 
+// FAT does not replace an existing destination on rename. Keep a recoverable
+// sibling until the new name is committed, including across an interrupted boot.
+static void backup_path(uint8_t slot, char path[40])
+{
+    slot_path(slot, path, 40, false);
+    strcpy(strrchr(path, '.'), ".bak");
+}
+
+static bool remove_if_present(const char *path)
+{
+    return unlink(path) == 0 || errno == ENOENT;
+}
+
+static bool recover_slot(uint8_t slot)
+{
+    char dst[40], bak[40];
+    struct stat st;
+    slot_path(slot, dst, sizeof(dst), false);
+    backup_path(slot, bak);
+    if (stat(bak, &st) != 0) return errno == ENOENT;
+    if (stat(dst, &st) == 0) return remove_if_present(bak);
+    return errno == ENOENT && rename(bak, dst) == 0;
+}
+
+static bool commit_slot(uint8_t slot, const char *tmp, const char *dst)
+{
+    char bak[40];
+    backup_path(slot, bak);
+    if (!recover_slot(slot)) return false;
+    bool saved = rename(dst, bak) == 0;
+    if (!saved && errno != ENOENT) return false;
+    if (rename(tmp, dst) != 0) {
+        if (saved && rename(bak, dst) != 0) ESP_LOGE(TAG, "恢复旧文件失败，保留 %s", bak);
+        return false;
+    }
+    if (saved && !remove_if_present(bak)) ESP_LOGW(TAG, "待清理旧文件 %s", bak);
+    return true;
+}
+
 static bool probe_clip_header(uint16_t *out_frames, uint16_t *out_fps)
 {
     char path[40];
@@ -146,7 +186,7 @@ static void rescan_slots(void)
     struct stat st;
     for (uint8_t i = 0; i < GALLERY_MAX_SLOTS; i++) {
         slot_path(i, path, sizeof(path), false);
-        if (stat(path, &st) == 0 && st.st_size > 128 && (uint32_t)st.st_size <= GAL_MAX_FILE_BYTES) {
+        if (stat(path, &st) == 0 && st.st_size >= 128 && (uint32_t)st.st_size <= GAL_MAX_FILE_BYTES) {
             mask |= (uint16_t)(1U << i);
             count++;
         }
@@ -207,6 +247,13 @@ esp_err_t gallery_store_init(void)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "挂载 7MB storage FATFS 失败: %s", esp_err_to_name(err));
         return err;
+    }
+
+    for (int i = 0; i <= GALLERY_MAX_SLOTS; ++i) {
+        uint8_t slot = i == GALLERY_MAX_SLOTS ? GALLERY_CLIP_SLOT : (uint8_t)i;
+        char tmp[40];
+        slot_path(slot, tmp, sizeof(tmp), true);
+        if (!recover_slot(slot) || !remove_if_present(tmp)) return ESP_FAIL;
     }
 
     const jpeg_decode_engine_cfg_t dec_cfg = {
@@ -554,14 +601,31 @@ bool gallery_clip_decode_frame(uint16_t frame_idx, lv_image_dsc_t *out_dsc)
                                       s_rgb565_buf, s_rgb565_cap, 440, 1844, out_dsc);
 }
 
-void gallery_clip_delete(void)
+void gallery_store_list(void)
 {
-    gallery_clip_release_ram();
-    if (!s_info.mounted) return;
-    char path[40];
-    slot_path(GALLERY_CLIP_SLOT, path, sizeof(path), false);
-    (void)unlink(path);
-    rescan_slots();
+    gallery_info_t info;
+    gallery_store_get_info(&info);
+    if (!info.mounted || atomic_load(&s_up_active)) {
+        reply_str("$GAL_ERR,NOT_READY\n");
+        return;
+    }
+    // Treat even malformed files as occupied. Never silently overwrite them.
+    unsigned mask = 0, clip = 0;
+    for (int i = 0; i <= GALLERY_MAX_SLOTS; ++i) {
+        char path[40];
+        struct stat st;
+        slot_path(i == GALLERY_MAX_SLOTS ? GALLERY_CLIP_SLOT : (uint8_t)i, path, sizeof(path), false);
+        if (stat(path, &st) == 0) {
+            if (i == GALLERY_MAX_SLOTS) clip = 1;
+            else mask |= 1U << i;
+        } else if (errno != ENOENT) {
+            reply_str("$GAL_ERR,STAT\n");
+            return;
+        }
+    }
+    char msg[48];
+    snprintf(msg, sizeof(msg), "$GAL_LIST,%u,%u\n", mask, clip);
+    reply_str(msg);
 }
 
 static void gal_upload_worker(void *arg)
@@ -617,7 +681,10 @@ static void gal_upload_worker(void *arg)
             reply_str("$GAL_ERR,WRITE_FAIL\n");
             goto cleanup;
         }
-        (void)psa_hash_update(&hash_op, s_chunk_buf, n);
+        if (psa_hash_update(&hash_op, s_chunk_buf, n) != PSA_SUCCESS) {
+            reply_str("$GAL_ERR,SHA_UPDATE\n");
+            goto cleanup;
+        }
         received += (uint32_t)n;
 
         const uint32_t rem = s_up_total - received;
@@ -640,22 +707,23 @@ static void gal_upload_worker(void *arg)
         reply_str(msg);
     }
 
-    fflush(fp);
-    fclose(fp);
+    bool flushed = fflush(fp) == 0 && fsync(fileno(fp)) == 0;
+    int closed = fclose(fp);
     fp = NULL;
+    if (!flushed || closed != 0) {
+        reply_str("$GAL_ERR,FLUSH_FAIL\n");
+        goto cleanup;
+    }
 
     uint8_t actual_sha[32] = {0};
     size_t hlen = 0;
     if (psa_hash_finish(&hash_op, actual_sha, sizeof(actual_sha), &hlen) != PSA_SUCCESS ||
         hlen != 32 || memcmp(actual_sha, s_up_sha, 32) != 0) {
-        unlink(tmp_path);
         reply_str("$GAL_ERR,SHA256_MISMATCH\n");
         goto cleanup;
     }
 
-    (void)unlink(dst_path);
-    if (rename(tmp_path, dst_path) != 0) {
-        unlink(tmp_path);
+    if (!commit_slot(s_up_slot, tmp_path, dst_path)) {
         reply_str("$GAL_ERR,RENAME_FAIL\n");
         goto cleanup;
     }
@@ -676,14 +744,14 @@ static void gal_upload_worker(void *arg)
 cleanup:
     if (fp != NULL) {
         fclose(fp);
-        unlink(tmp_path);
     }
+    if (!ok) (void)remove_if_present(tmp_path);
     psa_hash_abort(&hash_op);
-    atomic_store(&s_up_active, false);
     if (s_progress != NULL) {
         s_progress(false, ok ? 100 : 0, NULL);
     }
     s_up_worker = NULL;
+    atomic_store(&s_up_active, false);
     vTaskDelete(NULL);
 }
 
@@ -747,30 +815,39 @@ void gallery_upload_feed_bytes(const uint8_t *data, size_t len)
     }
 }
 
+// Only LVGL owns the decoded clip cache. USB changes files and publishes
+// the new generation; the next LVGL update retires the old cache.
+static bool delete_files(uint8_t slot)
+{
+    char path[40];
+    backup_path(slot, path);
+    if (!remove_if_present(path)) return false;
+    slot_path(slot, path, sizeof(path), false);
+    return remove_if_present(path);
+}
+
 void gallery_store_delete_slot(uint8_t slot)
 {
-    if (!s_info.mounted) return;
-    if (slot == GALLERY_CLIP_SLOT) {
-        gallery_clip_delete();
+    if (!s_info.mounted || atomic_load(&s_up_active) ||
+        (slot >= GALLERY_MAX_SLOTS && slot != GALLERY_CLIP_SLOT)) {
+        reply_str("$GAL_ERR,NOT_READY\n");
         return;
     }
-    if (slot >= GALLERY_MAX_SLOTS) return;
-    char path[40];
-    slot_path(slot, path, sizeof(path), false);
-    (void)unlink(path);
+    bool ok = delete_files(slot);
     rescan_slots();
+    reply_str(ok ? "$GAL_DELETED\n" : "$GAL_ERR,DELETE\n");
 }
 
 void gallery_store_clear_all(void)
 {
-    gallery_clip_release_ram();
-    if (!s_info.mounted) return;
-    char path[40];
-    for (uint8_t i = 0; i < GALLERY_MAX_SLOTS; i++) {
-        slot_path(i, path, sizeof(path), false);
-        (void)unlink(path);
+    if (!s_info.mounted || atomic_load(&s_up_active)) {
+        reply_str("$GAL_ERR,NOT_READY\n");
+        return;
     }
-    slot_path(GALLERY_CLIP_SLOT, path, sizeof(path), false);
-    (void)unlink(path);
+    bool ok = delete_files(GALLERY_CLIP_SLOT);
+    for (uint8_t i = 0; i < GALLERY_MAX_SLOTS; ++i) {
+        if (!delete_files(i)) ok = false;
+    }
     rescan_slots();
+    reply_str(ok ? "$GAL_CLEARED\n" : "$GAL_ERR,CLEAR_PARTIAL\n");
 }

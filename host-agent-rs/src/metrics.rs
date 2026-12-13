@@ -115,7 +115,22 @@ fn xor_checksum(payload: &str) -> u8 {
     payload.bytes().fold(0u8, |acc, b| acc ^ b)
 }
 
-fn wrap_frame(body: &str) -> String {
+pub fn extended_frame(frame: &str, valid: u16) -> Result<String, String> {
+    let (fields, _) = frame.strip_prefix("$M,").and_then(|s| s.split_once('*'))
+        .ok_or("无效遥测帧")?;
+    Ok(wrap_frame(&format!("M2,{},{}", valid & 0x3fff, fields)))
+}
+
+#[test]
+fn extended_metrics_preserve_missing_and_real_zero() {
+    let frame = Metrics::default().encode_frame();
+    let live = extended_frame(&frame, CPU_TEMP).unwrap();
+    assert!(live.starts_with("$M2,2,"));
+    assert_ne!(live, extended_frame(&frame, 0).unwrap());
+    assert_eq!(live.split(',').count(), 16);
+}
+
+pub(crate) fn wrap_frame(body: &str) -> String {
     format!("${}*{:02X}\n", body, xor_checksum(body))
 }
 
@@ -233,11 +248,11 @@ pub fn encode_media_cmd(
     wrap_frame(&body)
 }
 
-pub fn encode_pad_cmd(mic_muted: bool, high_perf: bool, audio_out: &str) -> String {
+pub fn encode_pad_cmd(mic_muted: Option<bool>, high_perf: bool, audio_out: &str) -> String {
     let out = sanitize_media_field(audio_out, 20, "DEFAULT");
     let body = format!(
         "PAD,{},{},{out}",
-        if mic_muted { 1 } else { 0 },
+        mic_muted.map_or(2, u8::from),
         if high_perf { 1 } else { 0 }
     );
     wrap_frame(&body)
@@ -489,7 +504,8 @@ mod tests {
         assert_eq!(mb, "MEDIA,1,95,210,InstantCrush|Daft Punk|SPOTIFY");
         assert_eq!(xor_checksum(mb), u8::from_str_radix(mc, 16).unwrap());
 
-        let pf = encode_pad_cmd(true, false, "HEADSET");
+        assert!(encode_pad_cmd(None, false, "HEADSET").starts_with("$PAD,2,0,"));
+        let pf = encode_pad_cmd(Some(true), false, "HEADSET");
         let (pb, pc) = pf.trim().trim_start_matches('$').split_once('*').unwrap();
         assert_eq!(pb, "PAD,1,0,HEADSET");
         assert_eq!(xor_checksum(pb), u8::from_str_radix(pc, 16).unwrap());

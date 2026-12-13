@@ -129,6 +129,16 @@ static lv_color_t s_accent_col = {0};
 // 跨线程原子请求
 static atomic_int s_req_face = -1;
 static atomic_int s_req_mode = -1;
+static atomic_int s_req_dim = -1;
+static bool s_host_dim;
+void ui_manager_request_dim(bool dim) { atomic_store(&s_req_dim, dim); }
+
+static void apply_effective_brightness(void)
+{
+    uint8_t b = brightness_ctrl_get();
+    (void)bsp_display_set_brightness(s_host_dim && b > 35 ? 35 : b);
+}
+
 static atomic_int s_req_bl = -1;
 static atomic_int s_req_sleep = -1;
 static atomic_int s_req_rot180 = -1;
@@ -169,7 +179,7 @@ static void send_framed_usb(const char *body)
 
 static void on_touch_wake_cb(void)
 {
-    atomic_store(&s_req_sleep, 0);
+    atomic_store(&s_req_sleep, 2); // Explicit touch, distinct from host wake.
 }
 
 static void on_audio_action_cb(const char *action_cmd)
@@ -348,7 +358,7 @@ static void restore_from_offline_dim(void)
 {
     if (!s_offline_dimmed) return;
     s_offline_dimmed = false;
-    (void)bsp_display_set_brightness(brightness_ctrl_get());
+    apply_effective_brightness();
     if (s_pre_dim_mode < UI_MODE_COUNT && s_cur_mode != s_pre_dim_mode) {
         jump_to_mode(s_pre_dim_mode, LV_ANIM_OFF, false);
     }
@@ -651,8 +661,12 @@ static void update_active_mon_face(const telemetry_snapshot_t *snap)
     }
 }
 
+static atomic_bool s_tick_seen;
+bool ui_manager_tick_seen(void) { return atomic_load(&s_tick_seen); }
+
 static void ui_tick_timer_cb(lv_timer_t *timer)
 {
+    if (!atomic_load(&s_tick_seen)) atomic_store(&s_tick_seen, true);
     (void)timer;
     const int64_t now = esp_timer_get_time();
     const float dt = (s_last_tick_us > 0) ? ((float)(now - s_last_tick_us) / 1000000.0f) : 0.0167f;
@@ -666,7 +680,9 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
 
     // 2. 消费跨线程控制请求
     const int rsleep = atomic_exchange(&s_req_sleep, -1);
-    if (rsleep == 0 || rsleep == 1) {
+    static int64_t touch_until_us;
+    if (rsleep == 2) touch_until_us = now + 30000000LL;
+    if (rsleep >= 0 && rsleep <= 2) {
         apply_sleep_in_lvgl(rsleep == 1, false);
     } else if (atomic_exchange(&s_req_live_wake, false) && bsp_display_is_sleeping() && s_auto_slept) {
         apply_sleep_in_lvgl(false, false);
@@ -701,9 +717,12 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
         schedule_state_tx();
     }
     const int rb = atomic_exchange(&s_req_bl, -1);
-    if (rb >= 0 && rb <= 100) {
+    const int dim = atomic_exchange(&s_req_dim, -1);
+    if (dim >= 0) s_host_dim = dim != 0;
+    if (rb >= 0 && rb <= 100 && rb != brightness_ctrl_get()) {
         brightness_ctrl_set((uint8_t)rb);
     }
+    if ((dim >= 0 || rb >= 0) && !s_offline_dimmed) apply_effective_brightness();
     if (atomic_exchange(&s_req_theme_save, false)) {
         s_theme_dirty = true;
         s_theme_dirty_us = now;
@@ -742,7 +761,7 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
     // 两级 PC 离线守护：断连 30s 平滑降暗切夜间翻页钟（不写 NVS）；断连 180s 彻底息屏防烧屏；PC 回连秒醒
     if (snap.mode == TELEMETRY_MODE_LIVE && s_offline_dimmed) {
         restore_from_offline_dim();
-    } else if (snap.mode == TELEMETRY_MODE_OFFLINE && !snap.demo_forced) {
+    } else if (snap.mode == TELEMETRY_MODE_OFFLINE && !snap.demo_forced && now >= touch_until_us) {
         if (snap.age_ms >= OFFLINE_SLEEP_MS) {
             apply_sleep_in_lvgl(true, true);
             return;
@@ -764,9 +783,7 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
     }
 
     // 顶部 2px 状态光带：高温红警或番茄钟到点 60Hz 呼吸 > LIVE 信号色 > 离线暗灰
-    const bool thermal_alert = (snap.smooth.cpu_temp >= (float)snap.cpu_alert_c) ||
-                               (snap.smooth.gpu_temp >= (float)snap.gpu_alert_c) ||
-                               mode_pad_pomodoro_alarming();
+    const bool thermal_alert = telemetry_hot(&snap) || mode_pad_pomodoro_alarming();
     if (thermal_alert) {
         s_alert_pulse_phase += dt * 5.0f;
         if (s_alert_pulse_phase > 6.2831853f) s_alert_pulse_phase -= 6.2831853f;
@@ -940,7 +957,10 @@ esp_err_t ui_manager_init(lv_display_t *disp)
 
     s_last_tick_us = esp_timer_get_time();
     s_last_shift_us = s_last_tick_us;
-    lv_timer_create(ui_tick_timer_cb, 16, NULL);
+    if (lv_timer_create(ui_tick_timer_cb, 16, NULL) == NULL) {
+        lvgl_port_unlock();
+        return ESP_ERR_NO_MEM;
+    }
 
     lvgl_port_unlock();
     return ESP_OK;

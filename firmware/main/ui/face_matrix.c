@@ -228,7 +228,7 @@ static void on_dot_hist_draw(lv_event_t *e)
 
     for (int x = 0; x < cols; x++) {
         int v = st->cols[x];
-        if (v < 0) v = 0;
+        if (v < 0) continue;
         if (v > 100) v = 100;
         int h_rows = (int)lroundf(((float)v / 100.0f) * (float)rows);
         if (h_rows < 1 && v > 0) h_rows = 1;
@@ -453,28 +453,28 @@ void face_matrix_update(const telemetry_snapshot_t *snap)
         const int fps_i = (int)lroundf(m->fps);
         ui_label_set_text_if_changed(s_ui.hero_cap_l, "FPS // ETW");
         if (m->fps_1p_low > 1.0f) {
-            snprintf(buf, sizeof(buf), "1%% LOW  %d", (int)lroundf(m->fps_1p_low));
+            TEL_FORMAT(buf, m, TEL_FPS_1P_LOW, "1%% LOW  %d", (int)lroundf(m->fps_1p_low));
         } else {
             snprintf(buf, sizeof(buf), "1%% LOW  --");
         }
         ui_label_set_text_if_changed(s_ui.hero_cap_r, buf);
         ui_set_text_color_if_changed(s_ui.hero_cap_r, accent);
 
-        snprintf(buf, sizeof(buf), "%d", fps_i);
+        TEL_FORMAT(buf, m, TEL_FPS, "%d", fps_i);
         s_ui.hero_txt.pitch = 15;
         s_ui.hero_txt.diam = 10;
         set_dot_text(s_ui.hero_txt_obj, &s_ui.hero_txt, buf, -1, accent);
         set_dot_bar(s_ui.hero_bar_obj, &s_ui.hero_bar, m->fps / 240.0f);
     } else {
-        const float tw = m->cpu_power_w + m->gpu_power_w;
+        const float tw = telemetry_has(m, TEL_POWER) ? m->cpu_power_w + m->gpu_power_w : 0.0f;
         ui_label_set_text_if_changed(s_ui.hero_cap_l, "POWER // IDLE");
-        snprintf(buf, sizeof(buf), "CPU %dW  GPU %dW",
+        TEL_FORMAT(buf, m, TEL_POWER, "CPU %dW  GPU %dW",
                  (int)lroundf(m->cpu_power_w), (int)lroundf(m->gpu_power_w));
         ui_label_set_text_if_changed(s_ui.hero_cap_r, buf);
         ui_set_text_color_if_changed(s_ui.hero_cap_r, UI_COLOR_SILVER);
 
         const int tw_i = (int)lroundf(tw);
-        snprintf(buf, sizeof(buf), "%dW", tw_i);
+        TEL_FORMAT(buf, m, TEL_POWER, "%dW", tw_i);
         const char *wpos = strchr(buf, 'W');
         const int32_t acc = (wpos != NULL) ? (int32_t)(wpos - buf) : -1;
         s_ui.hero_txt.pitch = (tw_i >= 1000) ? 12 : 15;
@@ -484,51 +484,51 @@ void face_matrix_update(const telemetry_snapshot_t *snap)
     }
 
     // 2. CPU
-    snprintf(buf, sizeof(buf), "%.2f GHZ  %dW", m->cpu_clock_mhz / 1000.0f, (int)lroundf(m->cpu_power_w));
+    TEL_FORMAT(buf, m, TEL_CPU_CLOCK_MHZ | TEL_CPU_POWER_W, "%.2f GHZ  %dW", m->cpu_clock_mhz / 1000.0f, (int)lroundf(m->cpu_power_w));
     ui_label_set_text_if_changed(s_ui.cpu_cap_r, buf);
 
     const int ct = (int)lroundf(m->cpu_temp);
     const bool cpu_hot = (m->cpu_temp >= (float)snap->cpu_alert_c);
-    snprintf(buf, sizeof(buf), "%ddC", ct);
+    TEL_FORMAT(buf, m, TEL_CPU_TEMP, "%ddC", ct);
     const char *cd = strchr(buf, 'd');
     const int32_t cpu_acc = cpu_hot ? 0 : ((cd != NULL) ? (int32_t)(cd - buf) : -1);
     set_dot_text(s_ui.cpu_txt_obj, &s_ui.cpu_txt, buf, cpu_acc, cpu_hot ? UI_COLOR_RED : accent);
 
-    snprintf(buf, sizeof(buf), "LOAD  %d%%\nTCTL  %s",
+    TEL_FORMAT(buf, m, TEL_CPU_USAGE | TEL_CPU_TEMP, "LOAD  %d%%\nTCTL  %s",
              (int)lroundf(m->cpu_usage), cpu_hot ? "HOT" : "OK");
     ui_label_set_text_if_changed(s_ui.cpu_stats, buf);
 
     // 3. GPU
-    snprintf(buf, sizeof(buf), "%d MHZ  %dW", (int)lroundf(m->gpu_clock_mhz), (int)lroundf(m->gpu_power_w));
+    TEL_FORMAT(buf, m, TEL_GPU_CLOCK_MHZ | TEL_GPU_POWER_W, "%d MHZ  %dW", (int)lroundf(m->gpu_clock_mhz), (int)lroundf(m->gpu_power_w));
     ui_label_set_text_if_changed(s_ui.gpu_cap_r, buf);
 
     const int gt = (int)lroundf(m->gpu_temp);
     const bool gpu_hot = (m->gpu_temp >= (float)snap->gpu_alert_c);
-    snprintf(buf, sizeof(buf), "%ddC", gt);
+    TEL_FORMAT(buf, m, TEL_GPU_TEMP, "%ddC", gt);
     const char *gd = strchr(buf, 'd');
     const int32_t gpu_acc = gpu_hot ? 0 : ((gd != NULL) ? (int32_t)(gd - buf) : -1);
     set_dot_text(s_ui.gpu_txt_obj, &s_ui.gpu_txt, buf, gpu_acc, gpu_hot ? UI_COLOR_RED : accent);
 
-    snprintf(buf, sizeof(buf), "LOAD  %d%%\nVRAM  %.1fG",
+    TEL_FORMAT(buf, m, TEL_GPU_USAGE | TEL_VRAM_USED_GB, "LOAD  %d%%\nVRAM  %.1fG",
              (int)lroundf(m->gpu_usage), m->vram_used_gb);
     ui_label_set_text_if_changed(s_ui.gpu_stats, buf);
 
     // 4. Memory
     const float ram_f = (m->ram_total_gb > 0.1f) ? (m->ram_used_gb / m->ram_total_gb) : 0.0f;
-    snprintf(buf, sizeof(buf), "RAM // %.1f / %.0f GB", m->ram_used_gb, m->ram_total_gb);
+    TEL_FORMAT(buf, m, TEL_RAM, "RAM // %.1f / %.0f GB", m->ram_used_gb, m->ram_total_gb);
     ui_label_set_text_if_changed(s_ui.ram_cap_l, buf);
-    snprintf(buf, sizeof(buf), "%d%%", (int)lroundf(ram_f * 100.0f));
+    TEL_FORMAT(buf, m, TEL_RAM, "%d%%", (int)lroundf(ram_f * 100.0f));
     ui_label_set_text_if_changed(s_ui.ram_cap_r, buf);
     set_dot_bar(s_ui.ram_bar_obj, &s_ui.ram_bar, ram_f);
 
     const float vram_f = (m->vram_total_gb > 0.1f) ? (m->vram_used_gb / m->vram_total_gb) : 0.0f;
-    snprintf(buf, sizeof(buf), "VRAM // %.1f / %.0f GB", m->vram_used_gb, m->vram_total_gb);
+    TEL_FORMAT(buf, m, TEL_VRAM, "VRAM // %.1f / %.0f GB", m->vram_used_gb, m->vram_total_gb);
     ui_label_set_text_if_changed(s_ui.vram_cap_l, buf);
-    snprintf(buf, sizeof(buf), "%d%%", (int)lroundf(vram_f * 100.0f));
+    TEL_FORMAT(buf, m, TEL_VRAM, "%d%%", (int)lroundf(vram_f * 100.0f));
     ui_label_set_text_if_changed(s_ui.vram_cap_r, buf);
     set_dot_bar(s_ui.vram_bar_obj, &s_ui.vram_bar, vram_f);
 
-    snprintf(buf, sizeof(buf), "%dW", (int)lroundf(m->cpu_power_w + m->gpu_power_w));
+    TEL_FORMAT(buf, m, TEL_POWER, "%dW", (int)lroundf(m->cpu_power_w + m->gpu_power_w));
     ui_label_set_text_if_changed(s_ui.total_pwr_lbl, buf);
 
     // 5. Equalizer history matrices

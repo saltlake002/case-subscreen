@@ -13,6 +13,8 @@
 #include "core/telemetry_store.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "ui/ui_manager.h"
 
 static const char *TAG = "subscreen_app";
@@ -66,6 +68,7 @@ void app_main(void)
     lv_display_t *disp = NULL;
     if (bsp_display_init(init_bl, init_rot180, &disp) != ESP_OK) {
         ESP_LOGE(TAG, "屏幕初始化失败，停止启动");
+        usb_ota_finish_boot(false);
         return;
     }
 
@@ -76,7 +79,10 @@ void app_main(void)
     }
 
     // 5. 构建 Monolith OS v4.0 5 模态 LVGL 界面
-    ESP_ERROR_CHECK(ui_manager_init(disp));
+    if (ui_manager_init(disp) != ESP_OK) {
+        usb_ota_finish_boot(false);
+        return;
+    }
 
     // 6. 初始化免拔线 USB 高速 OTA 引擎、画廊上传引擎、音频封面位图通道与双向协议回调
     usb_ota_init(usb_link_send, ui_manager_set_ota_progress);
@@ -89,6 +95,7 @@ void app_main(void)
         .on_page_req = ui_manager_request_face,
         .on_mode_req = ui_manager_request_mode,
         .on_brightness_req = ui_manager_request_brightness,
+        .on_dim_req = ui_manager_request_dim,
         .on_theme_req = ui_manager_notify_theme_changed,
         .on_sleep_req = ui_manager_request_sleep,
         .on_rot180_req = ui_manager_request_rot180,
@@ -100,12 +107,23 @@ void app_main(void)
     };
     protocol_init(&proto_cbs);
 
-    if (usb_link_init() != ESP_OK) {
-        ESP_LOGW(TAG, "USB CDC 通道启动失败，保持离线演示模式");
+    // Check local readiness only. A disconnected PC is a valid boot.
+    const bool usb_ok = usb_link_init() == ESP_OK;
+    bool healthy = usb_ok;
+    if (usb_ok) {
+        healthy = false;
+        for (int i = 0; i < 150; ++i) {
+            if (ui_manager_tick_seen() && bsp_display_frame_submitted()) {
+                healthy = true;
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
     }
-
-    // 7. 核心硬件自检通过：确认当前 OTA 槽位有效，取消自动回滚
-    usb_ota_confirm_running_app();
+    if (!usb_ota_finish_boot(healthy)) {
+        ESP_LOGE(TAG, "启动自检失败，未确认 OTA 镜像");
+        return;
+    }
 
     ESP_LOGI(TAG, "Monolith OS v4.0 就绪：440x1920 @ 60Hz, 方向=%s, CIE背光=%u%%, 分区=%s",
              init_rot180 ? "180°" : "0°", init_bl, usb_ota_running_partition_label());

@@ -137,7 +137,12 @@ impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(h) = self.worker.take() {
-            let _ = h.join();
+            // A stuck third-party COM provider must not hold process shutdown.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !h.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if h.is_finished() { let _ = h.join(); }
         }
     }
 }
@@ -567,7 +572,26 @@ struct MediaPollResult {
     source: String,
 }
 
-fn poll_smtc(mgr: &Option<GlobalSystemMediaTransportControlsSessionManager>) -> Option<MediaPollResult> {
+// Avoid WinRT's unbounded .get() on the WASAPI worker.
+fn media_result<T: windows::core::RuntimeType + 'static>(
+    op: windows::Foundation::IAsyncOperation<T>, stop: &AtomicBool,
+) -> Option<T> {
+    use windows::Foundation::AsyncStatus;
+    let deadline = Instant::now() + Duration::from_millis(350);
+    loop {
+        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+            let _ = op.Cancel();
+            return None;
+        }
+        match op.Status().ok()? {
+            AsyncStatus::Completed => return op.GetResults().ok(),
+            AsyncStatus::Started => thread::sleep(Duration::from_millis(5)),
+            _ => return None,
+        }
+    }
+}
+
+fn poll_smtc(stop: &AtomicBool, mgr: &Option<GlobalSystemMediaTransportControlsSessionManager>) -> Option<MediaPollResult> {
     let mgr = mgr.as_ref()?;
     let session = mgr.GetCurrentSession().ok()?;
     let source = session
@@ -593,7 +617,7 @@ fn poll_smtc(mgr: &Option<GlobalSystemMediaTransportControlsSessionManager>) -> 
     let (title, artist) = session
         .TryGetMediaPropertiesAsync()
         .ok()
-        .and_then(|op| op.get().ok())
+        .and_then(|op| media_result(op, &stop))
         .map(|props| {
             let t = props.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
             let a = props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
@@ -617,19 +641,22 @@ fn poll_smtc(mgr: &Option<GlobalSystemMediaTransportControlsSessionManager>) -> 
 
 /// Fetches current SMTC album cover thumbnail bytes and converts them to 144x144 JPEG + 144x144 BGRA.
 fn poll_smtc_cover_art(
+    stop: &AtomicBool,
     mgr: &Option<GlobalSystemMediaTransportControlsSessionManager>,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     let mgr = mgr.as_ref()?;
     let session = mgr.GetCurrentSession().ok()?;
-    let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
+    let props = media_result(session.TryGetMediaPropertiesAsync().ok()?, stop)?;
     let thumb_ref = props.Thumbnail().ok()?;
-    let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
+    let stream = media_result(thumb_ref.OpenReadAsync().ok()?, stop)?;
     let size = stream.Size().ok()? as usize;
     if size < 64 || size > 6 * 1024 * 1024 {
         return None;
     }
     let reader = DataReader::CreateDataReader(&stream).ok()?;
-    let loaded = reader.LoadAsync(size as u32).ok()?.get().ok()? as usize;
+    let load = reader.LoadAsync(size as u32).ok()?;
+    let op = windows::core::Interface::cast::<windows::Foundation::IAsyncOperation<u32>>(&load).ok()?;
+    let loaded = media_result(op, stop)? as usize;
     if loaded < 64 {
         return None;
     }
@@ -763,6 +790,7 @@ fn send_media_vk(vk: VIRTUAL_KEY) {
 }
 
 fn execute_action(
+    stop: &AtomicBool,
     act: &str,
     smtc: &Option<GlobalSystemMediaTransportControlsSessionManager>,
     cap: &Option<WasapiCapture>,
@@ -773,9 +801,9 @@ fn execute_action(
                 .as_ref()
                 .and_then(|m| m.GetCurrentSession().ok())
                 .and_then(|s| s.TrySkipPreviousAsync().ok())
-                .and_then(|op| op.get().ok())
+                .and_then(|op| media_result(op, &stop))
                 .unwrap_or(false);
-            if !ok {
+            if !ok && !stop.load(Ordering::Acquire) {
                 send_media_vk(VK_MEDIA_PREV_TRACK);
             }
         }
@@ -784,9 +812,9 @@ fn execute_action(
                 .as_ref()
                 .and_then(|m| m.GetCurrentSession().ok())
                 .and_then(|s| s.TryTogglePlayPauseAsync().ok())
-                .and_then(|op| op.get().ok())
+                .and_then(|op| media_result(op, &stop))
                 .unwrap_or(false);
-            if !ok {
+            if !ok && !stop.load(Ordering::Acquire) {
                 send_media_vk(VK_MEDIA_PLAY_PAUSE);
             }
         }
@@ -795,9 +823,9 @@ fn execute_action(
                 .as_ref()
                 .and_then(|m| m.GetCurrentSession().ok())
                 .and_then(|s| s.TrySkipNextAsync().ok())
-                .and_then(|op| op.get().ok())
+                .and_then(|op| media_result(op, &stop))
                 .unwrap_or(false);
-            if !ok {
+            if !ok && !stop.load(Ordering::Acquire) {
                 send_media_vk(VK_MEDIA_NEXT_TRACK);
             }
         }
@@ -912,10 +940,10 @@ fn run_audio_thread(
                     if smtc.is_none() && Instant::now() >= next_smtc_init {
                         smtc = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                             .ok()
-                            .and_then(|op| op.get().ok());
+                            .and_then(|op| media_result(op, &stop));
                         next_smtc_init = Instant::now() + Duration::from_secs(5);
                     }
-                    execute_action(&act, &smtc, &cap);
+                    execute_action(&stop, &act, &smtc, &cap);
                     force_media_poll = true;
                 }
             }
@@ -946,17 +974,17 @@ fn run_audio_thread(
                 if smtc.is_none() && Instant::now() >= next_smtc_init {
                     smtc = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                         .ok()
-                        .and_then(|op| op.get().ok());
+                        .and_then(|op| media_result(op, &stop));
                     next_smtc_init = Instant::now() + Duration::from_secs(10);
                 }
-                let playing = poll_smtc(&smtc).map(|m| m.playing).unwrap_or(false);
+                let playing = poll_smtc(&stop, &smtc).map(|m| m.playing).unwrap_or(false);
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.audio.playing = playing;
             }
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(AudioCmd::SessionLocked(locked)) => session_locked = locked,
                 Ok(AudioCmd::Action(act)) => {
-                    execute_action(&act, &smtc, &cap);
+                    execute_action(&stop, &act, &smtc, &cap);
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -972,12 +1000,12 @@ fn run_audio_thread(
         if smtc.is_none() && now >= next_smtc_init {
             smtc = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                 .ok()
-                .and_then(|op| op.get().ok());
+                .and_then(|op| media_result(op, &stop));
             next_smtc_init = now + Duration::from_secs(10);
         }
         if force_media_poll || usb_just_connected || now >= next_smtc_poll {
             next_smtc_poll = now + Duration::from_millis(900);
-            if let Some(m) = poll_smtc(&smtc) {
+            if let Some(m) = poll_smtc(&stop, &smtc) {
                 latest_media = m;
             } else {
                 latest_media.playing = false;
@@ -994,7 +1022,7 @@ fn run_audio_thread(
                 last_track_key = track_key;
                 // Extract album cover art ONLY on track change
                 if latest_media.title != "AUDIO STANDBY" {
-                    if let Some((jpg, bgra)) = poll_smtc_cover_art(&smtc) {
+                    if let Some((jpg, bgra)) = poll_smtc_cover_art(&stop, &smtc) {
                         cached_art_jpg = Some(Arc::from(jpg));
                         cached_art_bgra = Some(Arc::from(bgra));
                     } else {
@@ -1167,4 +1195,17 @@ mod tests {
         let lit_bytes = bmp.iter().filter(|&&b| b != 0).count();
         assert!(lit_bytes > 200, "expected rendered CJK glyph pixels, got only {lit_bytes} non-zero bytes");
     }
+}
+
+#[test]
+fn shutdown_does_not_wait_forever_on_a_provider() {
+    let (tx, _rx) = mpsc::channel();
+    let (release, stuck) = mpsc::channel::<()>();
+    let worker = thread::spawn(move || { let _ = stuck.recv_timeout(Duration::from_secs(5)); });
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = Instant::now();
+    drop(AudioEngine { tx, stop: stop.clone(), worker: Some(worker) });
+    assert!(stop.load(Ordering::Acquire));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    let _ = release.send(());
 }

@@ -58,10 +58,10 @@ static void push_history_point(const telemetry_metrics_t *m)
     memmove(&s_snap.hist_gpu_temp[0], &s_snap.hist_gpu_temp[1],
             (TELEMETRY_HISTORY_LEN - 1) * sizeof(int16_t));
 
-    s_snap.hist_cpu_usage[TELEMETRY_HISTORY_LEN - 1] = (int16_t)lroundf(clampf(m->cpu_usage, 0.0f, 100.0f));
-    s_snap.hist_gpu_usage[TELEMETRY_HISTORY_LEN - 1] = (int16_t)lroundf(clampf(m->gpu_usage, 0.0f, 100.0f));
-    s_snap.hist_cpu_temp[TELEMETRY_HISTORY_LEN - 1] = (int16_t)lroundf(clampf(m->cpu_temp, 0.0f, 110.0f));
-    s_snap.hist_gpu_temp[TELEMETRY_HISTORY_LEN - 1] = (int16_t)lroundf(clampf(m->gpu_temp, 0.0f, 110.0f));
+    s_snap.hist_cpu_usage[TELEMETRY_HISTORY_LEN - 1] = telemetry_has(m, TEL_CPU_USAGE) ? (int16_t)lroundf(clampf(m->cpu_usage, 0.0f, 100.0f)) : -1;
+    s_snap.hist_gpu_usage[TELEMETRY_HISTORY_LEN - 1] = telemetry_has(m, TEL_GPU_USAGE) ? (int16_t)lroundf(clampf(m->gpu_usage, 0.0f, 100.0f)) : -1;
+    s_snap.hist_cpu_temp[TELEMETRY_HISTORY_LEN - 1] = telemetry_has(m, TEL_CPU_TEMP) ? (int16_t)lroundf(clampf(m->cpu_temp, 0.0f, 110.0f)) : -1;
+    s_snap.hist_gpu_temp[TELEMETRY_HISTORY_LEN - 1] = telemetry_has(m, TEL_GPU_TEMP) ? (int16_t)lroundf(clampf(m->gpu_temp, 0.0f, 110.0f)) : -1;
     s_snap.hist_version++;
 }
 
@@ -72,6 +72,7 @@ static void generate_demo_metrics(float t, telemetry_metrics_t *out)
     const float w2 = sinf(t * 1.15f + 0.9f);
     const float w3 = cosf(t * 0.27f);
 
+    out->valid = TEL_ALL;
     out->cpu_usage = clampf(38.0f + 16.0f * w1 + 6.0f * w2, 8.0f, 96.0f);
     out->cpu_temp = clampf(54.0f + 8.5f * w1 + 2.0f * w3, 36.0f, 88.0f);
     out->cpu_clock_mhz = clampf(4850.0f + 350.0f * w1 + 120.0f * w2, 3200.0f, 5500.0f);
@@ -140,16 +141,38 @@ void telemetry_store_push_live(const telemetry_metrics_t *metrics)
     if (!s_snap.demo_forced) {
         s_snap.mode = TELEMETRY_MODE_LIVE;
         s_snap.raw = *metrics;
+        // Missing samples never interpolate to zero or retain a stale alarm.
+        // Seed a recovered sensor directly on its first valid reading.
+#define SYNC_FIELD(field, bit) do { \
+    if (!(metrics->valid & (bit))) s_snap.raw.field = s_snap.smooth.field = 0; \
+    else if (!(s_snap.smooth.valid & (bit))) s_snap.smooth.field = metrics->field; \
+} while (0)
+        SYNC_FIELD(cpu_usage, TEL_CPU_USAGE);
+        SYNC_FIELD(cpu_temp, TEL_CPU_TEMP);
+        SYNC_FIELD(cpu_clock_mhz, TEL_CPU_CLOCK_MHZ);
+        SYNC_FIELD(cpu_power_w, TEL_CPU_POWER_W);
+        SYNC_FIELD(gpu_usage, TEL_GPU_USAGE);
+        SYNC_FIELD(gpu_temp, TEL_GPU_TEMP);
+        SYNC_FIELD(gpu_clock_mhz, TEL_GPU_CLOCK_MHZ);
+        SYNC_FIELD(gpu_power_w, TEL_GPU_POWER_W);
+        SYNC_FIELD(vram_used_gb, TEL_VRAM_USED_GB);
+        SYNC_FIELD(vram_total_gb, TEL_VRAM_TOTAL_GB);
+        SYNC_FIELD(ram_used_gb, TEL_RAM_USED_GB);
+        SYNC_FIELD(ram_total_gb, TEL_RAM_TOTAL_GB);
+        SYNC_FIELD(fps, TEL_FPS);
+        SYNC_FIELD(fps_1p_low, TEL_FPS_1P_LOW);
+#undef SYNC_FIELD
+        s_snap.smooth.valid = metrics->valid;
         if (!s_live_history_seeded || was_offline) {
             // 首次切入真实数据或离线重连后重置平滑与演示历史，快速贴合真实值
             s_live_history_seeded = true;
-            s_snap.smooth = *metrics;
+            s_snap.smooth = s_snap.raw;
             s_smooth_seeded = true;
             for (int i = 0; i < TELEMETRY_HISTORY_LEN; i++) {
-                s_snap.hist_cpu_usage[i] = (int16_t)lroundf(clampf(metrics->cpu_usage, 0.0f, 100.0f));
-                s_snap.hist_gpu_usage[i] = (int16_t)lroundf(clampf(metrics->gpu_usage, 0.0f, 100.0f));
-                s_snap.hist_cpu_temp[i] = (int16_t)lroundf(clampf(metrics->cpu_temp, 0.0f, 110.0f));
-                s_snap.hist_gpu_temp[i] = (int16_t)lroundf(clampf(metrics->gpu_temp, 0.0f, 110.0f));
+                s_snap.hist_cpu_usage[i] = telemetry_has(metrics, TEL_CPU_USAGE) ? (int16_t)lroundf(clampf(metrics->cpu_usage, 0.0f, 100.0f)) : -1;
+                s_snap.hist_gpu_usage[i] = telemetry_has(metrics, TEL_GPU_USAGE) ? (int16_t)lroundf(clampf(metrics->gpu_usage, 0.0f, 100.0f)) : -1;
+                s_snap.hist_cpu_temp[i] = telemetry_has(metrics, TEL_CPU_TEMP) ? (int16_t)lroundf(clampf(metrics->cpu_temp, 0.0f, 110.0f)) : -1;
+                s_snap.hist_gpu_temp[i] = telemetry_has(metrics, TEL_GPU_TEMP) ? (int16_t)lroundf(clampf(metrics->gpu_temp, 0.0f, 110.0f)) : -1;
             }
             s_snap.hist_version++;
         }
@@ -205,6 +228,7 @@ void telemetry_store_tick(float dt_sec)
     } else {
         const telemetry_metrics_t *t = &s_snap.raw;
         telemetry_metrics_t *s = &s_snap.smooth;
+        s->valid = t->valid;
         s->cpu_usage     = lerp_exp(s->cpu_usage, t->cpu_usage, alpha);
         s->cpu_temp      = lerp_exp(s->cpu_temp, t->cpu_temp, alpha);
         s->cpu_clock_mhz = lerp_exp(s->cpu_clock_mhz, t->cpu_clock_mhz, alpha);

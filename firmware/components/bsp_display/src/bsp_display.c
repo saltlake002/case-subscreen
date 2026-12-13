@@ -119,6 +119,9 @@ static const fl7703_lcd_init_cmd_t s_sleep_out_cmds[] = {
 };
 
 static esp_ldo_channel_handle_t s_phy_ldo = NULL;
+static atomic_bool s_frame_submitted;
+bool bsp_display_frame_submitted(void) { return atomic_load(&s_frame_submitted); }
+
 static esp_lcd_panel_handle_t s_panel = NULL;
 static ppa_client_handle_t s_ppa = NULL;
 static uint8_t *s_fb[FB_COUNT] = {0};
@@ -292,6 +295,7 @@ static void lv_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_m
             ret = esp_lcd_panel_draw_bitmap(s_panel, 0, 0, (int)BSP_LCD_H_RES, 1, s_fb[back]);
         }
         if (ret == ESP_OK) {
+            if (!atomic_load(&s_frame_submitted)) atomic_store(&s_frame_submitted, true);
             s_fb_retiring[s_fb_front] = true;
             s_fb_retired_at[s_fb_front] = s_vsync_count;
             s_fb_front = back;

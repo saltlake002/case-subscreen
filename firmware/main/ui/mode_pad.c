@@ -226,8 +226,8 @@ static void on_macro_key_clicked(lv_event_t *e)
             if (s_ui.cbs.on_action) s_ui.cbs.on_action("PAD_AUDIO_NEXT");
             break;
         case 1:
-            pad_store_toggle_local_mic();
-            show_toast("TOGGLED MIC MUTE");
+            pad_store_invalidate_mic();
+            show_toast("CHECKING MIC...");
             if (s_ui.cbs.on_action) s_ui.cbs.on_action("PAD_MIC_MUTE");
             break;
         case 2:
@@ -533,7 +533,7 @@ void mode_pad_update(const pad_status_t *pad, const telemetry_snapshot_t *tel)
         }
         // Key 02: MIC MUTE — Teenage Engineering 标志性实心徕卡红反色块！
         if (!pad->slots[1].custom) {
-            ui_label_set_text_if_changed(s_ui.key_sub_lbls[1], pad->mic_muted ? "MUTED" : "LIVE");
+            ui_label_set_text_if_changed(s_ui.key_sub_lbls[1], !pad->mic_known ? "--" : pad->mic_muted ? "MUTED" : "LIVE");
             style_key_inverted(1, pad->mic_muted, UI_COLOR_RED, UI_COLOR_TRACK, UI_COLOR_SILVER);
         }
         // Key 07: POWER PLAN — 激活高性能时实心强调色反色块！
@@ -553,9 +553,9 @@ void mode_pad_update(const pad_status_t *pad, const telemetry_snapshot_t *tel)
     }
 
     char cbuf[12], gbuf[12], pbuf[12];
-    snprintf(cbuf, sizeof(cbuf), "%dC", (int)lroundf(tel->smooth.cpu_temp));
-    snprintf(gbuf, sizeof(gbuf), "%dC", (int)lroundf(tel->smooth.gpu_temp));
-    snprintf(pbuf, sizeof(pbuf), "%d", (int)lroundf(tel->smooth.cpu_power_w + tel->smooth.gpu_power_w));
+    TEL_FORMAT(cbuf, &tel->smooth, TEL_CPU_TEMP, "%dC", (int)lroundf(tel->smooth.cpu_temp));
+    TEL_FORMAT(gbuf, &tel->smooth, TEL_GPU_TEMP, "%dC", (int)lroundf(tel->smooth.gpu_temp));
+    TEL_FORMAT(pbuf, &tel->smooth, TEL_POWER, "%d", (int)lroundf(tel->smooth.cpu_power_w + tel->smooth.gpu_power_w));
     ui_label_set_text_if_changed(s_ui.foot_cpu, cbuf);
     ui_label_set_text_if_changed(s_ui.foot_gpu, gbuf);
     ui_label_set_text_if_changed(s_ui.foot_pwr, pbuf);

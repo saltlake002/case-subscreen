@@ -21,19 +21,31 @@ def xor_frame(body: str) -> bytes:
 
 def read_line_matching(ser: serial.Serial, prefixes: tuple[str, ...], timeout_s: float) -> str:
     deadline = time.monotonic() + timeout_s
-    buf = bytearray()
+    # Preserve unread replies and incomplete lines for this connection.
+    buf = getattr(ser, "_monolith_rx", None)
+    if buf is None:
+        ser._monolith_rx = buf = bytearray()
     while time.monotonic() < deadline:
-        chunk = ser.read(ser.in_waiting or 1)
-        if not chunk:
-            continue
-        buf.extend(chunk)
         while b"\n" in buf:
             idx = buf.index(b"\n")
             line = buf[:idx].decode("utf-8", errors="replace").strip()
             del buf[: idx + 1]
-            if any(line.startswith(p) for p in prefixes):
+            if line.startswith(prefixes):
                 return line
+        if len(buf) > 1024:
+            raise ValueError("串口应答过长")
+        buf.extend(ser.read(min(ser.in_waiting or 1, 1024)))
     raise TimeoutError(f"等待设备应答 {prefixes} 超时 ({timeout_s:.1f}s)")
+
+
+SLOTS = ("ota_0", "ota_1")
+
+
+def check_pong(line: str) -> list[str]:
+    fields = [v.strip() for v in line.split(",")]
+    if len(fields) < 4 or fields[:3] != ["$PONG", "case-subscreen", "440x1920"] or not fields[3]:
+        raise ValueError("设备标识或版本无效")
+    return fields
 
 
 def main() -> int:
@@ -64,6 +76,11 @@ def main() -> int:
         ser.write(b"$PING\n")
         ser.flush()
         pong = read_line_matching(ser, ("$PONG,",), 3.0)
+        try:
+            initial = check_pong(pong)
+        except ValueError as exc:
+            print(f"[ERROR] 握手失败。{exc}", file=sys.stderr)
+            return 2
         print(f"  设备 : {pong}")
 
         # 2. 启动 OTA 会话
@@ -75,8 +92,13 @@ def main() -> int:
             return 2
 
         parts = resp.split(",")
-        chunk_size = int(parts[1]) if len(parts) > 1 else 4096
-        target_slot = parts[2] if len(parts) > 2 else "ota"
+        if len(parts) != 3 or not parts[1].isascii() or not parts[1].isdigit() or not 0 < int(parts[1]) <= 4096 or parts[2] not in SLOTS:
+            print(f"[ERROR] 无效的 OTA_READY {resp}", file=sys.stderr)
+            return 2
+        chunk_size, target_slot = int(parts[1]), parts[2]
+        if len(initial) > 4 and initial[4] == target_slot:
+            print("[ERROR] 目标与正在运行的槽位相同", file=sys.stderr)
+            return 2
         print(f"  目标 : 分区 {target_slot}（流控块大小 {chunk_size} B）")
 
         # 3. 逐块高速发送 + 严格流控 ACK
@@ -91,9 +113,8 @@ def main() -> int:
             if ack.startswith("$OTA_ERR,"):
                 print(f"\n[ERROR] 写入失败: {ack}", file=sys.stderr)
                 return 3
-            ack_off = int(ack.split(",")[1])
-            if ack_off != end:
-                print(f"\n[ERROR] 偏移不一致: 期望 {end}, 设备回报 {ack_off}", file=sys.stderr)
+            if ack != f"$OTA_ACK,{end}":
+                print(f"\n[ERROR] 偏移不一致: 期望 {end}, 设备回报 {ack}", file=sys.stderr)
                 return 4
             sent = end
             pct = int(sent * 100 // total)
@@ -112,8 +133,10 @@ def main() -> int:
             return 5
 
         dt = time.monotonic() - t0
-        ok_parts = final.split(",")
-        confirmed_slot = ok_parts[1].strip() if len(ok_parts) > 1 and ok_parts[1].strip() else target_slot
+        if final != f"$OTA_OK,{target_slot}":
+            print(f"[ERROR] 写入槽位与预期不一致 {final}", file=sys.stderr)
+            return 5
+        confirmed_slot = target_slot
         print(f"  镜像已写入 {confirmed_slot}（用时 {dt:.2f}s），等待设备优雅重启并二次验槽...")
 
     # 5. 重启后自动重连串口发 $PING 复核实际运行槽位，防止静默回滚
@@ -138,17 +161,22 @@ def main() -> int:
         )
         return 7
 
-    p_parts = [p.strip() for p in reconnected_pong.split(",")]
-    booted_ver = p_parts[3] if len(p_parts) > 3 else "unknown"
-    booted_slot = p_parts[4] if len(p_parts) > 4 else ""
-    if booted_slot and booted_slot != confirmed_slot:
+    try:
+        p_parts = check_pong(reconnected_pong)
+        if len(p_parts) < 5 or p_parts[4] not in SLOTS:
+            raise ValueError("缺少有效运行槽位")
+    except ValueError as exc:
+        print(f"[ERROR] 写入完成，启动未确认。{exc}", file=sys.stderr)
+        return 7
+    booted_ver, booted_slot = p_parts[3:5]
+    if booted_slot != confirmed_slot:
         print(
             f"[ERROR] 检测到 Bootloader 自动回滚！目标槽位 {confirmed_slot}，但重启后仍运行在 {booted_slot} ({booted_ver})！",
             file=sys.stderr,
         )
         return 6
 
-    print(f"✅ USB OTA 升级并二次验槽通过！当前运行: {booted_ver} · {booted_slot or confirmed_slot}")
+    print(f"✅ USB OTA 升级并二次验槽通过！当前运行: {booted_ver} · {booted_slot}")
     return 0
 
 

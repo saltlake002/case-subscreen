@@ -28,7 +28,43 @@ impl PortLease {
 impl Drop for PortLease {
     fn drop(&mut self){unsafe{windows_sys::Win32::System::Threading::ReleaseMutex(self.0); CloseHandle(self.0);}}
 }
+#[derive(Default)]
+struct RxLines {
+    partial: Vec<u8>,
+    queued: std::collections::VecDeque<String>,
+}
+
+impl RxLines {
+    fn feed(&mut self, bytes: &[u8]) -> Result<(), String> {
+        for &byte in bytes {
+            match byte {
+                b'$' => { self.partial.clear(); self.partial.push(byte); }
+                b'\n' => {
+                    if let Ok(line) = std::str::from_utf8(&self.partial) {
+                        if line.starts_with('$') {
+                            if self.queued.len() >= 128 { return Err("串口消息积压".into()); }
+                            self.queued.push_back(line.to_owned());
+                        }
+                    }
+                    self.partial.clear();
+                }
+                b'\r' => {}
+                _ if self.partial.len() < 256 => self.partial.push(byte),
+                _ => self.partial.clear(),
+            }
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, prefix: &str) -> Option<String> {
+        let i = self.queued.iter().position(|s| s.starts_with(prefix))?;
+        self.queued.remove(i)
+    }
+}
+
 pub struct SerialPort {
+    rx: std::cell::RefCell<RxLines>,
+    extended: bool,
     _lease:PortLease,
     handle: HANDLE,
     pub port_name: String,
@@ -98,7 +134,7 @@ impl SerialPort {
         }
 
         Ok(Self {
-            _lease:lease,handle,
+            _lease:lease,handle, rx: Default::default(), extended: false,
             port_name: port_name.to_string(),
         })
     }
@@ -120,78 +156,31 @@ impl SerialPort {
         Ok(())
     }
 
-    fn handshake(&self) -> Option<String> {
+    fn handshake(&mut self) -> Option<String> {
         if self.write_all(b"$PING\n").is_err() { return None }
-        let end = Instant::now() + Duration::from_millis(250);
-        let mut line = Vec::with_capacity(128);
-        let mut buf = [0u8; 64];
-        while Instant::now() < end {
-            let mut count = 0;
-            if unsafe { ReadFile(self.handle, buf.as_mut_ptr(), buf.len() as u32, &mut count, ptr::null_mut()) } == 0 { break }
-            for &byte in &buf[..count as usize] {
-                match byte {
-                    b'$' => { line.clear(); line.push(byte); }
-                    b'\n' => {
-                        if let Ok(s) = std::str::from_utf8(&line) {
-                            if let Some(fw) = parse_pong_firmware(s) {
-                                return Some(fw);
-                            }
-                        }
-                        line.clear();
-                    }
-                    b'\r' => {}
-                    _ if line.len() < 128 => line.push(byte),
-                    _ => line.clear(),
-                }
-            }
-        }
-        None
+        let line = self.wait_for_prefix("$PONG,", Duration::from_millis(250)).ok()?;
+        self.extended = line.split(',').skip(5).any(|cap| cap == "M2");
+        parse_pong_firmware(&line)
     }
 
-    /// Reads lines until one matches `prefix` or `timeout` expires (used for ACK-paced gallery uploads).
     pub fn wait_for_prefix(&self, prefix: &str, timeout: Duration) -> Result<String, String> {
         let end = Instant::now() + timeout;
-        let mut line = Vec::with_capacity(128);
-        let mut buf = [0u8; 64];
-        while Instant::now() < end {
-            let mut count = 0u32;
-            if unsafe {
-                ReadFile(
-                    self.handle,
-                    buf.as_mut_ptr(),
-                    buf.len() as u32,
-                    &mut count,
-                    ptr::null_mut(),
-                )
-            } == 0
-            {
+        let mut buf = [0u8; 128];
+        let mut rx = self.rx.borrow_mut();
+        loop {
+            if let Some(line) = rx.take(prefix) { return Ok(line); }
+            if Instant::now() >= end { return Err(format!("等待 {prefix} 超时")); }
+            let mut count = 0;
+            if unsafe { ReadFile(self.handle, buf.as_mut_ptr(), buf.len() as u32, &mut count, ptr::null_mut()) } == 0 {
                 return Err("串口读取失败".into());
             }
-            for &byte in &buf[..count as usize] {
-                match byte {
-                    b'$' => {
-                        line.clear();
-                        line.push(byte);
-                    }
-                    b'\n' => {
-                        if let Ok(s) = std::str::from_utf8(&line) {
-                            if s.starts_with(prefix) {
-                                return Ok(s.trim().to_string());
-                            }
-                        }
-                        line.clear();
-                    }
-                    b'\r' => {}
-                    _ if line.len() < 128 => line.push(byte),
-                    _ => line.clear(),
-                }
-            }
+            rx.feed(&buf[..count as usize])?;
         }
-        Err(format!("等待 {prefix} 超时"))
     }
 
-    /// Non-blocking drain of queued RX bytes from the USB CDC buffer (zero-wait when empty).
-    fn drain_rx(&self, rx_line: &mut Vec<u8>, mut on_line: impl FnMut(&str)) {
+    fn drain_rx(&self, mut on_line: impl FnMut(&str)) {
+        let mut rx = self.rx.borrow_mut();
+        while let Some(line) = rx.queued.pop_front() { on_line(&line); }
         let mut stat: COMSTAT = unsafe { std::mem::zeroed() };
         let mut errs = 0u32;
         if unsafe { ClearCommError(self.handle, &mut errs, &mut stat) } == 0 || stat.cbInQue == 0 {
@@ -206,20 +195,8 @@ impl SerialPort {
                 break;
             }
             remaining = remaining.saturating_sub(got as usize);
-            for &byte in &buf[..got as usize] {
-                match byte {
-                    b'$' => { rx_line.clear(); rx_line.push(byte); }
-                    b'\n' => {
-                        if let Ok(s) = std::str::from_utf8(rx_line) {
-                            on_line(s);
-                        }
-                        rx_line.clear();
-                    }
-                    b'\r' => {}
-                    _ if rx_line.len() < 128 => rx_line.push(byte),
-                    _ => rx_line.clear(),
-                }
-            }
+            if rx.feed(&buf[..got as usize]).is_err() { break; }
+            while let Some(line) = rx.queued.pop_front() { on_line(&line); }
         }
     }
 
@@ -314,7 +291,8 @@ pub type LeaseRequest = mpsc::Sender<mpsc::Sender<()>>;
 
 #[derive(Default)]
 struct Outbox {
-    frame: Option<(Arc<str>, Instant)>,
+    frame: Option<(Arc<str>, Instant, u16)>,
+    dim: bool,
     audio_frame: Option<Arc<str>>,
     media_frame: Option<Arc<str>>,
     pad_frame: Option<Arc<str>>,
@@ -393,7 +371,7 @@ impl Link {
         f(&mut self.outbox.lock().unwrap_or_else(|e| e.into_inner()));
         let _ = self.wake.try_send(());
     }
-    pub fn publish(&self, frame: Arc<str>, sampled_at: Instant) { self.update(|o| o.frame = Some((frame,sampled_at))); }
+    pub fn publish(&self, frame: Arc<str>, sampled_at: Instant, valid: u16) { self.update(|o| o.frame = Some((frame,sampled_at,valid))); }
     pub fn set_page(&self, p: u8) { self.update(|o| { o.page = Some(p.min(3)); o.mode = Some(0); }); }
     pub fn set_mode(&self, m: u8) { self.update(|o| o.mode = Some(m.min(4))); }
     pub fn set_brightness(&self, b: u8) { self.update(|o| o.brightness = Some(b)); }
@@ -402,6 +380,7 @@ impl Link {
     }
     pub fn set_light_theme(&self, light: bool) { self.update(|o| o.light_theme = Some(light)); }
     pub fn set_rot180(&self, rot180: bool) { self.update(|o| o.rot180 = Some(rot180)); }
+    pub fn set_idle_dim(&self, dim: bool) { self.update(|o| o.dim = dim); }
     pub fn set_sleep(&self, sleep: bool) { self.update(|o| o.sleep = Some(sleep)); }
     pub fn set_pad_cfg(&self, frames: Arc<[String]>) { self.update(|o| o.pad_cfg_frames = Some(frames)); }
     pub fn rescan(&self, force: bool) { self.update(|o| { o.hotplug = true; o.rescan |= force; }); }
@@ -435,10 +414,10 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
     let mut sent_names: Option<(Arc<str>, Arc<str>, Arc<str>, Arc<str>)> = None;
     let mut sent_light: Option<bool> = None;
     let mut sent_rot180: Option<bool> = None;
+    let mut sent_dim = None;
     let mut sent_sleep: Option<bool> = None;
     let mut sent_pad_cfg: Option<Arc<[String]>> = None;
     let mut next_time_sync = Instant::now();
-    let mut rx_line = Vec::with_capacity(128);
     let mut latest = None;
     let mut latest_audio: Option<Arc<str>> = None;
     let mut latest_media: Option<Arc<str>> = None;
@@ -446,7 +425,7 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
     let mut pending_art: Option<Option<Arc<[u8]>>> = None;
     let mut pending_np: Option<Option<(u16, u16, Arc<[u8]>)>> = None;
     while !stop.load(Ordering::Acquire) {
-        let (mut page, mut mode, mut brightness, theme, mut light_theme, mut rot180, sleep, pad_cfg, lease, hotplug, reset) = {
+        let (mut page, mut mode, mut brightness, theme, mut light_theme, mut rot180, sleep, dim, pad_cfg, lease, hotplug, reset) = {
             let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(frame) = out.frame.take() { latest = Some(frame); }
             if let Some(af) = out.audio_frame.take() { latest_audio = Some(af); }
@@ -454,11 +433,10 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
             if let Some(pf) = out.pad_frame.take() { latest_pad = Some(pf); }
             if let Some(ap) = out.art_payload.take() { pending_art = Some(ap); }
             if let Some(np) = out.np_bmp_payload.take() { pending_np = Some(np); }
-            (out.page, out.mode, out.brightness, out.theme, out.light_theme, out.rot180, out.sleep, out.pad_cfg_frames.clone(), out.lease.take(), std::mem::take(&mut out.hotplug), std::mem::take(&mut out.rescan))
+            (out.page, out.mode, out.brightness, out.theme, out.light_theme, out.rot180, out.sleep, out.dim, out.pad_cfg_frames.clone(), out.lease.take(), std::mem::take(&mut out.hotplug), std::mem::take(&mut out.rescan))
         };
         if reset || lease.is_some() {
             port = None;
-            rx_line.clear();
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.connected_port = None;
             st.device_firmware = None;
@@ -481,7 +459,7 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                 next_probe = Instant::now() + Duration::from_secs(10);
             }
             if let Some(p) = candidates.next() {
-                if let Ok(sp) = SerialPort::open(&p, 40) {
+                if let Ok(mut sp) = SerialPort::open(&p, 40) {
                     if let Some(fw) = sp.handshake() {
                         {
                             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -489,7 +467,6 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                             st.device_firmware = Some(Arc::from(fw.as_str()));
                         }
                         port = Some(sp);
-                        rx_line.clear();
                         sent = (None, None);
                         sent_mode = None;
                         sent_theme = None;
@@ -497,6 +474,9 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                         sent_light = None;
                         sent_rot180 = None;
                         sent_sleep = None;
+                        sent_dim = None;
+                        latest_pad = None;
+                        if let Some(tx) = &cmd_tx { let _ = tx.send(ControlCmd::RefreshPad); }
                         sent_pad_cfg = None;
                         next_time_sync = Instant::now();
                     }
@@ -506,7 +486,7 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
         }
         if let Some(sp) = &port {
             // Drain any asynchronous $STATE / $ACT updates emitted by local touchscreen actions before writing.
-            sp.drain_rx(&mut rx_line, |line| {
+            sp.drain_rx(|line| {
                 if let Some((dp, dbl, dlight, drot, dmode)) = parse_device_state(line) {
                     {
                         let mut out = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -585,7 +565,15 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                     }
                     sent_rot180 = rot180;
                 }
+                if sp.extended && sent_dim != Some(dim) {
+                    let cmd = crate::metrics::wrap_frame(if dim { "DIM,1" } else { "DIM,0" });
+                    sp.write_all(cmd.as_bytes())?;
+                    sent_dim = Some(dim);
+                }
                 if sleep != sent_sleep {
+                    if sent_sleep == Some(true) && sleep == Some(false) {
+                        if let Some(tx) = &cmd_tx { let _ = tx.send(ControlCmd::RefreshPad); }
+                    }
                     if let Some(s) = sleep {
                         sp.write_all(encode_sleep_cmd(s).as_bytes())?;
                     }
@@ -611,8 +599,12 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
                         sp.write_all(encode_local_time_cmd().as_bytes())?;
                         next_time_sync = Instant::now() + Duration::from_secs(60);
                     }
-                    if let Some((frame, sampled_at)) = latest.take() {
-                        sp.write_all(frame.as_bytes())?;
+                    if let Some((frame, sampled_at, valid)) = latest.take() {
+                        if sp.extended {
+                            sp.write_all(crate::metrics::extended_frame(&frame, valid)?.as_bytes())?;
+                        } else {
+                            sp.write_all(frame.as_bytes())?;
+                        }
                         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                         st.timings.lock().unwrap_or_else(|e|e.into_inner()).sent.push(sampled_at.elapsed());
                         st.tx_packets = st.tx_packets.wrapping_add(1);
@@ -667,7 +659,6 @@ fn run_link(explicit: Option<String>, state: Arc<Mutex<SharedState>>, shared: Ar
             })();
             if result.is_err() {
                 port = None;
-                rx_line.clear();
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.connected_port = None;
                 st.device_firmware = None;
@@ -688,7 +679,7 @@ mod tests {
         let state = Arc::new(Mutex::new(SharedState::default()));
         let stop=Arc::new(AtomicBool::new(false));
         let link=Link::start(Some("COM999999".into()),state.clone(),stop,None);
-        for p in 0..100 { link.set_brightness(p); link.publish(Arc::from("$M\n"),Instant::now()); }
+        for p in 0..100 { link.set_brightness(p); link.publish(Arc::from("$M\n"),Instant::now(),0); }
         let (req,reply)=mpsc::channel();
         link.lease(req);
         let lease=reply.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -697,5 +688,18 @@ mod tests {
         drop(lease);
         let t=Instant::now(); drop(link);
         assert!(t.elapsed()<Duration::from_secs(2));
+    }
+}
+
+#[test]
+fn rx_preserves_split_replies_and_touch_events() {
+    let wire = b"$GAL_ACK,4096\n$ACT,TEST\n$GAL_OK,1,3\n$STATE,0\r\n";
+    for n in 1..=wire.len() {
+        let mut rx = RxLines::default();
+        for chunk in wire.chunks(n) { rx.feed(chunk).unwrap(); }
+        assert_eq!(rx.take("$GAL_").as_deref(), Some("$GAL_ACK,4096"));
+        assert_eq!(rx.take("$GAL_").as_deref(), Some("$GAL_OK,1,3"));
+        assert_eq!(rx.take("").as_deref(), Some("$ACT,TEST"));
+        assert_eq!(rx.take("").as_deref(), Some("$STATE,0"));
     }
 }

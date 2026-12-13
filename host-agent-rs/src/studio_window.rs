@@ -74,33 +74,6 @@ const WM_S_INVENTORY_READY: u32 = WM_APP + 42;
 const WM_S_STATUS: u32 = WM_APP + 44;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-const DEFAULT_ESP_IDF_PYTHON: &str =
-    r"D:\Tool\Espressif\tools\python_env\idf6.1_py3.12_env\Scripts\python.exe";
-
-fn resolve_esptool_python() -> String {
-    if let Ok(env_dir) = std::env::var("IDF_PYTHON_ENV_PATH") {
-        let cand = PathBuf::from(env_dir).join("Scripts").join("python.exe");
-        if cand.exists() {
-            return cand.to_string_lossy().into_owned();
-        }
-    }
-    if Path::new(DEFAULT_ESP_IDF_PYTHON).exists() {
-        return DEFAULT_ESP_IDF_PYTHON.to_string();
-    }
-    if let Ok(rd) = fs::read_dir(r"D:\Tool\Espressif\tools\python_env") {
-        let mut envs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        envs.sort();
-        envs.reverse();
-        for dir in envs {
-            let cand = dir.join("Scripts").join("python.exe");
-            if cand.exists() {
-                return cand.to_string_lossy().into_owned();
-            }
-        }
-    }
-    "python.exe".to_string()
-}
-
 // Monolith palette tokens
 #[inline]
 const fn hex_color(rgb: u32, a: f32) -> D2D1_COLOR_F {
@@ -1876,7 +1849,6 @@ struct StudioRuntime {
     inv_busy: Arc<AtomicBool>,
     pending_status: Arc<Mutex<Option<String>>>,
     status_msg: String,
-    next_poster_slot: u8,
     last_sample: u64,
     last_display_key: Option<StudioDisplayKey>,
 }
@@ -2142,10 +2114,6 @@ impl StudioRuntime {
             return;
         };
         let is_gif = crate::gallery_upload::is_animated_gif(&img_path);
-        let slot = self.next_poster_slot % 10;
-        if !is_gif {
-            self.next_poster_slot = (slot + 1) % 10;
-        }
         let fname = img_path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
@@ -2153,7 +2121,7 @@ impl StudioRuntime {
         self.status_msg = if is_gif {
             format!("正在编码动态 GIF 壁纸 [{fname}] -> 硬件 MJPEG 通道...")
         } else {
-            format!("正在裁切并上传海报 [{fname}] -> 槽位 #{}...", slot + 1)
+            format!("正在裁切海报 [{fname}] 并查询空槽...")
         };
 
         let tx = self.tx.clone();
@@ -2197,7 +2165,7 @@ impl StudioRuntime {
                 return;
             };
             let res = match payload {
-                Payload::Static(jpeg) => crate::gallery_upload::upload_poster_via_usb(&port, slot, &jpeg),
+                Payload::Static(jpeg) => crate::gallery_upload::upload_poster_via_usb(&port, &jpeg),
                 Payload::Clip(bin, frames, fps) => crate::gallery_upload::upload_clip_via_usb(&port, &bin, frames, fps),
             };
             drop(release_guard);
@@ -2220,7 +2188,7 @@ impl StudioRuntime {
             self.status_msg = "副屏未连接，无法清空画廊".to_string();
             return;
         };
-        self.next_poster_slot = 0;
+
         self.status_msg = "正在清空副屏 7MB 画廊槽位...".to_string();
         let tx = self.tx.clone();
         let pending = Arc::clone(&self.pending_status);
@@ -2495,7 +2463,9 @@ impl StudioRuntime {
                     return act;
                 }
                 if BTN_CLEAR_GALLERY.contains(lx, ly) && st.connected_port.is_some() {
-                    self.start_clear_gallery();
+                    if crate::windows_process::confirm("确认永久删除副屏的全部海报与动态壁纸？") {
+                        self.start_clear_gallery();
+                    }
                     act.invalidate = true;
                     return act;
                 }
@@ -2577,11 +2547,9 @@ impl StudioRuntime {
                 if BTN_FLASH_MONOLITH.contains(lx, ly) {
                     if let Some(port) = self.selected_port.clone() {
                         let flash_script = self.project_root.join("tools").join("flash_monolith.ps1");
-                        let build_dir = self.project_root.join("firmware").join("build");
-                        let flash_args = build_dir.join("flash_args");
-                        if flash_script.exists() && flash_args.exists() {
+                        if flash_script.is_file() {
                             let cmd = format!(
-                                "& '{}' -Port '{}'; Write-Host ''; Read-Host '按回车键关闭窗口' | Out-Null",
+                                "& '{}' -Port '{}' -Interactive; Write-Host ''; Read-Host '按回车键关闭窗口' | Out-Null",
                                 flash_script.display().to_string().replace('\'', "''"),
                                 port
                             );
@@ -2594,28 +2562,8 @@ impl StudioRuntime {
                                 }
                                 Err(e) => self.status_msg = e,
                             }
-                        } else if flash_args.exists() {
-                            let py_exe = resolve_esptool_python();
-                            let cmd = format!(
-                                "Write-Host '=== CaseSubscreen Monolith Firmware Flash ({}) ===' -ForegroundColor Cyan; \
-                                 . '{}'; Invoke-WithPortLease '{}' {{ & '{}' -m esptool --chip esp32p4 -p '{}' -b 460800 --before default-reset --after hard-reset write-flash '@flash_args'; \
-                                 if ($LASTEXITCODE -ne 0) {{ throw '刷写失败' }} }}; Write-Host '`n烧录流程结束。如成功，拔插或切换至右侧 USB 口即可生效。' -ForegroundColor Green; Write-Host ''; Read-Host '按回车键关闭窗口' | Out-Null",
-                                port,
-                                self.project_root.join("tools/with_port_lease.ps1").display().to_string().replace('\'',"''"), port,
-                                py_exe.replace('\'', "''"),
-                                port
-                            );
-                            match self.launch_maintenance(&cmd, &build_dir) {
-                                Ok(()) => {
-                                    self.status_msg = format!(
-                                        "正在交接串口并启动 Monolith 刷机 ({}) — 请在终端查看进度",
-                                        port
-                                    );
-                                }
-                                Err(e) => self.status_msg = e,
-                            }
                         } else {
-                            self.status_msg = format!("未找到 flash_args: {}", flash_args.display());
+                            self.status_msg = format!("未找到安全刷写脚本 {}", flash_script.display());
                         }
                     } else {
                         self.status_msg = "请先连接 ESP32-P4 并选择一个 COM 串口".to_string();
@@ -3187,7 +3135,6 @@ fn run_studio_thread(
         inv_busy: Arc::new(AtomicBool::new(false)),
         pending_status: Arc::new(Mutex::new(None)),
         status_msg: "READY · 所有更改均实时生效并持久化保存（支持直接拖拽图片上传海报）".to_string(),
-        next_poster_slot: 0,
         last_sample: 0,
         last_display_key: None,
     };

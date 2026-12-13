@@ -17,6 +17,7 @@ extern "C" {
  * @param initial_rot180         是否初始 180° 硬件倒装翻转（PPA 零开销）
  * @param out_disp               返回已注册的 LVGL 显示句柄
  */
+bool bsp_display_frame_submitted(void);
 esp_err_t bsp_display_init(uint8_t initial_brightness_pct, bool initial_rot180, lv_display_t **out_disp);
 
 /**

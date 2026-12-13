@@ -2,6 +2,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -20,7 +21,30 @@ typedef enum {
     TELEMETRY_MODE_OFFLINE = 2,  // 已退出演示且超过 5 秒未收到电脑数据
 } telemetry_mode_t;
 
+// Bit order is shared with host-agent-rs/src/metrics.rs.
+enum {
+    TEL_CPU_USAGE = 1U << 0,
+    TEL_CPU_TEMP = 1U << 1,
+    TEL_CPU_CLOCK_MHZ = 1U << 2,
+    TEL_CPU_POWER_W = 1U << 3,
+    TEL_GPU_USAGE = 1U << 4,
+    TEL_GPU_TEMP = 1U << 5,
+    TEL_GPU_CLOCK_MHZ = 1U << 6,
+    TEL_GPU_POWER_W = 1U << 7,
+    TEL_VRAM_USED_GB = 1U << 8,
+    TEL_VRAM_TOTAL_GB = 1U << 9,
+    TEL_RAM_USED_GB = 1U << 10,
+    TEL_RAM_TOTAL_GB = 1U << 11,
+    TEL_FPS = 1U << 12,
+    TEL_FPS_1P_LOW = 1U << 13,
+    TEL_ALL = 0x3fff,
+    TEL_POWER = TEL_CPU_POWER_W | TEL_GPU_POWER_W,
+    TEL_RAM = TEL_RAM_USED_GB | TEL_RAM_TOTAL_GB,
+    TEL_VRAM = TEL_VRAM_USED_GB | TEL_VRAM_TOTAL_GB
+};
+
 typedef struct {
+    uint16_t valid;
     float cpu_usage;       // % (0..100)
     float cpu_temp;        // °C
     float cpu_clock_mhz;   // MHz
@@ -64,6 +88,23 @@ typedef struct {
     char gpu_full[TELEMETRY_FULL_NAME_MAX];
     uint32_t config_version;
 } telemetry_snapshot_t;
+
+static inline bool telemetry_has(const telemetry_metrics_t *m, uint16_t bits)
+{
+    return (m->valid & bits) == bits;
+}
+
+// Compound labels need all operands. Do not print an invalid partial total.
+#define TEL_FORMAT(buf, metrics, bits, ...) do { \
+    if (telemetry_has((metrics), (bits))) snprintf((buf), sizeof(buf), __VA_ARGS__); \
+    else snprintf((buf), sizeof(buf), "--"); \
+} while (0)
+
+static inline bool telemetry_hot(const telemetry_snapshot_t *s)
+{
+    return (telemetry_has(&s->smooth, TEL_CPU_TEMP) && s->smooth.cpu_temp >= s->cpu_alert_c) ||
+           (telemetry_has(&s->smooth, TEL_GPU_TEMP) && s->smooth.gpu_temp >= s->gpu_alert_c);
+}
 
 #ifdef __cplusplus
 }

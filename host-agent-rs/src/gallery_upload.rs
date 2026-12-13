@@ -7,7 +7,7 @@ use crate::metrics::{encode_clip_put_cmd, encode_gal_clear_cmd, encode_gal_put_c
 use crate::serial_link::SerialPort;
 use crate::windows_process::sha256_bytes_hex;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HGLOBAL, HWND};
@@ -338,6 +338,41 @@ pub fn convert_gif_to_mclp_clip(path: &Path) -> Result<(Vec<u8>, u16, u16), Stri
     }
 }
 
+unsafe fn gif_number(reader: &windows::Win32::Graphics::Imaging::IWICMetadataQueryReader, name: PCWSTR) -> Option<u32> {
+    let mut v = windows::core::PROPVARIANT::default();
+    reader.GetMetadataByName(name, &mut v).ok()?;
+    u32::try_from(&v).ok()
+}
+
+// MCLP has one integer frame rate. Prefer the lowest exact rate, otherwise
+// sample the original timeline at the highest rate within both budgets.
+fn gif_timing(delays: &[u32]) -> Result<(u16, Vec<usize>), String> {
+    let duration: u64 = delays.iter().map(|&x| u64::from(x)).sum();
+    if duration == 0 || duration > MAX_CLIP_FRAMES as u64 * 100 {
+        return Err("GIF 时长超出动态壁纸容量".into());
+    }
+    let max_fps = (MAX_CLIP_FRAMES as u64 * 100 / duration).min(12);
+    let fps = (1..=max_fps).find(|&f| delays.iter().all(|&d| d as u64 * f % 100 == 0)).unwrap_or(max_fps);
+    let count = ((duration * fps + 50) / 100).clamp(2, MAX_CLIP_FRAMES as u64);
+    let mut end = 0;
+    let mut samples = 0;
+    let repeats = delays.iter().map(|&d| {
+        end += d as u64;
+        let next = (end * count + duration / 2) / duration;
+        let n = next - samples;
+        samples = next;
+        n as usize
+    }).collect();
+    Ok((fps as u16, repeats))
+}
+
+#[test]
+fn gif_timing_preserves_delays() {
+    assert_eq!(gif_timing(&[50, 50]).unwrap(), (2, vec![1, 1]));
+    assert_eq!(gif_timing(&[10, 30, 20]).unwrap(), (10, vec![1, 3, 2]));
+    assert!(gif_timing(&[65535, 65535]).is_err());
+}
+
 unsafe fn convert_gif_inner(path: &Path) -> Result<(Vec<u8>, u16, u16), String> {
     let wic: IWICImagingFactory =
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
@@ -366,20 +401,40 @@ unsafe fn convert_gif_inner(path: &Path) -> Result<(Vec<u8>, u16, u16), String> 
         return Err("GIF 仅包含单帧，请作为静态海报上传".into());
     }
 
-    // Determine canvas dimensions from frame 0
-    let f0 = decoder.GetFrame(0).map_err(|e| format!("读取首帧失败: {e}"))?;
-    let mut canvas_w = 0u32;
-    let mut canvas_h = 0u32;
-    f0.GetSize(&mut canvas_w, &mut canvas_h)
-        .map_err(|e| format!("读取 GIF 尺寸失败: {e}"))?;
-    if canvas_w == 0 || canvas_h == 0 {
-        return Err("GIF 尺寸无效".into());
+    use windows::core::w;
+    let meta = decoder.GetMetadataQueryReader().map_err(|e| e.to_string())?;
+    let canvas_w = gif_number(&meta, w!("/logscrdesc/Width")).unwrap_or(0);
+    let canvas_h = gif_number(&meta, w!("/logscrdesc/Height")).unwrap_or(0);
+    if canvas_w == 0 || canvas_h == 0 || u64::from(canvas_w) * u64::from(canvas_h) > 16_777_216 || count > 4096 {
+        return Err("GIF 画布或帧数超出限制".into());
     }
-
-    let step = ((count + MAX_CLIP_FRAMES - 1) / MAX_CLIP_FRAMES).max(1);
-    let target_fps: u16 = if step >= 2 { 10 } else { 12 };
+    // Global palette colors are ARGB words, BGRA in little-endian memory.
+    let mut background = [0, 0, 0, 255];
+    if let Some(index) = gif_number(&meta, w!("/logscrdesc/BackgroundColorIndex")) {
+        let palette = wic.CreatePalette().map_err(|e| e.to_string())?;
+        let mut colors = [0u32; 256];
+        let mut used = 0;
+        if decoder.CopyPalette(&palette).is_ok() && palette.GetColors(&mut colors, &mut used).is_ok()
+            && index < used {
+            background = colors[index as usize].to_le_bytes();
+            background[3] = 255;
+        }
+    }
+    let mut layout = Vec::with_capacity(count);
+    let mut delays = Vec::with_capacity(count);
+    for i in 0..count {
+        let frame = decoder.GetFrame(i as u32).map_err(|e| e.to_string())?;
+        let m = frame.GetMetadataQueryReader().map_err(|e| e.to_string())?;
+        let left = gif_number(&m, w!("/imgdesc/Left")).ok_or("缺少 GIF 横向偏移")?;
+        let top = gif_number(&m, w!("/imgdesc/Top")).ok_or("缺少 GIF 纵向偏移")?;
+        let disposal = gif_number(&m, w!("/grctlext/Disposal")).unwrap_or(0);
+        let delay = gif_number(&m, w!("/grctlext/Delay")).unwrap_or(0);
+        delays.push(if delay == 0 { 10 } else { delay });
+        layout.push((left, top, disposal));
+    }
+    let (target_fps, repeats) = gif_timing(&delays)?;
     let stride = canvas_w * 4;
-    let mut canvas = vec![0u8; (stride * canvas_h) as usize];
+    let mut canvas = background.repeat((canvas_w * canvas_h) as usize);
     let mut frame_buf = Vec::new();
     let mut jpegs: Vec<Vec<u8>> = Vec::new();
     let mut total_bytes: usize = 8;
@@ -392,6 +447,12 @@ unsafe fn convert_gif_inner(path: &Path) -> Result<(Vec<u8>, u16, u16), String> 
         let mut fh = 0u32;
         frame.GetSize(&mut fw, &mut fh).map_err(|e| format!("{e}"))?;
 
+        let (left, top, disposal) = layout[idx];
+        if fw == 0 || fh == 0 || fw > canvas_w || fh > canvas_h ||
+            left > canvas_w - fw || top > canvas_h - fh {
+            return Err("GIF 局部帧超出画布".into());
+        }
+        let previous = (disposal == 3).then(|| canvas.clone());
         let conv = wic
             .CreateFormatConverter()
             .map_err(|e| format!("转换帧格式失败: {e}"))?;
@@ -415,7 +476,7 @@ unsafe fn convert_gif_inner(path: &Path) -> Result<(Vec<u8>, u16, u16), String> 
         let ch = fh.min(canvas_h) as usize;
         for y in 0..ch {
             let src_row = &frame_buf[y * (fstride as usize)..];
-            let dst_row = &mut canvas[y * (stride as usize)..];
+            let dst_row = &mut canvas[(y + top as usize) * stride as usize + left as usize * 4..];
             for x in 0..cw {
                 let s = x * 4;
                 let a = src_row[s + 3];
@@ -432,24 +493,26 @@ unsafe fn convert_gif_inner(path: &Path) -> Result<(Vec<u8>, u16, u16), String> 
             }
         }
 
-        if idx % step != 0 {
-            continue;
+        if repeats[idx] > 0 {
+            let bmp = wic.CreateBitmapFromMemory(canvas_w, canvas_h, &GUID_WICPixelFormat32bppBGRA, stride, &canvas)
+                .map_err(|e| format!("创建合成帧位图失败: {e}"))?;
+            let src: IWICBitmapSource = windows::core::Interface::cast(&bmp).map_err(|e| e.to_string())?;
+            let jpg = encode_wic_source_to_jpeg(&wic, &src, POSTER_W, POSTER_H, 512 * 1024)?;
+            total_bytes += (4 + jpg.len()) * repeats[idx];
+            if total_bytes > MAX_CLIP_BYTES {
+                return Err("完整动画超过 3.4 MB，请缩短 GIF 时长".into());
+            }
+            jpegs.extend(std::iter::repeat_n(jpg, repeats[idx]));
         }
-
-        let bmp = wic
-            .CreateBitmapFromMemory(canvas_w, canvas_h, &GUID_WICPixelFormat32bppBGRA, stride, &canvas)
-            .map_err(|e| format!("创建合成帧位图失败: {e}"))?;
-        let src: IWICBitmapSource = windows::core::Interface::cast(&bmp)
-            .map_err(|e| format!("接口转换失败: {e}"))?;
-        let jpg = encode_wic_source_to_jpeg(&wic, &src, POSTER_W, POSTER_H, 512 * 1024)?;
-
-        if total_bytes + 4 + jpg.len() > MAX_CLIP_BYTES {
-            break;
-        }
-        total_bytes += 4 + jpg.len();
-        jpegs.push(jpg);
-        if jpegs.len() >= MAX_CLIP_FRAMES {
-            break;
+        if disposal == 2 {
+            for y in top..top + fh {
+                let start = (y * stride + left * 4) as usize;
+                for px in canvas[start..start + fw as usize * 4].chunks_exact_mut(4) {
+                    px.copy_from_slice(&background);
+                }
+            }
+        } else if let Some(before) = previous {
+            canvas = before;
         }
     }
 
@@ -494,54 +557,77 @@ pub fn pick_image_file(owner: HWND) -> Option<PathBuf> {
     None
 }
 
+fn gallery_target(port: &str, clip: bool) -> Result<(SerialPort, u8), String> {
+    let sp = SerialPort::open(port, 120)?;
+    sp.write_all(crate::metrics::wrap_frame("GAL_LIST").as_bytes())?;
+    let line = sp.wait_for_prefix("$GAL_", Duration::from_secs(3))
+        .map_err(|_| "未收到画廊清单，请先更新副屏固件".to_string())?;
+    let Some((mask, has_clip)) = line.strip_prefix("$GAL_LIST,").and_then(|v| v.split_once(',')) else {
+        return Err(format!("无法读取画廊清单 {line}"));
+    };
+    let mask = mask.parse::<u16>().ok().filter(|m| *m < 1024)
+        .ok_or_else(|| "无效的画廊槽位".to_string())?;
+    if !matches!(has_clip, "0" | "1") { return Err("无效的动态壁纸状态".into()); }
+    let slot = if clip { 255 } else { (0..10).find(|i| mask & (1 << i) == 0).unwrap_or(0) };
+    let overwrite = if clip { has_clip == "1" } else { mask == 1023 };
+    if overwrite {
+        let prompt = if clip { "确认替换现有动态壁纸？" } else { "画廊已满，确认覆盖第 1 张海报？" };
+        if !crate::windows_process::confirm(prompt) { return Err("已取消覆盖".into()); }
+    }
+    Ok((sp, slot))
+}
+
+fn check_ack(line: &str, end: usize) -> Result<(), String> {
+    if line.strip_prefix("$GAL_ACK,").and_then(|v| v.parse::<usize>().ok()) == Some(end) {
+        Ok(())
+    } else {
+        Err(format!("上传偏移应为 {end}，收到 {line}"))
+    }
+}
+
 fn stream_gallery_payload_via_usb(
-    port_name: &str,
+    sp: SerialPort,
+    slot: u8,
     begin_cmd: &str,
     payload: &[u8],
     ok_msg: String,
 ) -> Result<String, String> {
-    let sp = SerialPort::open(port_name, 120)?;
     sp.write_all(begin_cmd.as_bytes())?;
-
     let ready = sp.wait_for_prefix("$GAL_", Duration::from_secs(5))?;
-    if !ready.starts_with("$GAL_READY") {
-        return Err(format!("副屏拒绝上传: {ready}"));
+    if ready != format!("$GAL_READY,{CHUNK_BYTES},{slot}") {
+        return Err(format!("副屏拒绝上传或槽位不符 {ready}"));
     }
-
+    let mut sent = 0;
     for chunk in payload.chunks(CHUNK_BYTES) {
         sp.write_all(chunk)?;
-        let ack = sp.wait_for_prefix("$GAL_", Duration::from_secs(6))?;
-        if ack.starts_with("$GAL_ERR") {
-            return Err(format!("上传中断: {ack}"));
-        }
-        if !ack.starts_with("$GAL_ACK") && !ack.starts_with("$GAL_OK") {
-            return Err(format!("意外响应: {ack}"));
-        }
+        sent += chunk.len();
+        check_ack(&sp.wait_for_prefix("$GAL_", Duration::from_secs(6))?, sent)?;
     }
+    let line = sp.wait_for_prefix("$GAL_", Duration::from_secs(8))?;
+    if !line.starts_with(&format!("$GAL_OK,{slot},")) {
+        return Err(format!("副屏未确认写入目标槽位 {line}"));
+    }
+    Ok(ok_msg)
+}
 
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        if let Ok(line) = sp.wait_for_prefix("$GAL_", Duration::from_secs(2)) {
-            if line.starts_with("$GAL_OK") {
-                return Ok(ok_msg);
-            }
-            if line.starts_with("$GAL_ERR") {
-                return Err(format!("副屏校验失败: {line}"));
-            }
-        }
+#[test]
+fn ack_requires_exact_offset() {
+    assert!(check_ack("$GAL_ACK,4096", 4096).is_ok());
+    for bad in ["$GAL_ACK,4096", "$GAL_OK,1,2", "$GAL_ERR,WRITE_FAIL"] {
+        assert!(check_ack(bad, 8192).is_err());
     }
-    Err("等待副屏写入确认超时".into())
 }
 
 /// Streams a converted JPEG buffer to ESP32-P4 `/storage/p<slot>.jpg` using 4KB ACK-paced USB-CDC.
-pub fn upload_poster_via_usb(port_name: &str, slot: u8, jpeg: &[u8]) -> Result<String, String> {
-    if slot >= 10 || jpeg.len() < 128 || jpeg.len() > 600 * 1024 {
+pub fn upload_poster_via_usb(port_name: &str, jpeg: &[u8]) -> Result<String, String> {
+    if jpeg.len() < 128 || jpeg.len() > 600 * 1024 {
         return Err("无效的海报槽位或体积".into());
     }
+    let (sp, slot) = gallery_target(port_name, false)?;
     let sha = sha256_bytes_hex(jpeg);
     let begin_cmd = encode_gal_put_cmd(slot, jpeg.len() as u32, &sha);
     stream_gallery_payload_via_usb(
-        port_name,
+        sp, slot,
         &begin_cmd,
         jpeg,
         format!(
@@ -562,10 +648,11 @@ pub fn upload_clip_via_usb(
     if clip.len() < 128 || clip.len() > MAX_CLIP_BYTES {
         return Err("无效的动态海报体积".into());
     }
+    let (sp, slot) = gallery_target(port_name, true)?;
     let sha = sha256_bytes_hex(clip);
     let begin_cmd = encode_clip_put_cmd(clip.len() as u32, &sha);
     stream_gallery_payload_via_usb(
-        port_name,
+        sp, slot,
         &begin_cmd,
         clip,
         format!(
@@ -577,7 +664,12 @@ pub fn upload_clip_via_usb(
 
 pub fn clear_gallery_via_usb(port_name: &str) -> Result<(), String> {
     let sp = SerialPort::open(port_name, 120)?;
-    sp.write_all(encode_gal_clear_cmd().as_bytes())
+    // Require support for confirmed deletes before issuing the destructive command.
+    sp.write_all(crate::metrics::wrap_frame("GAL_LIST").as_bytes())?;
+    sp.wait_for_prefix("$GAL_LIST,", Duration::from_secs(3))?;
+    sp.write_all(encode_gal_clear_cmd().as_bytes())?;
+    let result = sp.wait_for_prefix("$GAL_", Duration::from_secs(8))?;
+    if result == "$GAL_CLEARED" { Ok(()) } else { Err(result) }
 }
 
 #[cfg(test)]
@@ -608,4 +700,38 @@ mod tests {
         assert_eq!(u32::from_le_bytes([bin[17], bin[18], bin[19], bin[20]]), 6);
         assert_eq!(&bin[21..27], &f2[..]);
     }
+}
+
+#[test]
+fn wic_gif_offset_transparency_and_disposal() {
+    // 27x115 logical screen. Each 1x1 subframe expands to 16x16 on screen.
+    let mut gif = b"GIF89a\x1b\0\x73\0\x80\0\0\0\0\0\xff\0\0".to_vec();
+    let mut add = |x, y, flags, code| {
+        gif.extend_from_slice(&[0x21, 0xf9, 4, flags, 50, 0, 0, 0,
+            0x2c, x, 0, y, 0, 1, 0, 1, 0, 0, 2, 2, code, 1, 0]);
+    };
+    add(0, 0, 4, 0x44);     // black
+    add(13, 57, 4, 0x4c);   // keep red in center
+    add(13, 57, 5, 0x44);   // transparent black keeps red
+    add(13, 57, 12, 0x44);  // black, restore previous
+    add(0, 0, 4, 0x44);     // center red again
+    add(13, 57, 8, 0x4c);   // red, restore background
+    add(0, 0, 4, 0x44);     // center black again
+    gif.push(0x3b);
+    let path = std::env::temp_dir().join(format!("monolith-wic-{}.gif", std::process::id()));
+    std::fs::write(&path, gif).unwrap();
+    let result = convert_gif_to_mclp_clip(&path);
+    let _ = std::fs::remove_file(&path);
+    let (clip, frames, fps) = result.unwrap();
+    assert_eq!((frames, fps), (7, 2));
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap(); }
+    let mut offset = 8;
+    for expected in [false, true, true, false, true, true, false] {
+        let len = u32::from_le_bytes(clip[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        let (_, bgra) = convert_cover_art_bytes(&clip[offset..offset + len]).unwrap();
+        assert_eq!(bgra[(72 * 144 + 72) * 4 + 2] > 160, expected);
+        offset += len;
+    }
+    unsafe { CoUninitialize(); }
 }

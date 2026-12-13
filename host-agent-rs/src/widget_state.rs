@@ -461,8 +461,17 @@ pub fn format_gpu_nameplates(raw_gpu: &str) -> (String, String) {
     (short, full)
 }
 
+pub fn local_clock() -> windows_sys::Win32::Foundation::SYSTEMTIME {
+    unsafe {
+        let mut now = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now);
+        now
+    }
+}
+
 #[derive(Clone)]
 pub struct RenderSnapshot {
+    pub clock: windows_sys::Win32::Foundation::SYSTEMTIME,
     pub smooth: Metrics,
     pub hist_cpu: [f32; HISTORY_LEN],
     pub hist_gpu: [f32; HISTORY_LEN],

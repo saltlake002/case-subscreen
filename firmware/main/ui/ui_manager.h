@@ -20,6 +20,7 @@ bool ui_manager_load_saved_rot180(void);
  *        底部 Dock = 0:MON (含 4 套监控表盘) | 1:AUD | 2:GAL | 3:PAD | 4:LIF
  *        配置全归电脑端 Monolith Studio，副屏零设置页。
  */
+bool ui_manager_tick_seen(void);
 esp_err_t ui_manager_init(lv_display_t *disp);
 
 /**
@@ -35,6 +36,7 @@ void ui_manager_request_mode(uint8_t mode_idx);
 /**
  * @brief 外部线程安全同步亮度变化（PC 通过 USB $B 指令调光）。
  */
+void ui_manager_request_dim(bool dim);
 void ui_manager_request_brightness(uint8_t percent);
 
 /**

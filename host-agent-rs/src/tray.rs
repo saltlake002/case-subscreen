@@ -47,6 +47,9 @@ const DBT_DEVICEARRIVAL: usize = 0x8000;
 const TRAY_UID: u32 = 1;
 const TIMER_TOOLTIP_ID: usize = 1001;
 
+// WM_POWERBROADCAST must never imply a WTS unlock.
+static WTS_LOCKED: AtomicBool = AtomicBool::new(false);
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static WM_OPEN_STUDIO_IPC: AtomicU32 = AtomicU32::new(0);
@@ -140,7 +143,8 @@ pub enum ControlCmd {
     RescanUsb,
     UsbDeviceChanged,
     DisplayChanged,
-    PowerResume,
+    PowerResume(bool),
+    RefreshPad,
     SessionLocked(bool),
     DeviceReady,
     RefreshInventory,
@@ -180,6 +184,7 @@ pub struct SharedState {
     pub audio: crate::audio_engine::AudioTelemetry,
     pub pad: crate::macro_pad::PadState,
     pub widget_brightness: u8,
+    pub idle_dimmed: bool,
     pub widget_opacity: u8,
     pub accent_rgb: u32,
     pub light_theme: bool,
@@ -223,6 +228,7 @@ impl Default for SharedState {
             device_mode: 0,
             audio: crate::audio_engine::AudioTelemetry::default(),
             pad: crate::macro_pad::PadState::default(),
+            idle_dimmed: false,
             widget_brightness: 100,
             widget_opacity: 100,
             accent_rgb: 0xE52521,
@@ -804,22 +810,30 @@ unsafe extern "system" fn wnd_proc(
         0x007e => { send_cmd(ControlCmd::DisplayChanged); 0 }
         WM_POWERBROADCAST => {
             if wparam == PBT_APMSUSPEND {
+                SUSPENDED.store(true, Ordering::Relaxed);
                 send_cmd(ControlCmd::SessionLocked(true));
                 with_taskbar(|t| t.set_session_locked(true));
                 with_widget(|w| w.set_session_locked(true));
             } else if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
-                send_cmd(ControlCmd::PowerResume);
-                with_taskbar(|t| t.power_resume());
-                with_widget(|w| w.set_session_locked(false));
+                SUSPENDED.store(false, Ordering::Relaxed);
+                let locked = WTS_LOCKED.load(Ordering::Relaxed);
+                send_cmd(ControlCmd::PowerResume(locked));
+                if !locked {
+                    with_taskbar(|t| t.power_resume());
+                    with_widget(|w| w.set_session_locked(false));
+                }
             }
             1
         }
         WM_WTSSESSION_CHANGE => {
             if wparam == WTS_SESSION_LOCK {
+                WTS_LOCKED.store(true, Ordering::Relaxed);
                 send_cmd(ControlCmd::SessionLocked(true));
                 with_taskbar(|t| t.set_session_locked(true));
                 with_widget(|w| w.set_session_locked(true));
             } else if wparam == WTS_SESSION_UNLOCK {
+                WTS_LOCKED.store(false, Ordering::Relaxed);
+                if SUSPENDED.load(Ordering::Relaxed) { return 0; }
                 send_cmd(ControlCmd::SessionLocked(false));
                 with_taskbar(|t| t.set_session_locked(false));
                 with_widget(|w| w.set_session_locked(false));
