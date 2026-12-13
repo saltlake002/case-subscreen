@@ -79,6 +79,18 @@ void ui_manager_notify_poster_uploaded(uint8_t slot);
  */
 void ui_manager_notify_live_rx(void);
 
+typedef struct {
+    uint32_t last_enter_us;
+    uint32_t last_snap_us;
+    uint32_t last_land_us;
+    uint32_t prewarm_hits;
+    uint32_t sync_misses;
+    uint8_t  shift_step;
+    uint8_t  slots_ready;
+} ui_manager_perf_t;
+
+void ui_manager_get_perf(ui_manager_perf_t *out);
+
 #ifdef __cplusplus
 }
 #endif

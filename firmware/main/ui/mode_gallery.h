@@ -12,7 +12,8 @@ extern "C" {
 
 void mode_gallery_create(lv_obj_t *parent);
 void mode_gallery_show_slot(uint8_t slot);
-void mode_gallery_update(const telemetry_snapshot_t *tel);
+uint32_t mode_gallery_next_tick_ms(uint32_t idle_ms, int64_t tick_start_us);
+void mode_gallery_update(const telemetry_snapshot_t *tel, bool visible);
 
 #ifdef __cplusplus
 }

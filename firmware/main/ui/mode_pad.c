@@ -6,7 +6,7 @@
 //   · 03 底部瑞士无边框遥测微条
 
 #include "mode_pad.h"
-#include "ui_theme.h"
+#include "widgets/ui_base.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -165,8 +165,8 @@ static void sync_pomo_ui(void)
 
     for (uint8_t i = 0; i < 4; i++) {
         const bool sel = (i == s_pomo_preset_idx);
-        lv_obj_set_style_bg_color(s_ui.pomo_preset_btns[i], sel ? s_cur_accent : UI_COLOR_BG, 0);
-        lv_obj_set_style_border_color(s_ui.pomo_preset_btns[i], sel ? s_cur_accent : UI_COLOR_RULE, 0);
+        ui_set_bg_color_if_changed(s_ui.pomo_preset_btns[i], sel ? s_cur_accent : UI_COLOR_BG);
+        ui_set_border_color_if_changed(s_ui.pomo_preset_btns[i], sel ? s_cur_accent : UI_COLOR_RULE);
         ui_set_text_color_if_changed(s_ui.pomo_preset_lbls[i], sel ? lv_color_hex(0xFFFFFF) : UI_COLOR_MUTED);
     }
 }
@@ -292,13 +292,13 @@ void mode_pad_create(lv_obj_t *parent, const mode_pad_callbacks_t *cbs)
     lv_obj_clear_flag(parent, LV_OBJ_FLAG_SCROLLABLE);
 
     // ======================== 01 RADIAL CHRONOGRAPH POMODORO (y: 26..398) ========================
-    s_ui.idx_lbls[0] = ui_create_label(parent, "01", &lv_font_montserrat_14, UI_COLOR_RED, 1);
+    s_ui.idx_lbls[0] = ui_create_label(parent, "01", &font_monolith_14, UI_COLOR_RED, 1);
     lv_obj_set_pos(s_ui.idx_lbls[0], PAD_MX, 26);
 
-    lv_obj_t *pk = ui_create_label(parent, "CHRONOGRAPH // FOCUS", &lv_font_montserrat_14, UI_COLOR_MUTED, 2);
+    lv_obj_t *pk = ui_create_label(parent, "CHRONOGRAPH // FOCUS", &font_monolith_14, UI_COLOR_MUTED, 2);
     lv_obj_set_pos(pk, PAD_MX + 30, 26);
 
-    s_ui.pomo_state_lbl = ui_create_label(parent, "READY", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    s_ui.pomo_state_lbl = ui_create_label(parent, "READY", &font_monolith_14, UI_COLOR_DIM, 2);
     lv_obj_align(s_ui.pomo_state_lbl, LV_ALIGN_TOP_RIGHT, -PAD_MX, 26);
 
     // 左侧 60 刻度径向番茄钟圆环
@@ -313,7 +313,7 @@ void mode_pad_create(lv_obj_t *parent, const mode_pad_callbacks_t *cbs)
     lv_obj_clear_flag(s_ui.pomo_ring_obj, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_ui.pomo_ring_obj, on_pomo_ring_draw, LV_EVENT_DRAW_POST, &s_ui.ring_st);
 
-    s_ui.pomo_ring_lbl = ui_create_label(s_ui.pomo_ring_obj, "25M", &lv_font_montserrat_14, UI_COLOR_SILVER, 1);
+    s_ui.pomo_ring_lbl = ui_create_label(s_ui.pomo_ring_obj, "25M", &font_monolith_14, UI_COLOR_SILVER, 1);
     lv_obj_align(s_ui.pomo_ring_lbl, LV_ALIGN_CENTER, 0, 24);
 
     // 右侧大数字 + 4 档分段时长选择
@@ -321,7 +321,7 @@ void mode_pad_create(lv_obj_t *parent, const mode_pad_callbacks_t *cbs)
     s_ui.pomo_time_lbl = ui_create_label(parent, "25:00", &font_monolith_44, UI_COLOR_WHITE, 0);
     lv_obj_set_pos(s_ui.pomo_time_lbl, rx, 114);
 
-    lv_obj_t *ik = ui_create_label(parent, "FOCUS INTERVAL", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    lv_obj_t *ik = ui_create_label(parent, "FOCUS INTERVAL", &font_monolith_14, UI_COLOR_DIM, 2);
     lv_obj_set_pos(ik, rx, 178);
 
     static const char *p_names[4] = { "15", "25", "45", "60" };
@@ -339,7 +339,7 @@ void mode_pad_create(lv_obj_t *parent, const mode_pad_callbacks_t *cbs)
         lv_obj_add_event_cb(b, on_pomo_preset_clicked, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
 
         s_ui.pomo_preset_btns[i] = b;
-        s_ui.pomo_preset_lbls[i] = ui_create_label(b, p_names[i], &lv_font_montserrat_14, UI_COLOR_MUTED, 1);
+        s_ui.pomo_preset_lbls[i] = ui_create_label(b, p_names[i], &font_monolith_14, UI_COLOR_MUTED, 1);
         lv_obj_center(s_ui.pomo_preset_lbls[i]);
     }
 
@@ -353,7 +353,7 @@ void mode_pad_create(lv_obj_t *parent, const mode_pad_callbacks_t *cbs)
     lv_obj_set_style_border_width(s_ui.pomo_start_btn, 0, 0);
     lv_obj_set_style_shadow_width(s_ui.pomo_start_btn, 0, 0);
     lv_obj_add_event_cb(s_ui.pomo_start_btn, on_pomo_start_clicked, LV_EVENT_CLICKED, NULL);
-    s_ui.pomo_start_lbl = ui_create_label(s_ui.pomo_start_btn, "START FOCUS", &lv_font_montserrat_16, lv_color_hex(0xFFFFFF), 2);
+    s_ui.pomo_start_lbl = ui_create_label(s_ui.pomo_start_btn, "START FOCUS", &font_monolith_16, lv_color_hex(0xFFFFFF), 2);
     lv_obj_center(s_ui.pomo_start_lbl);
 
     lv_obj_t *reset_btn = lv_button_create(parent);
@@ -366,19 +366,19 @@ void mode_pad_create(lv_obj_t *parent, const mode_pad_callbacks_t *cbs)
     lv_obj_set_style_border_color(reset_btn, UI_COLOR_RULE, 0);
     lv_obj_set_style_shadow_width(reset_btn, 0, 0);
     lv_obj_add_event_cb(reset_btn, on_pomo_reset_clicked, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *rl = ui_create_label(reset_btn, "RESET", &lv_font_montserrat_16, UI_COLOR_SILVER, 2);
+    lv_obj_t *rl = ui_create_label(reset_btn, "RESET", &font_monolith_16, UI_COLOR_SILVER, 2);
     lv_obj_center(rl);
 
     ui_create_hairline(parent, PAD_MX, 398, PAD_INNER_W, UI_COLOR_RULE);
 
     // ======================== 02 SEAMLESS SWISS HAIRLINE 2x5 MATRIX (y: 424..1628) ========================
-    s_ui.idx_lbls[1] = ui_create_label(parent, "02", &lv_font_montserrat_14, UI_COLOR_RED, 1);
+    s_ui.idx_lbls[1] = ui_create_label(parent, "02", &font_monolith_14, UI_COLOR_RED, 1);
     lv_obj_set_pos(s_ui.idx_lbls[1], PAD_MX, 424);
 
-    lv_obj_t *mk = ui_create_label(parent, "MACRO MATRIX // 2x5", &lv_font_montserrat_14, UI_COLOR_MUTED, 2);
+    lv_obj_t *mk = ui_create_label(parent, "MACRO MATRIX // 2x5", &font_monolith_14, UI_COLOR_MUTED, 2);
     lv_obj_set_pos(mk, PAD_MX + 30, 424);
 
-    s_ui.toast_lbl = ui_create_label(parent, "2x5 DECK", &lv_font_montserrat_14, UI_COLOR_DIM, 1);
+    s_ui.toast_lbl = ui_create_label(parent, "2x5 DECK", &font_monolith_14, UI_COLOR_DIM, 1);
     lv_obj_align(s_ui.toast_lbl, LV_ALIGN_TOP_RIGHT, -PAD_MX, 424);
 
     static const char *k_nums[PAD_KEY_CNT] = { "01", "02", "03", "04", "05", "06", "07", "08", "09", "10" };
@@ -412,7 +412,7 @@ void mode_pad_create(lv_obj_t *parent, const mode_pad_callbacks_t *cbs)
         lv_obj_set_style_pad_all(btn, 0, 0);
         lv_obj_add_event_cb(btn, on_macro_key_clicked, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
 
-        lv_obj_t *idx_l = ui_create_label(btn, k_nums[i], &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+        lv_obj_t *idx_l = ui_create_label(btn, k_nums[i], &font_monolith_14, UI_COLOR_DIM, 2);
         lv_obj_set_pos(idx_l, 18, 18);
 
         lv_obj_t *led = lv_obj_create(btn);
@@ -424,13 +424,13 @@ void mode_pad_create(lv_obj_t *parent, const mode_pad_callbacks_t *cbs)
         lv_obj_set_style_border_width(led, 0, 0);
         lv_obj_clear_flag(led, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
-        lv_obj_t *ico = ui_create_label(btn, k_icons[i], &lv_font_montserrat_28, UI_COLOR_SILVER, 0);
+        lv_obj_t *ico = ui_create_label(btn, k_icons[i], &font_monolith_28, UI_COLOR_SILVER, 0);
         lv_obj_set_pos(ico, 18, 66);
 
-        lv_obj_t *ttl = ui_create_label(btn, "KEY", &lv_font_montserrat_20, UI_COLOR_WHITE, 1);
+        lv_obj_t *ttl = ui_create_label(btn, "KEY", &font_monolith_20, UI_COLOR_WHITE, 1);
         lv_obj_set_pos(ttl, 18, 132);
 
-        lv_obj_t *sub = ui_create_label(btn, "", &lv_font_montserrat_14, UI_COLOR_MUTED, 1);
+        lv_obj_t *sub = ui_create_label(btn, "", &font_monolith_14, UI_COLOR_MUTED, 1);
         lv_obj_set_pos(sub, 18, 174);
         lv_obj_set_width(sub, kw - 32);
         lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
@@ -445,9 +445,9 @@ void mode_pad_create(lv_obj_t *parent, const mode_pad_callbacks_t *cbs)
 
     // ======================== 03 BORDERLESS SWISS TELEMETRY FOOTER ========================
     ui_create_hairline(parent, PAD_MX, 1680, PAD_INNER_W, UI_COLOR_RULE);
-    lv_obj_t *fc_k = ui_create_label(parent, "CPU", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    lv_obj_t *fc_k = ui_create_label(parent, "CPU", &font_monolith_14, UI_COLOR_DIM, 2);
     lv_obj_set_pos(fc_k, PAD_MX, 1702);
-    s_ui.foot_cpu = ui_create_label(parent, "--C", &lv_font_montserrat_28, UI_COLOR_WHITE, 0);
+    s_ui.foot_cpu = ui_create_label(parent, "--C", &font_monolith_28, UI_COLOR_WHITE, 0);
     lv_obj_set_pos(s_ui.foot_cpu, PAD_MX, 1728);
 
     lv_obj_t *v1 = lv_obj_create(parent);
@@ -457,9 +457,9 @@ void mode_pad_create(lv_obj_t *parent, const mode_pad_callbacks_t *cbs)
     lv_obj_set_style_bg_opa(v1, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(v1, 0, 0);
 
-    lv_obj_t *fg_k = ui_create_label(parent, "GPU", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    lv_obj_t *fg_k = ui_create_label(parent, "GPU", &font_monolith_14, UI_COLOR_DIM, 2);
     lv_obj_set_pos(fg_k, PAD_MX + 140, 1702);
-    s_ui.foot_gpu = ui_create_label(parent, "--C", &lv_font_montserrat_28, UI_COLOR_WHITE, 0);
+    s_ui.foot_gpu = ui_create_label(parent, "--C", &font_monolith_28, UI_COLOR_WHITE, 0);
     lv_obj_set_pos(s_ui.foot_gpu, PAD_MX + 140, 1728);
 
     lv_obj_t *v2 = lv_obj_create(parent);
@@ -469,11 +469,11 @@ void mode_pad_create(lv_obj_t *parent, const mode_pad_callbacks_t *cbs)
     lv_obj_set_style_bg_opa(v2, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(v2, 0, 0);
 
-    lv_obj_t *fp_k = ui_create_label(parent, "PACKAGE", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    lv_obj_t *fp_k = ui_create_label(parent, "PACKAGE", &font_monolith_14, UI_COLOR_DIM, 2);
     lv_obj_set_pos(fp_k, PAD_MX + 274, 1702);
-    s_ui.foot_pwr = ui_create_label(parent, "---", &lv_font_montserrat_28, UI_COLOR_WHITE, 0);
+    s_ui.foot_pwr = ui_create_label(parent, "---", &font_monolith_28, UI_COLOR_WHITE, 0);
     lv_obj_set_pos(s_ui.foot_pwr, PAD_MX + 274, 1728);
-    s_ui.foot_w_unit = ui_create_label(parent, "W", &lv_font_montserrat_14, UI_COLOR_RED, 0);
+    s_ui.foot_w_unit = ui_create_label(parent, "W", &font_monolith_14, UI_COLOR_RED, 0);
     lv_obj_set_pos(s_ui.foot_w_unit, PAD_MX + 344, 1742);
 
     sync_pomo_ui();

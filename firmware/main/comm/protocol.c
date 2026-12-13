@@ -22,15 +22,19 @@
 //      $MEDIA,<playing_0|1>,<pos_sec>,<dur_sec>,<title>|<artist>|<source>*XX\n
 //  10. 免拔线 USB 高速 OTA：
 //      $OTA_BEGIN,<size_bytes>,<sha256_64hex>*XX\n
-//  11. 设备握手探测：
+//  11. 设备握手探测与性能诊断：
 //      $PING\n -> $PONG,case-subscreen,440x1920,v4.0,<ota_slot>\n
+//      $PERF\n -> $PERF,i2c=...,tpus=...,frames=...,wait=...,ppa=...,enter=...,land=...,hit=...,miss=...\n
 
 #include "protocol.h"
+#include "bsp_display.h"
+#include "bsp_touch.h"
 #include "usb_ota.h"
 #include "core/audio_store.h"
 #include "core/gallery_store.h"
 #include "core/pad_store.h"
 #include "core/telemetry_store.h"
+#include "ui/ui_manager.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -298,6 +302,50 @@ static void handle_line(char *line)
                                    usb_ota_running_partition_label());
             if (n > 0) {
                 s_cbs.on_reply(pong, (size_t)n);
+            }
+        }
+        return;
+    }
+
+    if (strcmp(body, "PERF") == 0) {
+        if (s_cbs.on_reply != NULL) {
+            bsp_touch_perf_t tp = {0};
+            bsp_display_perf_t dp = {0};
+            ui_manager_perf_t up = {0};
+            bsp_touch_get_perf(&tp);
+            bsp_display_get_perf(&dp);
+            ui_manager_get_perf(&up);
+            char resp[288];
+            const int n = snprintf(
+                resp, sizeof(resp),
+                "$PERF,i2c=%lu,int=%lu,poll=%lu,tpus=%lu/%lu,tperr=%lu,chk=%u,"
+                "frames=%lu,dur=%lu,wait=%lu,ppa=%lu,fmax=%lu,fail=%lu,cap=%lu,rst=%lu,invpx=%lu,"
+                "enter=%lu,snap=%lu,land=%lu,hit=%lu,miss=%lu,shift=%u,slots=%u\n",
+                (unsigned long)tp.i2c_khz,
+                (unsigned long)tp.int_reads,
+                (unsigned long)tp.poll_reads,
+                (unsigned long)tp.avg_read_us,
+                (unsigned long)tp.max_read_us,
+                (unsigned long)tp.err_reads,
+                tp.has_chksum ? 1U : 0U,
+                (unsigned long)dp.swipe_frames,
+                (unsigned long)dp.swipe_dur_ms,
+                (unsigned long)dp.swipe_avg_wait_us,
+                (unsigned long)dp.swipe_avg_ppa_us,
+                (unsigned long)dp.swipe_max_frame_us,
+                (unsigned long)dp.swipe_fail_cnt,
+                (unsigned long)dp.capture_last_us,
+                (unsigned long)dp.restore_last_us,
+                (unsigned long)dp.swipe_max_inv_px,
+                (unsigned long)up.last_enter_us,
+                (unsigned long)up.last_snap_us,
+                (unsigned long)up.last_land_us,
+                (unsigned long)up.prewarm_hits,
+                (unsigned long)up.sync_misses,
+                (unsigned)up.shift_step,
+                (unsigned)up.slots_ready);
+            if (n > 0 && n < (int)sizeof(resp)) {
+                s_cbs.on_reply(resp, (size_t)n);
             }
         }
         return;

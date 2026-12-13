@@ -52,6 +52,47 @@ FONT_SPECS = [
         "range": "0x20,0x25,0x2B,0x2D-0x3A,0x41-0x5A,0xB0",
         "fallback": "lv_font_montserrat_36",
     },
+    # Full-ASCII + ° + • crisp UI typography suite (replaces chubby built-in Montserrat)
+    {
+        "name": "font_monolith_28",
+        "ttf": r"C:\Windows\Fonts\bahnschrift.ttf",
+        "size": 28,
+        "bpp": 4,
+        "range": "0x20-0x7E,0xB0,0x2022",
+        "fallback": "lv_font_montserrat_28",
+    },
+    {
+        "name": "font_monolith_24",
+        "ttf": r"C:\Windows\Fonts\segoeui.ttf",
+        "size": 24,
+        "bpp": 4,
+        "range": "0x20-0x7E,0xB0,0x2022",
+        "fallback": "lv_font_montserrat_24",
+    },
+    {
+        "name": "font_monolith_20",
+        "ttf": r"C:\Windows\Fonts\seguisb.ttf",
+        "size": 20,
+        "bpp": 4,
+        "range": "0x20-0x7E,0xB0,0x2022",
+        "fallback": "lv_font_montserrat_20",
+    },
+    {
+        "name": "font_monolith_16",
+        "ttf": r"C:\Windows\Fonts\segoeui.ttf",
+        "size": 16,
+        "bpp": 4,
+        "range": "0x20-0x7E,0xB0,0x2022",
+        "fallback": "lv_font_montserrat_16",
+    },
+    {
+        "name": "font_monolith_14",
+        "ttf": r"C:\Windows\Fonts\bahnschrift.ttf",
+        "size": 14,
+        "bpp": 4,
+        "range": "0x20-0x7E,0xB0,0x2022",
+        "fallback": "lv_font_montserrat_14",
+    },
 ]
 
 

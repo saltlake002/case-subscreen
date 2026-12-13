@@ -7,7 +7,7 @@
 //   · 04 底部瑞士无边框遥测微条
 
 #include "mode_gallery.h"
-#include "ui_theme.h"
+#include "widgets/ui_base.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -404,13 +404,13 @@ void mode_gallery_create(lv_obj_t *parent)
     lv_obj_clear_flag(s_ui.clock_layer, LV_OBJ_FLAG_SCROLLABLE);
 
     // 01 CHRONOMETER
-    s_ui.idx_lbls[0] = ui_create_label(s_ui.clock_layer, "01", &lv_font_montserrat_14, UI_COLOR_RED, 1);
+    s_ui.idx_lbls[0] = ui_create_label(s_ui.clock_layer, "01", &font_monolith_14, UI_COLOR_RED, 1);
     lv_obj_set_pos(s_ui.idx_lbls[0], GAL_MX, 26);
 
-    lv_obj_t *ch_k = ui_create_label(s_ui.clock_layer, "CHRONOMETER", &lv_font_montserrat_14, UI_COLOR_MUTED, 2);
+    lv_obj_t *ch_k = ui_create_label(s_ui.clock_layer, "CHRONOMETER", &font_monolith_14, UI_COLOR_MUTED, 2);
     lv_obj_set_pos(ch_k, GAL_MX + 30, 26);
 
-    s_ui.date_lbl = ui_create_label(s_ui.clock_layer, "WAITING PC SYNC", &lv_font_montserrat_14, UI_COLOR_SILVER, 1);
+    s_ui.date_lbl = ui_create_label(s_ui.clock_layer, "WAITING PC SYNC", &font_monolith_14, UI_COLOR_SILVER, 1);
     lv_obj_set_pos(s_ui.date_lbl, GAL_MX, 56);
 
     s_ui.dial_st.accent = UI_COLOR_RED;
@@ -426,13 +426,13 @@ void mode_gallery_create(lv_obj_t *parent)
     ui_create_hairline(s_ui.clock_layer, GAL_MX, 530, GAL_INNER_W, UI_COLOR_RULE);
 
     // 02 DIGITAL SYNC + 60-TICK LINEAR VERNIER
-    s_ui.idx_lbls[1] = ui_create_label(s_ui.clock_layer, "02", &lv_font_montserrat_14, UI_COLOR_RED, 1);
+    s_ui.idx_lbls[1] = ui_create_label(s_ui.clock_layer, "02", &font_monolith_14, UI_COLOR_RED, 1);
     lv_obj_set_pos(s_ui.idx_lbls[1], GAL_MX, 556);
 
-    lv_obj_t *dg_k = ui_create_label(s_ui.clock_layer, "DIGITAL SYNC // 24H", &lv_font_montserrat_14, UI_COLOR_MUTED, 2);
+    lv_obj_t *dg_k = ui_create_label(s_ui.clock_layer, "DIGITAL SYNC // 24H", &font_monolith_14, UI_COLOR_MUTED, 2);
     lv_obj_set_pos(dg_k, GAL_MX + 30, 556);
 
-    s_ui.ss_lbl = ui_create_label(s_ui.clock_layer, ":00", &lv_font_montserrat_20, UI_COLOR_RED, 1);
+    s_ui.ss_lbl = ui_create_label(s_ui.clock_layer, ":00", &font_monolith_20, UI_COLOR_RED, 1);
     lv_obj_align(s_ui.ss_lbl, LV_ALIGN_TOP_RIGHT, -GAL_MX, 552);
 
     s_ui.hm_lbl = ui_create_label(s_ui.clock_layer, "00:00", &font_monolith_144, UI_COLOR_WHITE, 0);
@@ -452,20 +452,20 @@ void mode_gallery_create(lv_obj_t *parent)
     static const char *s_lbl[5] = { "00", "15", "30", "45", "59" };
     static const int32_t s_x[5] = { 0, 88, 178, 268, 356 };
     for (int i = 0; i < 5; i++) {
-        lv_obj_t *m = ui_create_label(s_ui.clock_layer, s_lbl[i], &lv_font_montserrat_14, UI_COLOR_DIM, 1);
+        lv_obj_t *m = ui_create_label(s_ui.clock_layer, s_lbl[i], &font_monolith_14, UI_COLOR_DIM, 1);
         lv_obj_set_pos(m, GAL_MX + s_x[i], 836);
     }
 
     ui_create_hairline(s_ui.clock_layer, GAL_MX, 886, GAL_INNER_W, UI_COLOR_RULE);
 
     // 03 35MM LEICA CONTACT-SHEET FILMSTRIP (y: 914..1650)
-    s_ui.idx_lbls[2] = ui_create_label(s_ui.clock_layer, "03", &lv_font_montserrat_14, UI_COLOR_RED, 1);
+    s_ui.idx_lbls[2] = ui_create_label(s_ui.clock_layer, "03", &font_monolith_14, UI_COLOR_RED, 1);
     lv_obj_set_pos(s_ui.idx_lbls[2], GAL_MX, 914);
 
-    lv_obj_t *fk = ui_create_label(s_ui.clock_layer, "7MB FLASH // 35MM FILMSTRIP", &lv_font_montserrat_14, UI_COLOR_MUTED, 2);
+    lv_obj_t *fk = ui_create_label(s_ui.clock_layer, "7MB FLASH // 35MM FILMSTRIP", &font_monolith_14, UI_COLOR_MUTED, 2);
     lv_obj_set_pos(fk, GAL_MX + 30, 914);
 
-    s_ui.slot_count_lbl = ui_create_label(s_ui.clock_layer, "0 / 10", &lv_font_montserrat_14, UI_COLOR_SILVER, 2);
+    s_ui.slot_count_lbl = ui_create_label(s_ui.clock_layer, "0 / 10", &font_monolith_14, UI_COLOR_SILVER, 2);
     lv_obj_align(s_ui.slot_count_lbl, LV_ALIGN_TOP_RIGHT, -GAL_MX, 914);
 
     for (uint8_t row = 0; row < 2; row++) {
@@ -496,10 +496,10 @@ void mode_gallery_create(lv_obj_t *parent)
 
             char nbuf[8];
             snprintf(nbuf, sizeof(nbuf), "%02uA", (unsigned)(idx + 1U));
-            lv_obj_t *nl = ui_create_label(b, nbuf, &lv_font_montserrat_14, UI_COLOR_DIM, 1);
+            lv_obj_t *nl = ui_create_label(b, nbuf, &font_monolith_14, UI_COLOR_DIM, 1);
             lv_obj_align(nl, LV_ALIGN_TOP_MID, 0, 16);
 
-            lv_obj_t *plus = ui_create_label(b, "+", &lv_font_montserrat_16, UI_COLOR_RULE, 0);
+            lv_obj_t *plus = ui_create_label(b, "+", &font_monolith_16, UI_COLOR_RULE, 0);
             lv_obj_center(plus);
 
             lv_obj_t *led = lv_obj_create(b);
@@ -518,14 +518,14 @@ void mode_gallery_create(lv_obj_t *parent)
     }
 
     s_ui.hint_lbl = ui_create_label(s_ui.clock_layer, "DRAG JPG / PNG / GIF INTO MONOLITH STUDIO",
-                                    &lv_font_montserrat_14, UI_COLOR_DIM, 1);
+                                    &font_monolith_14, UI_COLOR_DIM, 1);
     lv_obj_align(s_ui.hint_lbl, LV_ALIGN_TOP_MID, 0, 1594);
 
     // 04 BORDERLESS SWISS TELEMETRY FOOTER (y: 1680..1800)
     ui_create_hairline(s_ui.clock_layer, GAL_MX, 1680, GAL_INNER_W, UI_COLOR_RULE);
-    lv_obj_t *fc_k = ui_create_label(s_ui.clock_layer, "CPU", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    lv_obj_t *fc_k = ui_create_label(s_ui.clock_layer, "CPU", &font_monolith_14, UI_COLOR_DIM, 2);
     lv_obj_set_pos(fc_k, GAL_MX, 1702);
-    s_ui.foot_cpu = ui_create_label(s_ui.clock_layer, "--C", &lv_font_montserrat_28, UI_COLOR_WHITE, 0);
+    s_ui.foot_cpu = ui_create_label(s_ui.clock_layer, "--C", &font_monolith_28, UI_COLOR_WHITE, 0);
     lv_obj_set_pos(s_ui.foot_cpu, GAL_MX, 1728);
 
     lv_obj_t *v1 = lv_obj_create(s_ui.clock_layer);
@@ -535,9 +535,9 @@ void mode_gallery_create(lv_obj_t *parent)
     lv_obj_set_style_bg_opa(v1, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(v1, 0, 0);
 
-    lv_obj_t *fg_k = ui_create_label(s_ui.clock_layer, "GPU", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    lv_obj_t *fg_k = ui_create_label(s_ui.clock_layer, "GPU", &font_monolith_14, UI_COLOR_DIM, 2);
     lv_obj_set_pos(fg_k, GAL_MX + 140, 1702);
-    s_ui.foot_gpu = ui_create_label(s_ui.clock_layer, "--C", &lv_font_montserrat_28, UI_COLOR_WHITE, 0);
+    s_ui.foot_gpu = ui_create_label(s_ui.clock_layer, "--C", &font_monolith_28, UI_COLOR_WHITE, 0);
     lv_obj_set_pos(s_ui.foot_gpu, GAL_MX + 140, 1728);
 
     lv_obj_t *v2 = lv_obj_create(s_ui.clock_layer);
@@ -547,11 +547,11 @@ void mode_gallery_create(lv_obj_t *parent)
     lv_obj_set_style_bg_opa(v2, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(v2, 0, 0);
 
-    lv_obj_t *fp_k = ui_create_label(s_ui.clock_layer, "PACKAGE", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    lv_obj_t *fp_k = ui_create_label(s_ui.clock_layer, "PACKAGE", &font_monolith_14, UI_COLOR_DIM, 2);
     lv_obj_set_pos(fp_k, GAL_MX + 274, 1702);
-    s_ui.foot_pwr = ui_create_label(s_ui.clock_layer, "---", &lv_font_montserrat_28, UI_COLOR_WHITE, 0);
+    s_ui.foot_pwr = ui_create_label(s_ui.clock_layer, "---", &font_monolith_28, UI_COLOR_WHITE, 0);
     lv_obj_set_pos(s_ui.foot_pwr, GAL_MX + 274, 1728);
-    s_ui.foot_w_unit = ui_create_label(s_ui.clock_layer, "W", &lv_font_montserrat_14, UI_COLOR_RED, 0);
+    s_ui.foot_w_unit = ui_create_label(s_ui.clock_layer, "W", &font_monolith_14, UI_COLOR_RED, 0);
     lv_obj_set_pos(s_ui.foot_w_unit, GAL_MX + 344, 1742);
 
     // ======================== VIEW B: FULL-BLEED POSTER / LIVE CLIP ========================
@@ -584,7 +584,7 @@ void mode_gallery_create(lv_obj_t *parent)
     lv_obj_clear_flag(s_ui.poster_badge_bg, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
     s_ui.poster_badge_lbl = ui_create_label(s_ui.poster_badge_bg, "00:00  |  CPU --C  |  #01",
-                                            &lv_font_montserrat_14, lv_color_hex(0xF5F5F3), 2);
+                                            &font_monolith_14, lv_color_hex(0xF5F5F3), 2);
     lv_obj_center(s_ui.poster_badge_lbl);
 
     // 公共右上角极简切视图按钮
@@ -598,7 +598,7 @@ void mode_gallery_create(lv_obj_t *parent)
     lv_obj_set_style_border_color(s_ui.toggle_btn, UI_COLOR_RULE, 0);
     lv_obj_set_style_shadow_width(s_ui.toggle_btn, 0, 0);
     lv_obj_add_event_cb(s_ui.toggle_btn, on_toggle_view_clicked, LV_EVENT_CLICKED, NULL);
-    s_ui.toggle_lbl = ui_create_label(s_ui.toggle_btn, "POSTERS (0)", &lv_font_montserrat_14, lv_color_hex(0xF5F5F3), 1);
+    s_ui.toggle_lbl = ui_create_label(s_ui.toggle_btn, "POSTERS (0)", &font_monolith_14, lv_color_hex(0xF5F5F3), 1);
     lv_obj_center(s_ui.toggle_lbl);
 
     refresh_view_visibility();
@@ -615,7 +615,22 @@ void mode_gallery_show_slot(uint8_t slot)
     }
 }
 
-void mode_gallery_update(const telemetry_snapshot_t *tel)
+static int64_t clip_period_us(void)
+{
+    return 1000000LL / (s_clip_fps > 0 ? s_clip_fps : 12);
+}
+
+uint32_t mode_gallery_next_tick_ms(uint32_t idle_ms, int64_t tick_start_us)
+{
+    if (!s_poster_mode || !s_clip_mode || s_clip_frames <= 1) return idle_ms;
+    // LVGL 的 period 从回调开始计时，不能再减一次 JPEG 解码时间。
+    const int64_t remaining = s_last_clip_frame_us + clip_period_us() - tick_start_us;
+    if (remaining <= 0) return 1;
+    const uint32_t delay = (uint32_t)((remaining + 999) / 1000);
+    return delay < idle_ms ? delay : idle_ms;
+}
+
+void mode_gallery_update(const telemetry_snapshot_t *tel, bool visible)
 {
     if (tel == NULL || s_ui.clock_layer == NULL) return;
 
@@ -676,17 +691,19 @@ void mode_gallery_update(const telemetry_snapshot_t *tel)
         refresh_view_visibility();
     }
 
-    if (s_poster_mode && s_clip_mode && s_clip_frames > 1) {
+    if (visible && s_poster_mode && s_clip_mode && s_clip_frames > 1) {
         const int64_t now = esp_timer_get_time();
-        const int64_t frame_us = 1000000LL / (int64_t)(s_clip_fps > 0 ? s_clip_fps : 12);
+        const int64_t frame_us = clip_period_us();
         if ((now - s_last_clip_frame_us) >= frame_us) {
-            s_last_clip_frame_us = now;
-            s_clip_cur_frame = (uint16_t)((s_clip_cur_frame + 1U) % s_clip_frames);
+            // 按时间轴推进，解码慢或回到前台时不连续补解过期帧。
+            const int64_t steps = (now - s_last_clip_frame_us) / frame_us;
+            s_last_clip_frame_us += steps * frame_us;
+            s_clip_cur_frame = (uint16_t)((s_clip_cur_frame + steps) % s_clip_frames);
             if (gallery_clip_decode_frame(s_clip_cur_frame, &s_img_dsc)) {
                 lv_obj_invalidate(s_ui.poster_img);
             }
         }
-    } else if (s_poster_mode && !s_clip_mode && info.slot_count > 1) {
+    } else if (visible && s_poster_mode && !s_clip_mode && info.slot_count > 1) {
         const int64_t now = esp_timer_get_time();
         if (s_last_slide_us > 0 && (now - s_last_slide_us) >= SLIDESHOW_US) {
             const int nxt = find_next_valid_slot(info.slot_mask, s_cur_slot);

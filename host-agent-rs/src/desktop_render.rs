@@ -568,10 +568,10 @@ impl MonolithRenderer {
             }
         }
 
-        // Subtle machined titanium 1px hairline border + faint top edge sheen
+        // Subtle machined titanium 1px hairline border + 2px top signal accent bar (matching ESP32-P4 firmware)
         self.stroke_rect(rt, brush, 0.5, 0.5, LOGICAL_W - 1.0, LOGICAL_H - 1.0, COL_BORDER_HI, 1.0);
         if whole || clip.0 <= 2.0 {
-            self.fill_rect(rt, brush, 18.0, 1.0, LOGICAL_W - 36.0, 1.0, COL_CARD_SHEEN);
+            self.fill_rect(rt, brush, 0.0, 0.0, LOGICAL_W, 2.0, accent_col(snap));
         }
     }
 

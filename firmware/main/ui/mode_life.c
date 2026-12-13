@@ -6,7 +6,7 @@
 //   · 03 底部瑞士无边框遥测微条
 
 #include "mode_life.h"
-#include "ui_theme.h"
+#include "widgets/ui_base.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -555,10 +555,10 @@ void mode_life_create(lv_obj_t *parent)
     lv_obj_clear_flag(parent, LV_OBJ_FLAG_SCROLLABLE);
 
     // ======================== 01 THERMAL OBSERVATORY (y: 26..860) ========================
-    s_ui.idx_lbls[0] = ui_create_label(parent, "01", &lv_font_montserrat_14, UI_COLOR_RED, 1);
+    s_ui.idx_lbls[0] = ui_create_label(parent, "01", &font_monolith_14, UI_COLOR_RED, 1);
     lv_obj_set_pos(s_ui.idx_lbls[0], LIFE_MX, 26);
 
-    lv_obj_t *hl = ui_create_label(parent, "OBSERVATORY // MONO-BOT", &lv_font_montserrat_14, UI_COLOR_MUTED, 2);
+    lv_obj_t *hl = ui_create_label(parent, "OBSERVATORY // MONO-BOT", &font_monolith_14, UI_COLOR_MUTED, 2);
     lv_obj_set_pos(hl, LIFE_MX + 30, 26);
 
     s_ui.submode_btn = lv_button_create(parent);
@@ -571,7 +571,7 @@ void mode_life_create(lv_obj_t *parent)
     lv_obj_set_style_shadow_width(s_ui.submode_btn, 0, 0);
     lv_obj_add_event_cb(s_ui.submode_btn, on_submode_clicked, LV_EVENT_CLICKED, NULL);
     s_ui.submode_lbl = ui_create_label(s_ui.submode_btn, s_hourglass_mode ? "MONO-BOT" : "HOURGLASS",
-                                       &lv_font_montserrat_14, UI_COLOR_SILVER, 1);
+                                       &font_monolith_14, UI_COLOR_SILVER, 1);
     lv_obj_center(s_ui.submode_lbl);
 
     s_ui.top_canvas = lv_obj_create(parent);
@@ -586,10 +586,10 @@ void mode_life_create(lv_obj_t *parent)
     lv_obj_add_event_cb(s_ui.top_canvas, on_top_tapped, LV_EVENT_CLICKED, NULL);
 
     // 无边框 Habitat 状态条（y: 770..842）
-    s_ui.mood_lbl = ui_create_label(parent, "HABITAT // CHILL", &lv_font_montserrat_14, UI_COLOR_WHITE, 2);
+    s_ui.mood_lbl = ui_create_label(parent, "HABITAT // CHILL", &font_monolith_14, UI_COLOR_WHITE, 2);
     lv_obj_set_pos(s_ui.mood_lbl, LIFE_MX, 770);
 
-    s_ui.load_lbl = ui_create_label(parent, "24% LOAD", &lv_font_montserrat_14, UI_COLOR_SILVER, 1);
+    s_ui.load_lbl = ui_create_label(parent, "24% LOAD", &font_monolith_14, UI_COLOR_SILVER, 1);
     lv_obj_align(s_ui.load_lbl, LV_ALIGN_TOP_RIGHT, -LIFE_MX, 770);
 
     lv_obj_t *cbar_bg = lv_obj_create(parent);
@@ -613,13 +613,13 @@ void mode_life_create(lv_obj_t *parent)
     ui_create_hairline(parent, LIFE_MX, 860, LIFE_INNER_W, UI_COLOR_RULE);
 
     // ======================== 02 POLAR ORBITAL WATTAGE CORE (y: 888..1658) ========================
-    s_ui.idx_lbls[1] = ui_create_label(parent, "02", &lv_font_montserrat_14, UI_COLOR_RED, 1);
+    s_ui.idx_lbls[1] = ui_create_label(parent, "02", &font_monolith_14, UI_COLOR_RED, 1);
     lv_obj_set_pos(s_ui.idx_lbls[1], LIFE_MX, 888);
 
-    lv_obj_t *rk = ui_create_label(parent, "WATTAGE CORE // POLAR", &lv_font_montserrat_14, UI_COLOR_MUTED, 2);
+    lv_obj_t *rk = ui_create_label(parent, "WATTAGE CORE // POLAR", &font_monolith_14, UI_COLOR_MUTED, 2);
     lv_obj_set_pos(rk, LIFE_MX + 30, 888);
 
-    lv_obj_t *rtip = ui_create_label(parent, "TAP SHOCKWAVE", &lv_font_montserrat_14, UI_COLOR_DIM, 1);
+    lv_obj_t *rtip = ui_create_label(parent, "TAP SHOCKWAVE", &font_monolith_14, UI_COLOR_DIM, 1);
     lv_obj_align(rtip, LV_ALIGN_TOP_RIGHT, -LIFE_MX, 888);
 
     s_ui.react_canvas = lv_obj_create(parent);
@@ -633,21 +633,21 @@ void mode_life_create(lv_obj_t *parent)
     lv_obj_add_event_cb(s_ui.react_canvas, on_react_canvas_draw, LV_EVENT_DRAW_POST, NULL);
     lv_obj_add_event_cb(s_ui.react_canvas, on_react_tapped, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t *d0 = ui_create_label(s_ui.react_canvas, "000", &lv_font_montserrat_14, UI_COLOR_DIM, 1);
+    lv_obj_t *d0 = ui_create_label(s_ui.react_canvas, "000", &font_monolith_14, UI_COLOR_DIM, 1);
     lv_obj_align(d0, LV_ALIGN_CENTER, 0, -196);
-    lv_obj_t *d180 = ui_create_label(s_ui.react_canvas, "180", &lv_font_montserrat_14, UI_COLOR_DIM, 1);
+    lv_obj_t *d180 = ui_create_label(s_ui.react_canvas, "180", &font_monolith_14, UI_COLOR_DIM, 1);
     lv_obj_align(d180, LV_ALIGN_CENTER, 0, 196);
 
     s_ui.core_w_lbl = ui_create_label(s_ui.react_canvas, "90", &font_monolith_44, UI_COLOR_WHITE, 0);
     lv_obj_align(s_ui.core_w_lbl, LV_ALIGN_CENTER, 0, -10);
-    s_ui.core_unit_lbl = ui_create_label(s_ui.react_canvas, "WATTS", &lv_font_montserrat_14, UI_COLOR_RED, 2);
+    s_ui.core_unit_lbl = ui_create_label(s_ui.react_canvas, "WATTS", &font_monolith_14, UI_COLOR_RED, 2);
     lv_obj_align(s_ui.core_unit_lbl, LV_ALIGN_CENTER, 0, 26);
 
     // ======================== 03 BORDERLESS SWISS TELEMETRY FOOTER ========================
     ui_create_hairline(parent, LIFE_MX, 1680, LIFE_INNER_W, UI_COLOR_RULE);
-    lv_obj_t *fc_k = ui_create_label(parent, "CPU", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    lv_obj_t *fc_k = ui_create_label(parent, "CPU", &font_monolith_14, UI_COLOR_DIM, 2);
     lv_obj_set_pos(fc_k, LIFE_MX, 1702);
-    s_ui.foot_cpu = ui_create_label(parent, "--C", &lv_font_montserrat_28, UI_COLOR_WHITE, 0);
+    s_ui.foot_cpu = ui_create_label(parent, "--C", &font_monolith_28, UI_COLOR_WHITE, 0);
     lv_obj_set_pos(s_ui.foot_cpu, LIFE_MX, 1728);
 
     lv_obj_t *v1 = lv_obj_create(parent);
@@ -657,9 +657,9 @@ void mode_life_create(lv_obj_t *parent)
     lv_obj_set_style_bg_opa(v1, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(v1, 0, 0);
 
-    lv_obj_t *fg_k = ui_create_label(parent, "GPU", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    lv_obj_t *fg_k = ui_create_label(parent, "GPU", &font_monolith_14, UI_COLOR_DIM, 2);
     lv_obj_set_pos(fg_k, LIFE_MX + 140, 1702);
-    s_ui.foot_gpu = ui_create_label(parent, "--C", &lv_font_montserrat_28, UI_COLOR_WHITE, 0);
+    s_ui.foot_gpu = ui_create_label(parent, "--C", &font_monolith_28, UI_COLOR_WHITE, 0);
     lv_obj_set_pos(s_ui.foot_gpu, LIFE_MX + 140, 1728);
 
     lv_obj_t *v2 = lv_obj_create(parent);
@@ -669,11 +669,11 @@ void mode_life_create(lv_obj_t *parent)
     lv_obj_set_style_bg_opa(v2, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(v2, 0, 0);
 
-    lv_obj_t *fp_k = ui_create_label(parent, "PACKAGE", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    lv_obj_t *fp_k = ui_create_label(parent, "PACKAGE", &font_monolith_14, UI_COLOR_DIM, 2);
     lv_obj_set_pos(fp_k, LIFE_MX + 274, 1702);
-    s_ui.foot_pwr = ui_create_label(parent, "---", &lv_font_montserrat_28, UI_COLOR_WHITE, 0);
+    s_ui.foot_pwr = ui_create_label(parent, "---", &font_monolith_28, UI_COLOR_WHITE, 0);
     lv_obj_set_pos(s_ui.foot_pwr, LIFE_MX + 274, 1728);
-    s_ui.foot_w_unit = ui_create_label(parent, "W", &lv_font_montserrat_14, UI_COLOR_RED, 0);
+    s_ui.foot_w_unit = ui_create_label(parent, "W", &font_monolith_14, UI_COLOR_RED, 0);
     lv_obj_set_pos(s_ui.foot_w_unit, LIFE_MX + 344, 1742);
 }
 

@@ -36,6 +36,18 @@ bool bsp_touch_is_locked(void);
 void bsp_touch_set_sleep_intercept(bool sleeping, bsp_touch_wake_cb_t on_wake);
 void bsp_touch_set_unlock_cb(bsp_touch_wake_cb_t on_unlock);
 
+typedef struct {
+    uint32_t i2c_khz;
+    uint32_t int_reads;
+    uint32_t poll_reads;
+    uint32_t avg_read_us;
+    uint32_t max_read_us;
+    uint32_t err_reads;
+    bool     has_chksum;
+} bsp_touch_perf_t;
+
+void bsp_touch_get_perf(bsp_touch_perf_t *out);
+
 #ifdef __cplusplus
 }
 #endif

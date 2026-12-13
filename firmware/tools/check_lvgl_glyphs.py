@@ -217,7 +217,9 @@ def audit() -> int:
     )
     any_str_re = re.compile(r"\"((?:\\.|[^\"\\])*)\"")
 
-    for src_path in sorted(UI_DIR.glob("*.c")):
+    for src_path in sorted(UI_DIR.rglob("*.c")):
+        if FONTS_DIR in src_path.parents:
+            continue
         clean = strip_c_comments(src_path.read_text(encoding="utf-8"))
         lines = clean.splitlines()
 

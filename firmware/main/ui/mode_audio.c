@@ -9,7 +9,7 @@
 
 #include "mode_audio.h"
 #include "core/gallery_store.h"
-#include "ui_theme.h"
+#include "widgets/ui_base.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -372,13 +372,13 @@ void mode_audio_create(lv_obj_t *parent, mode_audio_action_fn_t on_action)
     lv_obj_clear_flag(parent, LV_OBJ_FLAG_SCROLLABLE);
 
     // ======================== 01 VINYL SLEEVE & NOW PLAYING (y: 26..472) ========================
-    s_ui.idx_lbls[0] = ui_create_label(parent, "01", &lv_font_montserrat_14, UI_COLOR_RED, 1);
+    s_ui.idx_lbls[0] = ui_create_label(parent, "01", &font_monolith_14, UI_COLOR_RED, 1);
     lv_obj_set_pos(s_ui.idx_lbls[0], AUD_MX, 26);
 
-    s_ui.np_source_lbl = ui_create_label(parent, "NOW PLAYING // WASAPI", &lv_font_montserrat_14, UI_COLOR_MUTED, 2);
+    s_ui.np_source_lbl = ui_create_label(parent, "NOW PLAYING // WASAPI", &font_monolith_14, UI_COLOR_MUTED, 2);
     lv_obj_set_pos(s_ui.np_source_lbl, AUD_MX + 30, 26);
 
-    s_ui.np_time_lbl = ui_create_label(parent, "--:-- / --:--", &lv_font_montserrat_14, UI_COLOR_SILVER, 1);
+    s_ui.np_time_lbl = ui_create_label(parent, "--:-- / --:--", &font_monolith_14, UI_COLOR_SILVER, 1);
     lv_obj_align(s_ui.np_time_lbl, LV_ALIGN_TOP_RIGHT, -AUD_MX, 26);
 
     // 右侧探出的 33-RPM 黑胶唱片（在封套底层）
@@ -445,12 +445,12 @@ void mode_audio_create(lv_obj_t *parent, mode_audio_action_fn_t on_action)
     lv_obj_set_style_image_recolor_opa(s_ui.np_bmp_img, LV_OPA_COVER, 0);
     lv_obj_add_flag(s_ui.np_bmp_img, LV_OBJ_FLAG_HIDDEN);
 
-    s_ui.np_title_lbl = ui_create_label(parent, "AUDIO STANDBY", &lv_font_montserrat_28, UI_COLOR_WHITE, 0);
+    s_ui.np_title_lbl = ui_create_label(parent, "AUDIO STANDBY", &font_monolith_28, UI_COLOR_WHITE, 0);
     lv_obj_set_pos(s_ui.np_title_lbl, AUD_MX, 334);
     lv_obj_set_width(s_ui.np_title_lbl, AUD_INNER_W);
     lv_label_set_long_mode(s_ui.np_title_lbl, LV_LABEL_LONG_SCROLL_CIRCULAR);
 
-    s_ui.np_artist_lbl = ui_create_label(parent, "PLAY MEDIA ON PC", &lv_font_montserrat_16, UI_COLOR_SILVER, 1);
+    s_ui.np_artist_lbl = ui_create_label(parent, "PLAY MEDIA ON PC", &font_monolith_16, UI_COLOR_SILVER, 1);
     lv_obj_set_pos(s_ui.np_artist_lbl, AUD_MX, 378);
     lv_obj_set_width(s_ui.np_artist_lbl, AUD_INNER_W);
     lv_label_set_long_mode(s_ui.np_artist_lbl, LV_LABEL_LONG_DOT);
@@ -485,13 +485,13 @@ void mode_audio_create(lv_obj_t *parent, mode_audio_action_fn_t on_action)
     ui_create_hairline(parent, AUD_MX, 472, AUD_INNER_W, UI_COLOR_RULE);
 
     // ======================== 02 PRECISION SPECTRAL RIBBON ANALYZER (y: 498..980) ========================
-    s_ui.idx_lbls[1] = ui_create_label(parent, "02", &lv_font_montserrat_14, UI_COLOR_RED, 1);
+    s_ui.idx_lbls[1] = ui_create_label(parent, "02", &font_monolith_14, UI_COLOR_RED, 1);
     lv_obj_set_pos(s_ui.idx_lbls[1], AUD_MX, 498);
 
-    lv_obj_t *sl = ui_create_label(parent, "SPECTRUM // 32-BAND FFT", &lv_font_montserrat_14, UI_COLOR_MUTED, 2);
+    lv_obj_t *sl = ui_create_label(parent, "SPECTRUM // 32-BAND FFT", &font_monolith_14, UI_COLOR_MUTED, 2);
     lv_obj_set_pos(sl, AUD_MX + 30, 498);
 
-    s_ui.hdr_right = ui_create_label(parent, "STANDBY", &lv_font_montserrat_14, UI_COLOR_DIM, 2);
+    s_ui.hdr_right = ui_create_label(parent, "STANDBY", &font_monolith_14, UI_COLOR_DIM, 2);
     lv_obj_align(s_ui.hdr_right, LV_ALIGN_TOP_RIGHT, -AUD_MX, 498);
 
     s_ui.spec_st.accent = UI_COLOR_RED;
@@ -507,25 +507,25 @@ void mode_audio_create(lv_obj_t *parent, mode_audio_action_fn_t on_action)
     static const char *freq_marks[6] = { "32Hz", "125", "500", "2K", "8K", "16K" };
     static const int32_t freq_x[6] = { 0, 72, 148, 222, 290, 344 };
     for (int i = 0; i < 6; i++) {
-        lv_obj_t *fl = ui_create_label(parent, freq_marks[i], &lv_font_montserrat_14, UI_COLOR_DIM, 1);
+        lv_obj_t *fl = ui_create_label(parent, freq_marks[i], &font_monolith_14, UI_COLOR_DIM, 1);
         lv_obj_set_pos(fl, AUD_MX + freq_x[i], 938);
     }
 
     ui_create_hairline(parent, AUD_MX, 980, AUD_INNER_W, UI_COLOR_RULE);
 
     // ======================== 03 BRAUN STEREO VU RAIL (y: 1006..1184) ========================
-    s_ui.idx_lbls[2] = ui_create_label(parent, "03", &lv_font_montserrat_14, UI_COLOR_RED, 1);
+    s_ui.idx_lbls[2] = ui_create_label(parent, "03", &font_monolith_14, UI_COLOR_RED, 1);
     lv_obj_set_pos(s_ui.idx_lbls[2], AUD_MX, 1006);
 
-    lv_obj_t *vk = ui_create_label(parent, "STEREO VU // -48 TO +3 DB", &lv_font_montserrat_14, UI_COLOR_MUTED, 2);
+    lv_obj_t *vk = ui_create_label(parent, "STEREO VU // -48 TO +3 DB", &font_monolith_14, UI_COLOR_MUTED, 2);
     lv_obj_set_pos(vk, AUD_MX + 30, 1006);
 
-    s_ui.vu_db_lbl = ui_create_label(parent, "-INF DB", &lv_font_montserrat_16, UI_COLOR_SILVER, 1);
+    s_ui.vu_db_lbl = ui_create_label(parent, "-INF DB", &font_monolith_16, UI_COLOR_SILVER, 1);
     lv_obj_align(s_ui.vu_db_lbl, LV_ALIGN_TOP_RIGHT, -AUD_MX, 1004);
 
-    lv_obj_t *ll = ui_create_label(parent, "L", &lv_font_montserrat_14, UI_COLOR_SILVER, 0);
+    lv_obj_t *ll = ui_create_label(parent, "L", &font_monolith_14, UI_COLOR_SILVER, 0);
     lv_obj_set_pos(ll, AUD_MX, 1055);
-    lv_obj_t *rl = ui_create_label(parent, "R", &lv_font_montserrat_14, UI_COLOR_SILVER, 0);
+    lv_obj_t *rl = ui_create_label(parent, "R", &font_monolith_14, UI_COLOR_SILVER, 0);
     lv_obj_set_pos(rl, AUD_MX, 1105);
 
     s_ui.vu_st.accent = UI_COLOR_RED;
@@ -538,7 +538,7 @@ void mode_audio_create(lv_obj_t *parent, mode_audio_action_fn_t on_action)
     lv_obj_clear_flag(s_ui.vu_obj, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_ui.vu_obj, on_vu_draw, LV_EVENT_DRAW_POST, &s_ui.vu_st);
 
-    lv_obj_t *dbs = ui_create_label(parent, "-40     -20     -12    -6   -3   0   +3", &lv_font_montserrat_14, UI_COLOR_DIM, 1);
+    lv_obj_t *dbs = ui_create_label(parent, "-40     -20     -12    -6   -3   0   +3", &font_monolith_14, UI_COLOR_DIM, 1);
     lv_obj_set_pos(dbs, AUD_MX + 28, 1142);
 
     ui_create_hairline(parent, AUD_MX, 1184, AUD_INNER_W, UI_COLOR_RULE);
@@ -554,7 +554,7 @@ void mode_audio_create(lv_obj_t *parent, mode_audio_action_fn_t on_action)
     lv_obj_set_style_border_color(s_ui.btn_prev, UI_COLOR_RULE, 0);
     lv_obj_set_style_shadow_width(s_ui.btn_prev, 0, 0);
     lv_obj_add_event_cb(s_ui.btn_prev, on_btn_prev, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *pl = ui_create_label(s_ui.btn_prev, LV_SYMBOL_PREV, &lv_font_montserrat_28, UI_COLOR_WHITE, 0);
+    lv_obj_t *pl = ui_create_label(s_ui.btn_prev, LV_SYMBOL_PREV, &font_monolith_28, UI_COLOR_WHITE, 0);
     lv_obj_center(pl);
 
     // 居中标志性纯信号色圆盘 PLAY/PAUSE 按钮（112x112 圆）
@@ -580,16 +580,16 @@ void mode_audio_create(lv_obj_t *parent, mode_audio_action_fn_t on_action)
     lv_obj_set_style_border_color(s_ui.btn_next, UI_COLOR_RULE, 0);
     lv_obj_set_style_shadow_width(s_ui.btn_next, 0, 0);
     lv_obj_add_event_cb(s_ui.btn_next, on_btn_next, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *nl = ui_create_label(s_ui.btn_next, LV_SYMBOL_NEXT, &lv_font_montserrat_28, UI_COLOR_WHITE, 0);
+    lv_obj_t *nl = ui_create_label(s_ui.btn_next, LV_SYMBOL_NEXT, &font_monolith_28, UI_COLOR_WHITE, 0);
     lv_obj_center(nl);
 
     ui_create_hairline(parent, AUD_MX, 1384, AUD_INNER_W, UI_COLOR_RULE);
 
     // ======================== 05 BRAUN MASTER GAIN POTENTIOMETER (y: 1412..1810) ========================
-    s_ui.idx_lbls[3] = ui_create_label(parent, "04", &lv_font_montserrat_14, UI_COLOR_RED, 1);
+    s_ui.idx_lbls[3] = ui_create_label(parent, "04", &font_monolith_14, UI_COLOR_RED, 1);
     lv_obj_set_pos(s_ui.idx_lbls[3], AUD_MX, 1412);
 
-    lv_obj_t *mk = ui_create_label(parent, "MASTER GAIN // CORE AUDIO", &lv_font_montserrat_14, UI_COLOR_MUTED, 2);
+    lv_obj_t *mk = ui_create_label(parent, "MASTER GAIN // CORE AUDIO", &font_monolith_14, UI_COLOR_MUTED, 2);
     lv_obj_set_pos(mk, AUD_MX + 30, 1412);
 
     s_ui.vol_btn_mute = lv_button_create(parent);
@@ -602,7 +602,7 @@ void mode_audio_create(lv_obj_t *parent, mode_audio_action_fn_t on_action)
     lv_obj_set_style_border_color(s_ui.vol_btn_mute, UI_COLOR_RULE, 0);
     lv_obj_set_style_shadow_width(s_ui.vol_btn_mute, 0, 0);
     lv_obj_add_event_cb(s_ui.vol_btn_mute, on_btn_mute, LV_EVENT_CLICKED, NULL);
-    s_ui.vol_mute_lbl = ui_create_label(s_ui.vol_btn_mute, "MUTE", &lv_font_montserrat_14, UI_COLOR_SILVER, 2);
+    s_ui.vol_mute_lbl = ui_create_label(s_ui.vol_btn_mute, "MUTE", &font_monolith_14, UI_COLOR_SILVER, 2);
     lv_obj_center(s_ui.vol_mute_lbl);
 
     // 144px 巨型瑞士音量主读数
@@ -610,7 +610,7 @@ void mode_audio_create(lv_obj_t *parent, mode_audio_action_fn_t on_action)
     lv_obj_set_style_text_letter_space(s_ui.vol_val_lbl, -4, 0);
     lv_obj_set_pos(s_ui.vol_val_lbl, AUD_MX - 4, 1456);
 
-    s_ui.vol_unit_lbl = ui_create_label(parent, "%", &lv_font_montserrat_28, UI_COLOR_RED, 0);
+    s_ui.vol_unit_lbl = ui_create_label(parent, "%", &font_monolith_28, UI_COLOR_RED, 0);
     lv_obj_set_pos(s_ui.vol_unit_lbl, AUD_MX + 220, 1556);
 
     // 博朗精密线性电位器推子
@@ -652,11 +652,11 @@ void mode_audio_create(lv_obj_t *parent, mode_audio_action_fn_t on_action)
     lv_obj_clear_flag(ticks, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(ticks, on_fader_ticks_draw, LV_EVENT_DRAW_POST, NULL);
 
-    lv_obj_t *v0 = ui_create_label(parent, "0", &lv_font_montserrat_14, UI_COLOR_DIM, 1);
+    lv_obj_t *v0 = ui_create_label(parent, "0", &font_monolith_14, UI_COLOR_DIM, 1);
     lv_obj_set_pos(v0, AUD_MX, 1738);
-    lv_obj_t *v50 = ui_create_label(parent, "50%", &lv_font_montserrat_14, UI_COLOR_DIM, 1);
+    lv_obj_t *v50 = ui_create_label(parent, "50%", &font_monolith_14, UI_COLOR_DIM, 1);
     lv_obj_align(v50, LV_ALIGN_TOP_MID, 0, 1738);
-    lv_obj_t *v100 = ui_create_label(parent, "100", &lv_font_montserrat_14, UI_COLOR_DIM, 1);
+    lv_obj_t *v100 = ui_create_label(parent, "100", &font_monolith_14, UI_COLOR_DIM, 1);
     lv_obj_align(v100, LV_ALIGN_TOP_RIGHT, -AUD_MX, 1738);
 }
 

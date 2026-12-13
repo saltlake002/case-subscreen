@@ -19,7 +19,8 @@
 #include "mode_gallery.h"
 #include "mode_life.h"
 #include "mode_pad.h"
-#include "ui_theme.h"
+#include "widgets/ui_base.h"
+#include "widgets/ui_dock.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -27,14 +28,14 @@
 #include <string.h>
 
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "esp_lvgl_port.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/portmacro.h"
 #include "nvs.h"
 
-#define UI_MODE_COUNT        5
+#define UI_MODE_COUNT        UI_DOCK_COUNT
 #define UI_WATCHFACE_COUNT   4
 #define NVS_NAMESPACE        "subscreen"
 #define NVS_KEY_FACE         "face_idx"
@@ -51,55 +52,67 @@
 #define OFFLINE_DIM_BL_PCT   8U
 #define PIXEL_SHIFT_PERIOD   (10LL * 60LL * 1000000LL)
 
-static const ui_palette_t s_pal_dark = {
-    .bg         = 0x000000U,
-    .surface    = 0x0B0C0FU,
-    .surface_hi = 0x15171CU,
-    .rule       = 0x262830U,
-    .rule_dim   = 0x17181DU,
-    .track      = 0x1A1C22U,
-    .dot_off    = 0x111216U,
-    .ink        = 0xF5F5F3U,
-    .silver     = 0xA4A6AEU,
-    .muted      = 0x6A6C74U,
-    .dim        = 0x45474FU,
-};
-
-static const ui_palette_t s_pal_light = {
-    .bg         = 0xFFFFFFU,
-    .surface    = 0xF4F5F7U,
-    .surface_hi = 0xEAECEF,
-    .rule       = 0xD4D6DCU,
-    .rule_dim   = 0xE6E8ECU,
-    .track      = 0xE2E4E9U,
-    .dot_off    = 0xE5E7ECU,
-    .ink        = 0x111214U,
-    .silver     = 0x4C4E56U,
-    .muted      = 0x747780U,
-    .dim        = 0x9CA0AAU,
-};
-
-static bool s_light_theme = false;
-
-void ui_theme_set_light(bool light) { s_light_theme = light; }
-bool ui_theme_is_light(void) { return s_light_theme; }
-const ui_palette_t *ui_theme_palette(void) { return s_light_theme ? &s_pal_light : &s_pal_dark; }
-
 static const char *TAG = "ui_manager";
 static const char *s_mode_labels[UI_MODE_COUNT] = { "MON", "AUD", "GAL", "PAD", "LIF" };
-static const char *s_mode_nums[UI_MODE_COUNT]   = { "01",  "02",  "03",  "04",  "05" };
 static const char *s_face_names[UI_WATCHFACE_COUNT] = { "SWISS", "BRAUN", "MATRIX", "AVIONICS" };
 
+static lv_display_t *s_disp = NULL;
 static lv_obj_t *s_scr = NULL;
 static lv_obj_t *s_top_accent_bar = NULL;
 static lv_obj_t *s_tileview = NULL;
-static lv_obj_t *s_footer = NULL;
+static ui_dock_t s_dock;
 static lv_obj_t *s_tiles[UI_MODE_COUNT] = {0};
+static lv_obj_t *s_tile_content[UI_MODE_COUNT] = {0};
 static lv_obj_t *s_mon_faces[UI_WATCHFACE_COUNT] = {0};
-static lv_obj_t *s_tab_hits[UI_MODE_COUNT] = {0};
-static lv_obj_t *s_tab_nums[UI_MODE_COUNT] = {0};
-static lv_obj_t *s_tab_lbls[UI_MODE_COUNT] = {0};
-static lv_obj_t *s_tab_bars[UI_MODE_COUNT] = {0};
+
+// 滑动期三槽常驻整页 RGB888 快照缓存（左邻/当前/右邻，配合空闲预热 + PPA 硬件直出）
+#define SNAP_SLOTS             3
+#define SNAP_STRIDE            ((uint32_t)UI_SCREEN_W * 3U)
+#define SNAP_BYTES             ((size_t)SNAP_STRIDE * (size_t)UI_CONTENT_H)
+#define SNAP_CAPACITY          ((SNAP_BYTES + 127U) & ~(size_t)127U)
+#define SNAP_PREWARM_IDLE_US   120000LL
+#define SNAP_PREWARM_STEP_US   180000LL
+#define SNAP_PREWARM_STALE_US  15000000LL
+static uint8_t *s_snap_mem[SNAP_SLOTS] = {0};
+static lv_draw_buf_t s_snap_dbuf[SNAP_SLOTS] = {0};
+static int8_t s_snap_owner[SNAP_SLOTS] = { -1, -1, -1 };
+static bool s_snap_stale[SNAP_SLOTS] = { false, false, false };
+static bool s_snap_has_shift[SNAP_SLOTS] = { false, false, false };
+static int64_t s_snap_ts_us[SNAP_SLOTS] = { 0, 0, 0 };
+static bool s_scrolling = false;
+static bool s_instant_jump;
+static int64_t s_scroll_idle_since_us = 0;
+static int64_t s_last_scroll_end_us = 0;
+static int64_t s_last_prewarm_us = 0;
+
+static portMUX_TYPE s_perf_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_perf_last_enter_us = 0;
+static uint32_t s_perf_last_snap_us = 0;
+static uint32_t s_perf_last_land_us = 0;
+static uint32_t s_perf_prewarm_hits = 0;
+static uint32_t s_perf_sync_misses = 0;
+
+// iOS 级临界阻尼弹簧物理参数（拖动速度采样环 + 零断层初速度无缝继承）
+#define DRAG_HIST_MAX  8
+typedef struct {
+    int64_t ts_us;
+    int32_t val; // 与 lv_anim_t 坐标系一致：val = -scroll_x
+} drag_sample_t;
+
+typedef struct {
+    float x0;       // start_value - end_value
+    float v0;       // 初速度（px/s，与 anim 坐标系同号）
+    float omega;    // 固有角频率（rad/s）
+    float end_val;  // 目标值
+    float dur_s;    // 动画时长（s）
+    float tail_err; // x(dur_s) 残差，用 u^2 平滑归零（t=0 处一阶导为 0，不破坏初速度）
+    bool  clamp_bounds;
+} swipe_spring_t;
+
+static drag_sample_t s_drag_hist[DRAG_HIST_MAX] = {0};
+static uint8_t s_drag_hist_head = 0;
+static uint8_t s_drag_hist_cnt = 0;
+static swipe_spring_t s_spring = {0};
 
 // USB OTA 全屏浮层
 static lv_obj_t *s_ota_overlay = NULL;
@@ -131,7 +144,11 @@ static atomic_int s_req_face = -1;
 static atomic_int s_req_mode = -1;
 static atomic_int s_req_dim = -1;
 static bool s_host_dim;
-void ui_manager_request_dim(bool dim) { atomic_store(&s_req_dim, dim); }
+void ui_manager_request_dim(bool dim)
+{
+    atomic_store(&s_req_dim, dim);
+    bsp_lvgl_wake(BSP_LVGL_EVT_USER);
+}
 
 static void apply_effective_brightness(void)
 {
@@ -180,6 +197,7 @@ static void send_framed_usb(const char *body)
 static void on_touch_wake_cb(void)
 {
     atomic_store(&s_req_sleep, 2); // Explicit touch, distinct from host wake.
+    bsp_lvgl_wake(BSP_LVGL_EVT_USER);
 }
 
 static void on_audio_action_cb(const char *action_cmd)
@@ -352,6 +370,9 @@ static void apply_rot180_in_lvgl(bool rot180)
     }
 }
 
+static void exit_scroll_snapshot_mode_ex(bool allow_seamless);
+static void exit_scroll_snapshot_mode(void);
+static void invalidate_tile_snapshot(int tile_idx, bool drop_owner);
 static void jump_to_mode(uint8_t mode_idx, lv_anim_enable_t anim, bool mark_dirty);
 
 static void restore_from_offline_dim(void)
@@ -367,6 +388,7 @@ static void restore_from_offline_dim(void)
 static void apply_sleep_in_lvgl(bool sleep, bool is_auto)
 {
     if (sleep) {
+        exit_scroll_snapshot_mode();
         s_auto_slept = is_auto;
         bsp_touch_set_sleep_intercept(true, on_touch_wake_cb);
         (void)bsp_display_set_sleep(true);
@@ -381,10 +403,13 @@ static void apply_sleep_in_lvgl(bool sleep, bool is_auto)
     }
 }
 
+static void update_active_mon_face(const telemetry_snapshot_t *snap);
+
 static void apply_mon_face_visibility(uint8_t face_idx, bool mark_dirty)
 {
     if (face_idx >= UI_WATCHFACE_COUNT) return;
-    if (mark_dirty && face_idx != s_active_face) {
+    const bool changed = face_idx != s_active_face;
+    if (mark_dirty && changed) {
         s_face_dirty = true;
         s_face_dirty_us = esp_timer_get_time();
     }
@@ -397,6 +422,13 @@ static void apply_mon_face_visibility(uint8_t face_idx, bool mark_dirty)
             lv_obj_add_flag(s_mon_faces[i], LV_OBJ_FLAG_HIDDEN);
         }
     }
+    if (changed) {
+        // 隐藏表盘无需每秒排版，在重新显示或被滑动快照捕获之前补齐数据。
+        telemetry_snapshot_t snap;
+        telemetry_store_get_snapshot(&snap);
+        update_active_mon_face(&snap);
+        invalidate_tile_snapshot(0, false);
+    }
 }
 
 static void update_nav_indicators(uint8_t mode_idx, bool mark_dirty)
@@ -406,20 +438,580 @@ static void update_nav_indicators(uint8_t mode_idx, bool mark_dirty)
         s_mode_dirty_us = esp_timer_get_time();
     }
     s_cur_mode = mode_idx;
-    for (uint8_t i = 0; i < UI_MODE_COUNT; i++) {
-        const bool active = (i == mode_idx);
-        lv_obj_set_style_bg_opa(s_tab_hits[i], LV_OPA_TRANSP, 0);
-        lv_obj_set_style_text_color(s_tab_nums[i], active ? s_accent_col : UI_COLOR_DIM, 0);
-        lv_obj_set_style_text_color(s_tab_lbls[i], active ? UI_COLOR_WHITE : UI_COLOR_MUTED, 0);
-        lv_obj_set_style_bg_color(s_tab_bars[i], active ? s_accent_col : UI_COLOR_BG, 0);
-        lv_obj_set_style_bg_opa(s_tab_bars[i], active ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    ui_dock_select(&s_dock, mode_idx, s_accent_col);
+}
+
+static bool snap_cache_ready(void)
+{
+    return s_snap_mem[0] != NULL && s_snap_mem[1] != NULL;
+}
+
+static void invalidate_tile_snapshot(int tile_idx, bool drop_owner)
+{
+    for (int k = 0; k < SNAP_SLOTS; k++) {
+        if (tile_idx < 0 || s_snap_owner[k] == (int8_t)tile_idx) {
+            if (drop_owner) {
+                s_snap_owner[k] = -1;
+                s_snap_has_shift[k] = false;
+                s_snap_ts_us[k] = 0;
+            }
+            s_snap_stale[k] = true;
+        }
     }
+}
+
+static int find_tile_snapshot_slot(uint8_t tile_idx)
+{
+    for (int k = 0; k < SNAP_SLOTS; k++) {
+        if (s_snap_owner[k] == (int8_t)tile_idx && s_snap_mem[k] != NULL) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+static int pick_evict_slot(int keep_a, int keep_b)
+{
+    for (int k = 0; k < SNAP_SLOTS; k++) {
+        if (s_snap_mem[k] != NULL && s_snap_owner[k] < 0) {
+            return k;
+        }
+    }
+    int best = -1;
+    int best_dist = -1;
+    int64_t best_ts = INT64_MAX;
+    for (int k = 0; k < SNAP_SLOTS; k++) {
+        if (s_snap_mem[k] == NULL) continue;
+        const int owner = (int)s_snap_owner[k];
+        if (owner == keep_a || owner == keep_b) continue;
+        int dist = owner - (int)s_cur_mode;
+        if (dist < 0) dist = -dist;
+        if (best < 0 || dist > best_dist || (dist == best_dist && s_snap_ts_us[k] < best_ts)) {
+            best = k;
+            best_dist = dist;
+            best_ts = s_snap_ts_us[k];
+        }
+    }
+    if (best >= 0) return best;
+    return (s_snap_owner[0] == keep_a && s_snap_mem[1] != NULL) ? 1 : 0;
+}
+
+static void init_scroll_snapshots(void)
+{
+    for (int i = 0; i < SNAP_SLOTS; i++) {
+        if (s_snap_mem[i] == NULL) {
+            s_snap_mem[i] = (uint8_t *)heap_caps_aligned_alloc(
+                128, SNAP_CAPACITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (s_snap_mem[i] != NULL) {
+                lv_draw_buf_init(&s_snap_dbuf[i], UI_SCREEN_W, UI_CONTENT_H,
+                                 LV_COLOR_FORMAT_RGB888, SNAP_STRIDE,
+                                 s_snap_mem[i], (uint32_t)SNAP_BYTES);
+                lv_draw_buf_set_flag(&s_snap_dbuf[i], LV_IMAGE_FLAGS_MODIFIABLE);
+            } else {
+                ESP_LOGW(TAG, "滑动快照缓冲[%d] 申请失败，将自动回退实时渲染", i);
+            }
+        }
+        s_snap_owner[i] = -1;
+        s_snap_stale[i] = false;
+        s_snap_has_shift[i] = false;
+        s_snap_ts_us[i] = 0;
+    }
+}
+
+static void exit_scroll_snapshot_mode_ex(bool allow_seamless)
+{
+    if (!s_scrolling) return;
+    const int64_t t0 = esp_timer_get_time();
+
+    bool seamless_ok = false;
+    int landed_tile = (int)s_cur_mode;
+    int landed_slot = -1;
+    if (allow_seamless && s_disp != NULL && s_tileview != NULL) {
+        const int32_t sx = lv_obj_get_scroll_x(s_tileview);
+        if (sx >= 0 && (sx % UI_SCREEN_W) == 0) {
+            const int idx = (int)(sx / UI_SCREEN_W);
+            if (idx >= 0 && idx < (int)UI_MODE_COUNT) {
+                landed_tile = idx;
+                landed_slot = find_tile_snapshot_slot((uint8_t)idx);
+            }
+        }
+    }
+
+    if (landed_slot >= 0) {
+        const esp_err_t r = bsp_display_finish_swipe_seamless(
+            s_snap_mem[landed_slot], SNAP_CAPACITY,
+            UI_HEADER_H, UI_CONTENT_H, LV_MAX(0, UI_ACCENT_H - UI_HEADER_H));
+        if (r == ESP_OK) {
+            seamless_ok = true;
+            lv_display_enable_invalidation(s_disp, false);
+            if (!s_snap_has_shift[landed_slot] && s_shift_step != 0) {
+                s_shift_step = 0;
+                s_last_shift_us = t0;
+                lv_obj_set_pos(s_tileview, 0, UI_HEADER_H);
+            }
+            for (uint8_t i = 0; i < UI_MODE_COUNT; i++) {
+                if (s_tile_content[i] != NULL) {
+                    lv_obj_clear_flag(s_tile_content[i], LV_OBJ_FLAG_HIDDEN);
+                }
+            }
+            lv_display_enable_invalidation(s_disp, true);
+            // 仅触发顶部 2px 光带（880 px）轻刷新，确保背板同步且零内容区重绘
+            if (s_top_accent_bar != NULL) {
+                lv_obj_invalidate(s_top_accent_bar);
+            }
+            // 仅将当前落位页标旧（恢复实时刷新），保留原页快照实现连续反向瞬滑零卡顿
+            s_snap_stale[landed_slot] = true;
+        }
+    }
+
+    if (!seamless_ok) {
+        bsp_display_clear_swipe_frame();
+        for (uint8_t i = 0; i < UI_MODE_COUNT; i++) {
+            if (s_tile_content[i] != NULL) {
+                lv_obj_clear_flag(s_tile_content[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        invalidate_tile_snapshot(-1, !allow_seamless);
+        if (s_scr != NULL) lv_obj_invalidate(s_scr);
+    }
+
+    const int64_t now = esp_timer_get_time();
+    s_scrolling = false;
+    s_scroll_idle_since_us = 0;
+    s_last_scroll_end_us = now;
+    s_drag_hist_cnt = 0;
+    portENTER_CRITICAL(&s_perf_lock);
+    s_perf_last_land_us = (uint32_t)(now - t0);
+    portEXIT_CRITICAL(&s_perf_lock);
+    if (seamless_ok && landed_tile != (int)s_cur_mode) {
+        update_nav_indicators((uint8_t)landed_tile, false);
+    }
+    bsp_lvgl_wake(BSP_LVGL_EVT_USER);
+}
+
+static void exit_scroll_snapshot_mode(void)
+{
+    exit_scroll_snapshot_mode_ex(false);
+}
+
+static const uint8_t *capture_tile_into_slot(int slot, uint8_t tile_idx,
+                                             bool allow_fast_lv_copy, bool record_sync_miss)
+{
+    if (slot < 0 || slot >= SNAP_SLOTS || s_snap_mem[slot] == NULL ||
+        tile_idx >= UI_MODE_COUNT || s_tile_content[tile_idx] == NULL) {
+        return NULL;
+    }
+
+    const int64_t t0 = esp_timer_get_time();
+    bool captured = false;
+    bool used_fast_ppa = false;
+    bool has_shift = false;
+
+    // 取消 s_shift_step == 0 限制：所有 8 种防烧屏微移状态下均走 ~1.2ms PPA 快速抓取
+    if (allow_fast_lv_copy && tile_idx == s_cur_mode && s_tileview != NULL &&
+        lv_obj_get_scroll_x(s_tileview) == (int32_t)tile_idx * UI_SCREEN_W) {
+        captured = (bsp_display_capture_lv_region(s_snap_mem[slot], SNAP_CAPACITY,
+                                                  UI_HEADER_H, UI_CONTENT_H) == ESP_OK);
+        if (captured) {
+            used_fast_ppa = true;
+            has_shift = (s_shift_step != 0);
+        }
+    }
+
+    if (!captured) {
+        const bool was_hidden = lv_obj_has_flag(s_tile_content[tile_idx], LV_OBJ_FLAG_HIDDEN);
+        if (was_hidden && s_disp != NULL) {
+            lv_display_enable_invalidation(s_disp, false);
+            lv_obj_clear_flag(s_tile_content[tile_idx], LV_OBJ_FLAG_HIDDEN);
+            lv_display_enable_invalidation(s_disp, true);
+        } else if (was_hidden) {
+            lv_obj_clear_flag(s_tile_content[tile_idx], LV_OBJ_FLAG_HIDDEN);
+        }
+        captured = (lv_snapshot_take_to_draw_buf(s_tile_content[tile_idx],
+                                                 LV_COLOR_FORMAT_RGB888,
+                                                 &s_snap_dbuf[slot]) == LV_RESULT_OK);
+        if ((was_hidden || s_scrolling) && s_disp != NULL) {
+            lv_display_enable_invalidation(s_disp, false);
+            lv_obj_add_flag(s_tile_content[tile_idx], LV_OBJ_FLAG_HIDDEN);
+            lv_display_enable_invalidation(s_disp, true);
+        } else if (was_hidden || s_scrolling) {
+            lv_obj_add_flag(s_tile_content[tile_idx], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    if (!captured) {
+        s_snap_owner[slot] = -1;
+        s_snap_stale[slot] = true;
+        s_snap_has_shift[slot] = false;
+        return NULL;
+    }
+
+    const int64_t now = esp_timer_get_time();
+    // ESP-IDF PPA SRM 提交时已对输入行做 C2M，无需再次回写整个快照。
+    s_snap_owner[slot] = (int8_t)tile_idx;
+    s_snap_stale[slot] = false;
+    s_snap_has_shift[slot] = has_shift;
+    s_snap_ts_us[slot] = now;
+
+    portENTER_CRITICAL(&s_perf_lock);
+    s_perf_last_snap_us = (uint32_t)(now - t0);
+    if (record_sync_miss && !used_fast_ppa) {
+        s_perf_sync_misses++;
+    }
+    portEXIT_CRITICAL(&s_perf_lock);
+    return s_snap_mem[slot];
+}
+
+static const uint8_t *ensure_tile_snapshot(uint8_t tile_idx, int keep_other_tile,
+                                           bool allow_fast_lv_copy, bool force_refresh)
+{
+    if (tile_idx >= UI_MODE_COUNT ||
+        s_tile_content[tile_idx] == NULL ||
+        !snap_cache_ready()) {
+        return NULL;
+    }
+
+    int slot = find_tile_snapshot_slot(tile_idx);
+    if (slot >= 0 && !force_refresh && !s_snap_stale[slot]) {
+        portENTER_CRITICAL(&s_perf_lock);
+        s_perf_prewarm_hits++;
+        portEXIT_CRITICAL(&s_perf_lock);
+        return s_snap_mem[slot];
+    }
+
+    if (slot < 0) {
+        slot = pick_evict_slot(keep_other_tile, (int)s_cur_mode);
+    }
+    return capture_tile_into_slot(slot, tile_idx, allow_fast_lv_copy, true);
+}
+
+static void prewarm_adjacent_snapshots(int64_t now)
+{
+    if (s_scrolling || !snap_cache_ready() || s_snap_mem[2] == NULL ||
+        bsp_display_is_sleeping() ||
+        (s_ota_overlay != NULL && !lv_obj_has_flag(s_ota_overlay, LV_OBJ_FLAG_HIDDEN))) {
+        return;
+    }
+    // 手指正触碰屏幕时不触发后台软渲预热，保证零阻塞跟手
+    for (lv_indev_t *in = lv_indev_get_next(NULL); in != NULL; in = lv_indev_get_next(in)) {
+        if (lv_indev_get_type(in) == LV_INDEV_TYPE_POINTER &&
+            lv_indev_get_state(in) == LV_INDEV_STATE_PRESSED) {
+            return;
+        }
+    }
+    if ((now - s_last_scroll_end_us) < SNAP_PREWARM_IDLE_US ||
+        (now - s_last_prewarm_us) < SNAP_PREWARM_STEP_US) {
+        return;
+    }
+
+    int candidates[2] = { -1, -1 };
+    int cnt = 0;
+    if ((int)s_cur_mode + 1 < (int)UI_MODE_COUNT) candidates[cnt++] = (int)s_cur_mode + 1;
+    if ((int)s_cur_mode > 0) candidates[cnt++] = (int)s_cur_mode - 1;
+
+    for (int i = 0; i < cnt; i++) {
+        const uint8_t nb = (uint8_t)candidates[i];
+        int slot = find_tile_snapshot_slot(nb);
+        const bool need_warm = (slot < 0) || s_snap_stale[slot] ||
+                               ((now - s_snap_ts_us[slot]) >= SNAP_PREWARM_STALE_US);
+        if (!need_warm) continue;
+
+        const int other_nb = (cnt > 1) ? candidates[1 - i] : -1;
+        if (slot < 0) {
+            slot = pick_evict_slot((int)s_cur_mode, other_nb);
+        }
+        (void)capture_tile_into_slot(slot, nb, false, false);
+        s_last_prewarm_us = esp_timer_get_time();
+        break; // 每次空闲仅预热一个邻页，避免连续占用 LVGL 帧预算
+    }
+}
+
+static void present_swipe(const uint8_t *left, const uint8_t *right, int32_t split)
+{
+    bsp_display_set_swipe_frame(left, right, split, UI_HEADER_H, UI_CONTENT_H,
+                                LV_MAX(0, UI_ACCENT_H - UI_HEADER_H));
+}
+
+static void drag_hist_push(int64_t ts_us, int32_t val)
+{
+    if (s_drag_hist_cnt > 0) {
+        const uint8_t prev = (uint8_t)((s_drag_hist_head + DRAG_HIST_MAX - 1U) % DRAG_HIST_MAX);
+        if (ts_us <= s_drag_hist[prev].ts_us) {
+            s_drag_hist[prev].val = val;
+            return;
+        }
+    }
+    s_drag_hist[s_drag_hist_head].ts_us = ts_us;
+    s_drag_hist[s_drag_hist_head].val = val;
+    s_drag_hist_head = (uint8_t)((s_drag_hist_head + 1U) % DRAG_HIST_MAX);
+    if (s_drag_hist_cnt < DRAG_HIST_MAX) {
+        s_drag_hist_cnt++;
+    }
+}
+
+static float drag_hist_velocity_px_s(int64_t now_us)
+{
+    if (s_drag_hist_cnt < 2) {
+        return 0.0f;
+    }
+    uint8_t newest_idx = (uint8_t)((s_drag_hist_head + DRAG_HIST_MAX - 1U) % DRAG_HIST_MAX);
+    uint8_t avail = s_drag_hist_cnt;
+    drag_sample_t newest = s_drag_hist[newest_idx];
+    // 超过 70ms 无拖动（例如手指悬停停住或底部 Dock 按钮触发），初速度归零
+    if ((now_us - newest.ts_us) > 70000LL) {
+        return 0.0f;
+    }
+
+    // 电容屏指腹抬离去噪：离屏最后 <16ms 若瞬时速度骤降至前一段的 35% 以下，跳过该抬手减速尾点
+    if (avail >= 3) {
+        const uint8_t p1_idx = (uint8_t)((newest_idx + DRAG_HIST_MAX - 1U) % DRAG_HIST_MAX);
+        const uint8_t p2_idx = (uint8_t)((newest_idx + DRAG_HIST_MAX - 2U) % DRAG_HIST_MAX);
+        const int64_t dt_last = newest.ts_us - s_drag_hist[p1_idx].ts_us;
+        const int64_t dt_prev = s_drag_hist[p1_idx].ts_us - s_drag_hist[p2_idx].ts_us;
+        if (dt_last > 0 && dt_last <= 16000LL && dt_prev >= 2000LL && dt_prev <= 40000LL) {
+            const float v_last = fabsf((float)(newest.val - s_drag_hist[p1_idx].val)) * 1e6f / (float)dt_last;
+            const float v_prev = fabsf((float)(s_drag_hist[p1_idx].val - s_drag_hist[p2_idx].val)) * 1e6f / (float)dt_prev;
+            if (v_prev > 250.0f && v_last < v_prev * 0.35f) {
+                newest_idx = p1_idx;
+                newest = s_drag_hist[newest_idx];
+                avail--;
+            }
+        }
+    }
+
+    // 优先在 20~65ms 窗口内取参考点，既滤除单帧微抖，又完整保留甩屏瞬时速度
+    int ref_idx = -1;
+    for (uint8_t k = 1; k < avail; k++) {
+        const uint8_t idx = (uint8_t)((newest_idx + DRAG_HIST_MAX - k) % DRAG_HIST_MAX);
+        const int64_t dt = newest.ts_us - s_drag_hist[idx].ts_us;
+        if (dt > 85000LL) break;
+        ref_idx = (int)idx;
+        if (dt >= 24000LL) break;
+    }
+    if (ref_idx < 0) {
+        return 0.0f;
+    }
+
+    const int64_t dt = newest.ts_us - s_drag_hist[ref_idx].ts_us;
+    if (dt < 2000LL) {
+        return 0.0f;
+    }
+    float v = (float)(newest.val - s_drag_hist[ref_idx].val) * 1000000.0f / (float)dt;
+    if (v > 7500.0f) v = 7500.0f;
+    if (v < -7500.0f) v = -7500.0f;
+    return v;
+}
+
+static int32_t spring_scroll_path_cb(const lv_anim_t *a)
+{
+    if (a->duration <= 0 || a->act_time >= a->duration) {
+        return a->end_value;
+    }
+    if (a->act_time <= 0) {
+        return a->start_value;
+    }
+    const float t = (float)a->act_time * 0.001f;
+    const float u = (float)a->act_time / (float)a->duration;
+    const float w = s_spring.omega;
+    const float x = expf(-w * t) * (s_spring.x0 + (s_spring.v0 + w * s_spring.x0) * t);
+    const float val = s_spring.end_val + x - (u * u * s_spring.tail_err);
+    int32_t res = (int32_t)lroundf(val);
+    if (s_spring.clamp_bounds) {
+        const int32_t lo = LV_MIN(a->start_value, a->end_value);
+        const int32_t hi = LV_MAX(a->start_value, a->end_value);
+        res = LV_CLAMP(lo, res, hi);
+    }
+    return res;
+}
+
+static void configure_spring_scroll_anim(lv_anim_t *a)
+{
+    if (a == NULL) return;
+    const int64_t now = esp_timer_get_time();
+    const float x0 = (float)(a->start_value - a->end_value);
+    const float dist = fabsf(x0);
+    if (dist < 1.0f) {
+        s_drag_hist_cnt = 0;
+        lv_anim_set_duration(a, 1);
+        return;
+    }
+
+    float v0 = drag_hist_velocity_px_s(now);
+    s_drag_hist_cnt = 0; // 单次消费，防止后续按钮切页复用旧手势速度
+
+    // 对标 iOS SpringBoard / UIScrollView 分页（response≈0.30s, ζ=1.0 临界阻尼）与 Android ViewPager2：
+    // 基础角频率 20 rad/s（~240ms 干脆落位），快甩时自适应提频至 42 rad/s（最快 105ms 极速切屏），
+    // 不强行砍初速度、不拖长尾、不穿页过冲
+    float omega = 20.0f;
+    bool clamp_bounds = true;
+    const float abs_v = fabsf(v0);
+    if (v0 * x0 < 0.0f) {
+        if (abs_v > 800.0f) {
+            omega += (abs_v - 800.0f) * 0.004f;
+        }
+        const float need_w = abs_v / fmaxf(dist, 40.0f);
+        if (need_w > omega) {
+            omega = need_w;
+        }
+        if (omega > 42.0f) {
+            omega = 42.0f;
+        }
+        const float max_v = omega * dist;
+        if (abs_v > max_v) {
+            v0 = (v0 > 0.0f) ? max_v : -max_v;
+        }
+    } else if (v0 * x0 > 0.0f) {
+        const float max_rev = 420.0f;
+        if (abs_v > max_rev) {
+            v0 = (v0 > 0.0f) ? max_rev : -max_rev;
+        }
+        clamp_bounds = false;
+    }
+
+    float dur_s = 4.6f / omega;
+    if (dur_s < 0.105f) dur_s = 0.105f;
+    if (dur_s > 0.250f) dur_s = 0.250f;
+
+    const float tail = expf(-omega * dur_s) * (x0 + (v0 + omega * x0) * dur_s);
+    s_spring.x0 = x0;
+    s_spring.v0 = v0;
+    s_spring.omega = omega;
+    s_spring.end_val = (float)a->end_value;
+    s_spring.dur_s = dur_s;
+    s_spring.tail_err = tail;
+    s_spring.clamp_bounds = clamp_bounds;
+
+    lv_anim_set_duration(a, (uint32_t)lroundf(dur_s * 1000.0f));
+    lv_anim_set_path_cb(a, spring_scroll_path_cb);
+}
+
+static void enter_scroll_hw_mode(void)
+{
+    if (s_instant_jump || s_scrolling || !snap_cache_ready() ||
+        bsp_display_is_sleeping() || (s_ota_overlay && !lv_obj_has_flag(s_ota_overlay, LV_OBJ_FLAG_HIDDEN))) {
+        return;
+    }
+    const int64_t t0 = esp_timer_get_time();
+    s_scroll_idle_since_us = 0;
+    s_drag_hist_cnt = 0;
+
+    // 当前页总以 PPA 从实时画布抓取（~1.2ms），保证起滑首帧所见即所得
+    const uint8_t *cur_buf = ensure_tile_snapshot(s_cur_mode, -1, true, true);
+    if (cur_buf == NULL) return;
+    s_scrolling = true;
+    // 先接管失效区域，再在禁用失效下隐藏实时控件，避免清空整块画布。
+    present_swipe(cur_buf, cur_buf, 0);
+    if (s_disp != NULL) {
+        lv_display_enable_invalidation(s_disp, false);
+    }
+    for (uint8_t i = 0; i < UI_MODE_COUNT; i++) {
+        if (s_tile_content[i] != NULL) {
+            lv_obj_add_flag(s_tile_content[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (s_disp != NULL) {
+        lv_display_enable_invalidation(s_disp, true);
+    }
+    portENTER_CRITICAL(&s_perf_lock);
+    s_perf_last_enter_us = (uint32_t)(esp_timer_get_time() - t0);
+    portEXIT_CRITICAL(&s_perf_lock);
+}
+
+static void on_tileview_scroll_begin(lv_event_t *e)
+{
+    lv_anim_t *a = (lv_anim_t *)lv_event_get_param(e);
+    enter_scroll_hw_mode();
+    if (a != NULL && !s_instant_jump) {
+        configure_spring_scroll_anim(a);
+    }
+}
+
+static void on_tileview_scroll(lv_event_t *e)
+{
+    (void)e;
+    if (!s_scrolling) {
+        enter_scroll_hw_mode();
+        if (!s_scrolling) {
+            return;
+        }
+    }
+
+    int32_t sx = lv_obj_get_scroll_x(s_tileview);
+    const int32_t max_x = (int32_t)(UI_MODE_COUNT - 1U) * UI_SCREEN_W;
+    if (sx < 0) sx = 0;
+    if (sx > max_x) sx = max_x;
+
+    // 仅在手指实时拖动期间采集轨迹速度（供松手瞬间临界阻尼弹簧无缝继承初速度）
+    lv_indev_t *in = lv_indev_active();
+    if (in != NULL && lv_indev_get_state(in) == LV_INDEV_STATE_PRESSED) {
+        drag_hist_push(esp_timer_get_time(), -sx);
+    }
+
+    int32_t t0 = sx / UI_SCREEN_W;
+    int32_t split_x = sx % UI_SCREEN_W;
+    int32_t t1 = (split_x > 0 && t0 + 1 < (int32_t)UI_MODE_COUNT) ? (t0 + 1) : t0;
+
+    const uint8_t *left_buf = ensure_tile_snapshot((uint8_t)t0, (int)t1, false, false);
+    const uint8_t *right_buf = (t1 != t0) ? ensure_tile_snapshot((uint8_t)t1, (int)t0, false, false) : left_buf;
+    if (left_buf != NULL && right_buf != NULL) {
+        present_swipe(left_buf, right_buf, split_x);
+        lv_obj_invalidate(s_top_accent_bar);
+    } else {
+        // 槽位可能已被覆盖。禁止继续引用旧快照。
+        exit_scroll_snapshot_mode_ex(false);
+    }
+}
+
+static void on_tileview_scroll_end(lv_event_t *e)
+{
+    (void)e;
+    // 1. 滑行中途若手指再次按住接管，不得退出硬件滑动模式
+    lv_indev_t *in = lv_indev_active();
+    if (in != NULL && lv_indev_get_state(in) == LV_INDEV_STATE_PRESSED) {
+        return;
+    }
+    // 2. 手指抬起瞬间，LVGL 在刚启动翻页/回弹动画 scroll_x_anim 后会先发一次
+    //    “手势输入结束”的 SCROLL_END（此时 scroll_end.x != scroll_x）；
+    //    必须继续保持 PPA 硬件直出，直到动画真正跑完落位的第二次 SCROLL_END 再无缝落地！
+    if (s_tileview != NULL) {
+        lv_point_t end = {0};
+        lv_obj_get_scroll_end(s_tileview, &end);
+        if (end.x != lv_obj_get_scroll_x(s_tileview)) {
+            return;
+        }
+    }
+    exit_scroll_snapshot_mode_ex(true);
 }
 
 static void jump_to_mode(uint8_t mode_idx, lv_anim_enable_t anim, bool mark_dirty)
 {
     if (mode_idx >= UI_MODE_COUNT) return;
-    lv_tileview_set_tile_by_index(s_tileview, mode_idx, 0, anim);
+    const int diff = (int)mode_idx - (int)s_cur_mode;
+    const int abs_diff = (diff < 0) ? -diff : diff;
+
+    if (anim == LV_ANIM_ON && abs_diff == 1) {
+        // 相邻模态提前准备双页快照，优先命中空闲预热缓存
+        enter_scroll_hw_mode();
+        if (s_scrolling) {
+            const uint8_t left_t = (mode_idx < s_cur_mode) ? mode_idx : s_cur_mode;
+            const uint8_t right_t = (mode_idx < s_cur_mode) ? s_cur_mode : mode_idx;
+            const uint8_t *lb = ensure_tile_snapshot(left_t, (int)right_t, false, false);
+            const uint8_t *rb = ensure_tile_snapshot(right_t, (int)left_t, false, false);
+            if (lb != NULL && rb != NULL) {
+                const int32_t init_split = (mode_idx < s_cur_mode) ? (UI_SCREEN_W - 1) : 0;
+                present_swipe(lb, rb, init_split);
+            } else {
+                exit_scroll_snapshot_mode_ex(false);
+            }
+        }
+        lv_tileview_set_tile_by_index(s_tileview, mode_idx, 0, LV_ANIM_ON);
+    } else {
+        // 跨多页或瞬切直接落位，不拖着中间无关页横穿整屏
+        exit_scroll_snapshot_mode_ex(false);
+        s_instant_jump = true;
+        lv_tileview_set_tile_by_index(s_tileview, mode_idx, 0, LV_ANIM_OFF);
+        s_instant_jump = false;
+    }
     update_nav_indicators(mode_idx, mark_dirty);
 }
 
@@ -460,23 +1052,39 @@ static void on_pad_toggle_theme_cb(void)
 {
     // 2/3 表示本地触控触发，下一帧重建主题并回传 $STATE 给 PC
     atomic_store(&s_req_light, ui_theme_is_light() ? 2 : 3);
+    bsp_lvgl_wake(BSP_LVGL_EVT_USER);
 }
 
 static void on_pad_sleep_now_cb(void)
 {
     atomic_store(&s_req_sleep, 1);
+    bsp_lvgl_wake(BSP_LVGL_EVT_USER);
 }
 
 static void populate_all_modes(void)
 {
-    // Tile 0: MON 模态，内嵌 4 套完整表盘容器（仅当前激活表盘可见，零重建瞬切）
-    lv_obj_set_style_bg_color(s_tiles[0], UI_COLOR_BG, 0);
-    lv_obj_set_style_bg_opa(s_tiles[0], LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(s_tiles[0], 0, 0);
-    lv_obj_clear_flag(s_tiles[0], LV_OBJ_FLAG_SCROLLABLE);
+    for (uint8_t i = 0; i < UI_MODE_COUNT; i++) {
+        lv_obj_set_style_bg_color(s_tiles[i], UI_COLOR_BG, 0);
+        lv_obj_set_style_bg_opa(s_tiles[i], LV_OPA_COVER, 0);
+        lv_obj_set_style_pad_all(s_tiles[i], 0, 0);
+        lv_obj_clear_flag(s_tiles[i], LV_OBJ_FLAG_SCROLLABLE);
 
+        // 实时内容层（静止态可见；滑动期间隐藏并交由 PPA 硬件直出合成）
+        lv_obj_t *content = lv_obj_create(s_tiles[i]);
+        lv_obj_set_pos(content, 0, 0);
+        lv_obj_set_size(content, UI_SCREEN_W, UI_CONTENT_H);
+        lv_obj_set_style_bg_color(content, UI_COLOR_BG, 0);
+        lv_obj_set_style_bg_opa(content, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(content, 0, 0);
+        lv_obj_set_style_radius(content, 0, 0);
+        lv_obj_set_style_pad_all(content, 0, 0);
+        lv_obj_clear_flag(content, LV_OBJ_FLAG_SCROLLABLE);
+        s_tile_content[i] = content;
+    }
+
+    // Tile 0: MON 模态，内嵌 4 套完整表盘容器（仅当前激活表盘可见，零重建瞬切）
     for (uint8_t i = 0; i < UI_WATCHFACE_COUNT; i++) {
-        lv_obj_t *cont = lv_obj_create(s_tiles[0]);
+        lv_obj_t *cont = lv_obj_create(s_tile_content[0]);
         lv_obj_set_pos(cont, 0, 0);
         lv_obj_set_size(cont, UI_SCREEN_W, UI_CONTENT_H);
         lv_obj_set_style_bg_color(cont, UI_COLOR_BG, 0);
@@ -490,17 +1098,15 @@ static void populate_all_modes(void)
 
     face_swiss_create(s_mon_faces[0]);
     face_braun_create(s_mon_faces[1]);
-    lv_obj_set_style_pad_top(s_mon_faces[0], 36, 0);
-    lv_obj_set_style_pad_top(s_mon_faces[1], 36, 0);
     face_matrix_create(s_mon_faces[2]);
     face_avionics_create(s_mon_faces[3]);
     apply_mon_face_visibility(s_active_face, false);
 
     // Tile 1: AUD 声学频谱仪 + Hi-Fi 媒体中控
-    mode_audio_create(s_tiles[1], on_audio_action_cb);
+    mode_audio_create(s_tile_content[1], on_audio_action_cb);
 
     // Tile 2: GAL 7MB 艺术画廊 + 瑞士机械翻页钟
-    mode_gallery_create(s_tiles[2]);
+    mode_gallery_create(s_tile_content[2]);
 
     // Tile 3: PAD 工业 Macro Pad + 机械番茄钟
     const mode_pad_callbacks_t pad_cbs = {
@@ -508,10 +1114,10 @@ static void populate_all_modes(void)
         .on_toggle_theme = on_pad_toggle_theme_cb,
         .on_sleep_now = on_pad_sleep_now_cb,
     };
-    mode_pad_create(s_tiles[3], &pad_cbs);
+    mode_pad_create(s_tile_content[3], &pad_cbs);
 
     // Tile 4: LIF 60Hz 像素生态 + 物理粒子
-    mode_life_create(s_tiles[4]);
+    mode_life_create(s_tile_content[4]);
 }
 
 static void apply_light_theme_in_lvgl(bool light, bool notify_host)
@@ -537,20 +1143,15 @@ static void apply_light_theme_in_lvgl(bool light, bool notify_host)
     if (s_tileview != NULL) {
         lv_obj_set_style_bg_color(s_tileview, UI_COLOR_BG, 0);
     }
-    if (s_footer != NULL) {
-        lv_obj_set_style_bg_color(s_footer, UI_COLOR_BG, 0);
-        lv_obj_set_style_border_color(s_footer, UI_COLOR_RULE, 0);
-        for (uint8_t i = 0; i < UI_MODE_COUNT; i++) {
-            if (s_tab_hits[i] != NULL) {
-                lv_obj_set_style_border_color(s_tab_hits[i], UI_COLOR_RULE_DIM, 0);
-            }
-        }
-    }
+    ui_dock_restyle(&s_dock);
 
+    exit_scroll_snapshot_mode_ex(false);
+    invalidate_tile_snapshot(-1, true);
     for (uint8_t i = 0; i < UI_MODE_COUNT; i++) {
         if (s_tiles[i] != NULL) {
             lv_obj_clean(s_tiles[i]);
         }
+        s_tile_content[i] = NULL;
     }
     memset(s_mon_faces, 0, sizeof(s_mon_faces));
     populate_all_modes();
@@ -558,12 +1159,9 @@ static void apply_light_theme_in_lvgl(bool light, bool notify_host)
 
     s_last_bg_sync_ver = UINT32_MAX;
     s_last_config_ver = UINT32_MAX;
-    face_swiss_update(&snap);
-    face_braun_update(&snap);
-    face_matrix_update(&snap);
-    face_avionics_update(&snap);
+    update_active_mon_face(&snap);
     mode_audio_update(&audio, &snap);
-    mode_gallery_update(&snap);
+    mode_gallery_update(&snap, s_cur_mode == 2);
     mode_pad_update(&pad, &snap);
     mode_life_update(&snap);
 
@@ -586,7 +1184,7 @@ static void create_ota_overlay(lv_obj_t *scr)
     lv_obj_clear_flag(s_ota_overlay, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_ota_overlay, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_t *hdr = ui_create_label(s_ota_overlay, "MONOLITH // USB OTA", &lv_font_montserrat_16, lv_color_hex(0x78787C), 4);
+    lv_obj_t *hdr = ui_create_label(s_ota_overlay, "MONOLITH // USB OTA", &font_monolith_16, lv_color_hex(0x78787C), 4);
     lv_obj_align(hdr, LV_ALIGN_CENTER, 0, -160);
 
     s_ota_pct_lbl = ui_create_label(s_ota_overlay, "0%", &font_monolith_144, lv_color_hex(0xF5F5F3), 0);
@@ -610,10 +1208,10 @@ static void create_ota_overlay(lv_obj_t *scr)
     lv_obj_set_style_border_width(s_ota_bar_fill, 0, 0);
     lv_obj_set_style_radius(s_ota_bar_fill, 0, 0);
 
-    s_ota_status_lbl = ui_create_label(s_ota_overlay, "PREPARING...", &lv_font_montserrat_16, lv_color_hex(0xA0A09E), 2);
+    s_ota_status_lbl = ui_create_label(s_ota_overlay, "PREPARING...", &font_monolith_16, lv_color_hex(0xA0A09E), 2);
     lv_obj_align(s_ota_status_lbl, LV_ALIGN_CENTER, 0, 146);
 
-    lv_obj_t *warn = ui_create_label(s_ota_overlay, "DO NOT UNPLUG USB CABLE", &lv_font_montserrat_14, lv_color_hex(0x525256), 3);
+    lv_obj_t *warn = ui_create_label(s_ota_overlay, "DO NOT UNPLUG USB CABLE", &font_monolith_14, lv_color_hex(0x525256), 3);
     lv_obj_align(warn, LV_ALIGN_CENTER, 0, 210);
 }
 
@@ -636,6 +1234,7 @@ static void sync_ota_overlay_if_dirty(void)
     if (!dirty || s_ota_overlay == NULL) return;
 
     if (active) {
+        exit_scroll_snapshot_mode();
         if (bsp_display_is_sleeping()) {
             apply_sleep_in_lvgl(false, false);
         }
@@ -664,17 +1263,46 @@ static void update_active_mon_face(const telemetry_snapshot_t *snap)
 static atomic_bool s_tick_seen;
 bool ui_manager_tick_seen(void) { return atomic_load(&s_tick_seen); }
 
+// 降低静态页面的模型和格式化频率。LVGL 触控和滚动动画仍独立按事件调度。
+#define UI_FRAME_MS 16U
+#define UI_IDLE_MS 100U
+#define UI_SLEEP_MS 1000U
+static uint32_t s_ui_period = UI_FRAME_MS;
+
+static void set_cadence(lv_timer_t *timer, uint32_t ms)
+{
+    if (s_ui_period != ms) {
+        lv_timer_set_period(timer, ms);
+        s_ui_period = ms;
+    }
+}
+
+static uint32_t next_ui_period(const telemetry_snapshot_t *snap, bool alert)
+{
+    if (alert || s_scrolling || s_cur_mode == 1 || s_cur_mode == 4) return UI_FRAME_MS;
+    if (s_cur_mode == 2) return mode_gallery_next_tick_ms(UI_IDLE_MS, s_last_tick_us);
+    if (s_cur_mode == 3) return UI_IDLE_MS;
+    // 遥测平滑收敛后，等待下一包 USB 主动唤醒。浮点误差最多延后降频。
+    if (snap->mode == TELEMETRY_MODE_DEMO ||
+        snap->smooth.valid != snap->raw.valid ||
+        memcmp((const uint8_t *)&snap->smooth + offsetof(telemetry_metrics_t, cpu_usage),
+               (const uint8_t *)&snap->raw + offsetof(telemetry_metrics_t, cpu_usage),
+               sizeof(snap->raw) - offsetof(telemetry_metrics_t, cpu_usage)) != 0) return UI_FRAME_MS;
+    return UI_IDLE_MS;
+}
+
 static void ui_tick_timer_cb(lv_timer_t *timer)
 {
     if (!atomic_load(&s_tick_seen)) atomic_store(&s_tick_seen, true);
-    (void)timer;
     const int64_t now = esp_timer_get_time();
-    const float dt = (s_last_tick_us > 0) ? ((float)(now - s_last_tick_us) / 1000000.0f) : 0.0167f;
+    const bool was_paused = s_ui_period == UI_SLEEP_MS || bsp_display_is_sleeping();
+    const float dt = (!was_paused && s_last_tick_us > 0) ? ((float)(now - s_last_tick_us) / 1000000.0f) : 0.0167f;
     s_last_tick_us = now;
 
     // 1. 优先消费 OTA 进度浮层
     sync_ota_overlay_if_dirty();
     if (s_ota_overlay != NULL && !lv_obj_has_flag(s_ota_overlay, LV_OBJ_FLAG_HIDDEN)) {
+        set_cadence(timer, UI_SLEEP_MS);
         return;
     }
 
@@ -713,6 +1341,7 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
     const int rgal = atomic_exchange(&s_req_gal_slot, -1);
     if ((rgal >= 0 && rgal < (int)GALLERY_MAX_SLOTS) || rgal == (int)GALLERY_CLIP_SLOT) {
         mode_gallery_show_slot((uint8_t)rgal);
+        invalidate_tile_snapshot(2, false);
         jump_to_mode(2, LV_ANIM_ON, true);
         schedule_state_tx();
     }
@@ -731,6 +1360,7 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
     flush_state_tx_if_dirty(now);
 
     if (bsp_display_is_sleeping()) {
+        set_cadence(timer, s_state_tx_dirty ? UI_IDLE_MS : UI_SLEEP_MS);
         if (now - s_last_nvs_flush_us >= 1000000LL) {
             s_last_nvs_flush_us = now;
             brightness_ctrl_flush_if_dirty();
@@ -741,18 +1371,36 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
         return;
     }
 
-    // 3. 推进监控、番茄钟与音频 60Hz 本地插值
+    // 3. 按实际经过时间推进监控、番茄钟与音频。
     telemetry_store_tick(dt);
     telemetry_snapshot_t snap = {0};
     telemetry_store_get_snapshot(&snap);
 
     mode_pad_tick(dt);
-    pad_status_t pad = {0};
-    pad_store_get(&pad);
+    // 不可见的频谱无需逐帧计算 32 段指数平滑。低频维护峰值和超时。
+    static int64_t last_audio_us;
+    const int64_t audio_elapsed = now - last_audio_us;
+    if (s_cur_mode == 1 || audio_elapsed >= 100000 || was_paused) {
+        audio_store_tick((float)audio_elapsed * 1e-6f, snap.mode == TELEMETRY_MODE_DEMO);
+        last_audio_us = now;
+    }
 
-    audio_store_tick(dt, snap.mode == TELEMETRY_MODE_DEMO);
-    audio_snapshot_t audio = {0};
-    audio_store_get_snapshot(&audio);
+    // 滑动期冻结控件重绘；滚动结束事件丢失时，空闲 150ms 后恢复。
+    if (s_scrolling) {
+        if (s_tileview != NULL && !lv_obj_is_scrolling(s_tileview)) {
+            if (s_scroll_idle_since_us == 0) {
+                s_scroll_idle_since_us = now;
+            } else if (now - s_scroll_idle_since_us >= 150000LL) {
+                exit_scroll_snapshot_mode_ex(true);
+            }
+        } else {
+            s_scroll_idle_since_us = 0;
+        }
+        if (s_scrolling) {
+            set_cadence(timer, UI_FRAME_MS);
+            return;
+        }
+    }
 
     if (s_cur_mode == 4) {
         mode_life_tick(dt, &snap);
@@ -764,6 +1412,7 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
     } else if (snap.mode == TELEMETRY_MODE_OFFLINE && !snap.demo_forced && now >= touch_until_us) {
         if (snap.age_ms >= OFFLINE_SLEEP_MS) {
             apply_sleep_in_lvgl(true, true);
+            set_cadence(timer, UI_SLEEP_MS);
             return;
         } else if (snap.age_ms >= OFFLINE_DIM_MS && !s_offline_dimmed) {
             s_offline_dimmed = true;
@@ -780,6 +1429,7 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
         s_last_config_ver = snap.config_version;
         s_accent_col = ui_accent_color(snap.accent_rgb);
         update_nav_indicators(s_cur_mode, false);
+        invalidate_tile_snapshot(-1, false);
     }
 
     // 顶部 2px 状态光带：高温红警或番茄钟到点 60Hz 呼吸 > LIVE 信号色 > 离线暗灰
@@ -799,16 +1449,17 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
                                    (snap.mode == TELEMETRY_MODE_LIVE) ? s_accent_col : UI_COLOR_RULE);
     }
 
-    // 4. 当前激活模态 60Hz 刷新；后台模态随 1Hz 历史步进同步
+    // 4. 只取本帧需要的快照，后台模态随历史步进同步。
     const bool sync_bg = cfg_changed || (snap.hist_version != s_last_bg_sync_ver);
+    pad_status_t pad;
+    audio_snapshot_t audio;
+    if (sync_bg || s_cur_mode == 3) pad_store_get(&pad);
+    if (sync_bg || s_cur_mode == 1) audio_store_get_snapshot(&audio);
     if (sync_bg) {
         s_last_bg_sync_ver = snap.hist_version;
-        face_swiss_update(&snap);
-        face_braun_update(&snap);
-        face_matrix_update(&snap);
-        face_avionics_update(&snap);
+        update_active_mon_face(&snap);
         mode_audio_update(&audio, &snap);
-        mode_gallery_update(&snap);
+        mode_gallery_update(&snap, s_cur_mode == 2);
         mode_pad_update(&pad, &snap);
         if (s_cur_mode == 4 || cfg_changed) {
             mode_life_update(&snap);
@@ -817,11 +1468,16 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
         switch (s_cur_mode) {
             case 0: update_active_mon_face(&snap);     break;
             case 1: mode_audio_update(&audio, &snap);  break;
-            case 2: mode_gallery_update(&snap);        break;
+            case 2: mode_gallery_update(&snap, true); break;
             case 3: mode_pad_update(&pad, &snap);      break;
             default: mode_life_update(&snap);          break;
         }
     }
+
+    set_cadence(timer, next_ui_period(&snap, thermal_alert));
+
+    // 4.5 空闲期静默预热左右邻页快照（单次最多一页，保证起滑首帧零同步软渲）
+    prewarm_adjacent_snapshots(now);
 
     // 5. 每 10 分钟执行 ±1px 无感防液晶残影微移
     if (now - s_last_shift_us >= PIXEL_SHIFT_PERIOD) {
@@ -830,6 +1486,7 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
         static const int8_t dy_tbl[8] = { 0, 0, 1, 1, 1, 0, -1, -1 };
         s_shift_step = (uint8_t)((s_shift_step + 1U) & 7U);
         lv_obj_set_pos(s_tileview, dx_tbl[s_shift_step], UI_HEADER_H + dy_tbl[s_shift_step]);
+        invalidate_tile_snapshot((int)s_cur_mode, false);
     }
 
     // 6. 每秒检查 NVS 防抖落盘
@@ -846,7 +1503,7 @@ static void ui_tick_timer_cb(lv_timer_t *timer)
 esp_err_t ui_manager_init(lv_display_t *disp)
 {
     ESP_RETURN_ON_FALSE(disp != NULL, ESP_ERR_INVALID_ARG, TAG, "disp 为空");
-    ESP_RETURN_ON_FALSE(lvgl_port_lock(0), ESP_FAIL, TAG, "获取 LVGL 锁失败");
+    ESP_RETURN_ON_FALSE(bsp_lvgl_lock(0), ESP_FAIL, TAG, "获取 LVGL 锁失败");
 
     const uint8_t init_face = load_saved_u8(NVS_KEY_FACE, UI_WATCHFACE_COUNT);
     const uint8_t init_mode = load_saved_u8(NVS_KEY_MODE, UI_MODE_COUNT);
@@ -855,32 +1512,37 @@ esp_err_t ui_manager_init(lv_display_t *disp)
     s_active_face = init_face;
     s_cur_mode = init_mode;
 
+    s_disp = disp;
     s_scr = lv_display_get_screen_active(disp);
     lv_obj_set_style_bg_color(s_scr, UI_COLOR_BG, 0);
     lv_obj_set_style_bg_opa(s_scr, LV_OPA_COVER, 0);
     lv_obj_clear_flag(s_scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    // 1. 全屏无顶栏 5 模态横向滑动容器（440x1844）
+    // 1. 全屏无顶栏 5 模态横向滑动容器（440x1844 + 滑动快照加速）
+    init_scroll_snapshots();
     s_tileview = lv_tileview_create(s_scr);
     lv_obj_set_size(s_tileview, UI_SCREEN_W, UI_CONTENT_H);
     lv_obj_set_pos(s_tileview, 0, UI_HEADER_H);
     lv_obj_set_style_bg_color(s_tileview, UI_COLOR_BG, 0);
     lv_obj_set_style_bg_opa(s_tileview, LV_OPA_COVER, 0);
     lv_obj_set_scrollbar_mode(s_tileview, LV_SCROLLBAR_MODE_OFF);
+    // 关闭边界弹性减速：既消除 01 MON / 05 LIF 起滑首帧被 LVGL 除以 4 的阻滞，又防止越界负滚动
+    lv_obj_clear_flag(s_tileview, LV_OBJ_FLAG_SCROLL_ELASTIC);
     lv_obj_add_event_cb(s_tileview, on_tile_changed, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(s_tileview, on_tileview_scroll_begin, LV_EVENT_SCROLL_BEGIN, NULL);
+    lv_obj_add_event_cb(s_tileview, on_tileview_scroll, LV_EVENT_SCROLL, NULL);
+    lv_obj_add_event_cb(s_tileview, on_tileview_scroll_end, LV_EVENT_SCROLL_END, NULL);
 
+    // 全部 5 页均开放双向水平滚动，避免 01 MON / 05 LIF 滑到一半想往回拖时被单向 dir 锁死
     for (uint8_t i = 0; i < UI_MODE_COUNT; i++) {
-        lv_dir_t dir = LV_DIR_NONE;
-        if (i > 0) dir |= LV_DIR_LEFT;
-        if (i < UI_MODE_COUNT - 1) dir |= LV_DIR_RIGHT;
-        s_tiles[i] = lv_tileview_add_tile(s_tileview, i, 0, dir);
+        s_tiles[i] = lv_tileview_add_tile(s_tileview, i, 0, LV_DIR_HOR);
     }
 
     populate_all_modes();
 
     // 2. 顶部 2px 极简状态光带
     s_top_accent_bar = lv_obj_create(s_scr);
-    lv_obj_set_size(s_top_accent_bar, UI_SCREEN_W, 2);
+    lv_obj_set_size(s_top_accent_bar, UI_SCREEN_W, UI_ACCENT_H);
     lv_obj_set_pos(s_top_accent_bar, 0, 0);
     lv_obj_set_style_bg_color(s_top_accent_bar, s_accent_col, 0);
     lv_obj_set_style_bg_opa(s_top_accent_bar, LV_OPA_COVER, 0);
@@ -889,49 +1551,7 @@ esp_err_t ui_manager_init(lv_display_t *disp)
     lv_obj_clear_flag(s_top_accent_bar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
     // 3. 底部 5-Mode Dock（MON / AUD / GAL / PAD / LIF）
-    s_footer = lv_obj_create(s_scr);
-    lv_obj_set_size(s_footer, UI_SCREEN_W, UI_FOOTER_H);
-    lv_obj_set_pos(s_footer, 0, UI_SCREEN_H - UI_FOOTER_H);
-    lv_obj_set_style_bg_color(s_footer, UI_COLOR_BG, 0);
-    lv_obj_set_style_bg_opa(s_footer, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(s_footer, UI_COLOR_RULE, 0);
-    lv_obj_set_style_border_width(s_footer, 1, 0);
-    lv_obj_set_style_border_side(s_footer, LV_BORDER_SIDE_TOP, 0);
-    lv_obj_set_style_radius(s_footer, 0, 0);
-    lv_obj_set_style_pad_all(s_footer, 0, 0);
-    lv_obj_clear_flag(s_footer, LV_OBJ_FLAG_SCROLLABLE);
-
-    const int32_t tab_w = UI_SCREEN_W / UI_MODE_COUNT; // 88px
-    for (uint8_t i = 0; i < UI_MODE_COUNT; i++) {
-        lv_obj_t *hit = lv_button_create(s_footer);
-        lv_obj_set_size(hit, tab_w, UI_FOOTER_H);
-        lv_obj_set_pos(hit, i * tab_w, 0);
-        lv_obj_set_style_bg_color(hit, UI_COLOR_BG, 0);
-        lv_obj_set_style_bg_opa(hit, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_width(hit, i > 0 ? 1 : 0, 0);
-        lv_obj_set_style_border_side(hit, LV_BORDER_SIDE_LEFT, 0);
-        lv_obj_set_style_border_color(hit, UI_COLOR_RULE_DIM, 0);
-        lv_obj_set_style_radius(hit, 0, 0);
-        lv_obj_set_style_shadow_width(hit, 0, 0);
-        lv_obj_set_style_pad_all(hit, 0, 0);
-        lv_obj_add_event_cb(hit, on_nav_btn_clicked, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
-        s_tab_hits[i] = hit;
-
-        s_tab_bars[i] = lv_obj_create(hit);
-        lv_obj_set_size(s_tab_bars[i], tab_w - 16, 3);
-        lv_obj_set_style_radius(s_tab_bars[i], 0, 0);
-        lv_obj_set_style_border_width(s_tab_bars[i], 0, 0);
-        lv_obj_set_style_bg_color(s_tab_bars[i], UI_COLOR_BG, 0);
-        lv_obj_set_style_bg_opa(s_tab_bars[i], LV_OPA_TRANSP, 0);
-        lv_obj_clear_flag(s_tab_bars[i], LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_align(s_tab_bars[i], LV_ALIGN_TOP_MID, 0, 0);
-
-        s_tab_nums[i] = ui_create_label(hit, s_mode_nums[i], &lv_font_montserrat_14, UI_COLOR_DIM, 1);
-        lv_obj_align(s_tab_nums[i], LV_ALIGN_TOP_MID, 0, 14);
-
-        s_tab_lbls[i] = ui_create_label(hit, s_mode_labels[i], &lv_font_montserrat_16, UI_COLOR_MUTED, 2);
-        lv_obj_align(s_tab_lbls[i], LV_ALIGN_BOTTOM_MID, 0, -14);
-    }
+    ui_dock_create(&s_dock, s_scr, s_mode_labels, on_nav_btn_clicked);
 
     // 4. 全屏 USB OTA 升级进度浮层
     create_ota_overlay(s_scr);
@@ -942,12 +1562,9 @@ esp_err_t ui_manager_init(lv_display_t *disp)
     audio_store_get_snapshot(&init_audio);
     pad_status_t init_pad = {0};
     pad_store_get(&init_pad);
-    face_swiss_update(&init_snap);
-    face_braun_update(&init_snap);
-    face_matrix_update(&init_snap);
-    face_avionics_update(&init_snap);
+    update_active_mon_face(&init_snap);
     mode_audio_update(&init_audio, &init_snap);
-    mode_gallery_update(&init_snap);
+    mode_gallery_update(&init_snap, s_cur_mode == 2);
     mode_pad_update(&init_pad, &init_snap);
     mode_life_update(&init_snap);
     s_last_bg_sync_ver = init_snap.hist_version;
@@ -957,12 +1574,14 @@ esp_err_t ui_manager_init(lv_display_t *disp)
 
     s_last_tick_us = esp_timer_get_time();
     s_last_shift_us = s_last_tick_us;
-    if (lv_timer_create(ui_tick_timer_cb, 16, NULL) == NULL) {
-        lvgl_port_unlock();
+    lv_timer_t *ui_timer = lv_timer_create(ui_tick_timer_cb, UI_FRAME_MS, NULL);
+    if (ui_timer == NULL) {
+        bsp_lvgl_unlock();
         return ESP_ERR_NO_MEM;
     }
 
-    lvgl_port_unlock();
+    bsp_lvgl_bind_ui_timer(ui_timer);
+    bsp_lvgl_unlock();
     return ESP_OK;
 }
 
@@ -970,6 +1589,7 @@ void ui_manager_request_face(uint8_t face_idx)
 {
     if (face_idx < UI_WATCHFACE_COUNT) {
         atomic_store(&s_req_face, (int)face_idx);
+        bsp_lvgl_wake(BSP_LVGL_EVT_USER);
     }
 }
 
@@ -977,6 +1597,7 @@ void ui_manager_request_mode(uint8_t mode_idx)
 {
     if (mode_idx < UI_MODE_COUNT) {
         atomic_store(&s_req_mode, (int)mode_idx);
+        bsp_lvgl_wake(BSP_LVGL_EVT_USER);
     }
 }
 
@@ -984,37 +1605,44 @@ void ui_manager_request_brightness(uint8_t percent)
 {
     if (percent <= 100) {
         atomic_store(&s_req_bl, (int)percent);
+        bsp_lvgl_wake(BSP_LVGL_EVT_USER);
     }
 }
 
 void ui_manager_notify_theme_changed(void)
 {
     atomic_store(&s_req_theme_save, true);
+    bsp_lvgl_wake(BSP_LVGL_EVT_USER);
 }
 
 void ui_manager_request_sleep(bool sleep)
 {
     atomic_store(&s_req_sleep, sleep ? 1 : 0);
+    bsp_lvgl_wake(BSP_LVGL_EVT_USER);
 }
 
 void ui_manager_request_rot180(bool rot180)
 {
     atomic_store(&s_req_rot180, rot180 ? 1 : 0);
+    bsp_lvgl_wake(BSP_LVGL_EVT_USER);
 }
 
 void ui_manager_request_light_theme(bool light)
 {
     atomic_store(&s_req_light, light ? 1 : 0);
+    bsp_lvgl_wake(BSP_LVGL_EVT_USER);
 }
 
 void ui_manager_request_touch_lock(bool locked)
 {
     atomic_store(&s_req_lock, locked ? 1 : 0);
+    bsp_lvgl_wake(BSP_LVGL_EVT_USER);
 }
 
 void ui_manager_set_ota_progress(bool active, uint8_t pct, const char *status_text)
 {
     portENTER_CRITICAL(&s_ota_ui_lock);
+    const bool notify = !s_ota_ui_dirty;
     s_ota_ui_active = active;
     s_ota_ui_pct = pct > 100 ? 100 : pct;
     if (status_text != NULL) {
@@ -1025,16 +1653,39 @@ void ui_manager_set_ota_progress(bool active, uint8_t pct, const char *status_te
     }
     s_ota_ui_dirty = true;
     portEXIT_CRITICAL(&s_ota_ui_lock);
+    if (notify) bsp_lvgl_wake(BSP_LVGL_EVT_USER);
 }
 
 void ui_manager_notify_poster_uploaded(uint8_t slot)
 {
     if (slot < GALLERY_MAX_SLOTS || slot == GALLERY_CLIP_SLOT) {
         atomic_store(&s_req_gal_slot, (int)slot);
+        bsp_lvgl_wake(BSP_LVGL_EVT_USER);
     }
 }
 
 void ui_manager_notify_live_rx(void)
 {
     atomic_store(&s_req_live_wake, true);
+    bsp_lvgl_wake(BSP_LVGL_EVT_USER);
+}
+
+void ui_manager_get_perf(ui_manager_perf_t *out)
+{
+    if (out == NULL) return;
+    uint8_t ready = 0;
+    for (int k = 0; k < SNAP_SLOTS; k++) {
+        if (s_snap_owner[k] >= 0 && !s_snap_stale[k]) {
+            ready++;
+        }
+    }
+    portENTER_CRITICAL(&s_perf_lock);
+    out->last_enter_us = s_perf_last_enter_us;
+    out->last_snap_us = s_perf_last_snap_us;
+    out->last_land_us = s_perf_last_land_us;
+    out->prewarm_hits = s_perf_prewarm_hits;
+    out->sync_misses = s_perf_sync_misses;
+    out->shift_step = s_shift_step;
+    out->slots_ready = ready;
+    portEXIT_CRITICAL(&s_perf_lock);
 }
